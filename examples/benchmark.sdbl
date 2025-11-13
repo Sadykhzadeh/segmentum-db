@@ -1,0 +1,65 @@
+# Benchmark Script
+# Simple performance test for Segmentum DB operations
+
+# Insert 100 documents
+insert {"_id": "bench-001", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632000, "value": 42}
+insert {"_id": "bench-002", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632001, "value": 43}
+insert {"_id": "bench-003", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632002, "value": 44}
+insert {"_id": "bench-004", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632003, "value": 45}
+insert {"_id": "bench-005", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632004, "value": 46}
+insert {"_id": "bench-006", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632005, "value": 47}
+insert {"_id": "bench-007", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632006, "value": 48}
+insert {"_id": "bench-008", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632007, "value": 49}
+insert {"_id": "bench-009", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632008, "value": 50}
+insert {"_id": "bench-010", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632009, "value": 51}
+insert {"_id": "bench-011", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632010, "value": 52}
+insert {"_id": "bench-012", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632011, "value": 53}
+insert {"_id": "bench-013", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632012, "value": 54}
+insert {"_id": "bench-014", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632013, "value": 55}
+insert {"_id": "bench-015", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632014, "value": 56}
+insert {"_id": "bench-016", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632015, "value": 57}
+insert {"_id": "bench-017", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632016, "value": 58}
+insert {"_id": "bench-018", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632017, "value": 59}
+insert {"_id": "bench-019", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632018, "value": 60}
+insert {"_id": "bench-020", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632019, "value": 61}
+
+# Perform random reads
+find bench-010
+find bench-005
+find bench-015
+find bench-001
+find bench-020
+find bench-007
+find bench-018
+find bench-003
+find bench-012
+find bench-016
+
+# Update some documents
+update bench-001 {"data": "Updated content", "timestamp": 1699632100, "value": 100}
+update bench-005 {"data": "Updated content", "timestamp": 1699632101, "value": 101}
+update bench-010 {"data": "Updated content", "timestamp": 1699632102, "value": 102}
+update bench-015 {"data": "Updated content", "timestamp": 1699632103, "value": 103}
+update bench-020 {"data": "Updated content", "timestamp": 1699632104, "value": 104}
+
+# Delete some documents
+delete bench-002
+delete bench-004
+delete bench-006
+delete bench-008
+
+# More reads to verify
+find bench-001
+find bench-010
+find bench-015
+find bench-020
+
+# Run compaction
+compact
+
+# Read after compaction
+find bench-001
+find bench-005
+find bench-010
+find bench-015
+find bench-020

@@ -1,0 +1,131 @@
+# Read-Heavy Benchmark
+# Tests performance under high read load
+# Scenario: 20 inserts followed by 100 reads
+
+# Setup: Insert 20 documents
+insert {"_id": "data-001", "value": "Lorem ipsum dolor sit amet, consectetur adipiscing elit", "index": 1}
+insert {"_id": "data-002", "value": "Sed do eiusmod tempor incididunt ut labore et dolore magna", "index": 2}
+insert {"_id": "data-003", "value": "Ut enim ad minim veniam, quis nostrud exercitation ullamco", "index": 3}
+insert {"_id": "data-004", "value": "Duis aute irure dolor in reprehenderit in voluptate velit", "index": 4}
+insert {"_id": "data-005", "value": "Excepteur sint occaecat cupidatat non proident, sunt in culpa", "index": 5}
+insert {"_id": "data-006", "value": "Nulla pariatur cillum dolore eu fugiat nulla pariatur", "index": 6}
+insert {"_id": "data-007", "value": "At vero eos et accusamus et iusto odio dignissimos ducimus", "index": 7}
+insert {"_id": "data-008", "value": "Et harum quidem rerum facilis est et expedita distinctio", "index": 8}
+insert {"_id": "data-009", "value": "Nam libero tempore, cum soluta nobis est eligendi optio", "index": 9}
+insert {"_id": "data-010", "value": "Temporibus autem quibusdam et aut officiis debitis aut rerum", "index": 10}
+insert {"_id": "data-011", "value": "Itaque earum rerum hic tenetur a sapiente delectus", "index": 11}
+insert {"_id": "data-012", "value": "Ut aut reiciendis voluptatibus maiores alias consequatur", "index": 12}
+insert {"_id": "data-013", "value": "Quis autem vel eum iure reprehenderit qui in ea voluptate", "index": 13}
+insert {"_id": "data-014", "value": "Neque porro quisquam est, qui dolorem ipsum quia dolor sit", "index": 14}
+insert {"_id": "data-015", "value": "Sed quia non numquam eius modi tempora incidunt ut labore", "index": 15}
+insert {"_id": "data-016", "value": "Nemo enim ipsam voluptatem quia voluptas sit aspernatur", "index": 16}
+insert {"_id": "data-017", "value": "Aut odit aut fugit, sed quia consequuntur magni dolores", "index": 17}
+insert {"_id": "data-018", "value": "Neque porro quisquam est, qui dolorem ipsum quia dolor", "index": 18}
+insert {"_id": "data-019", "value": "Ut enim ad minima veniam, quis nostrum exercitationem", "index": 19}
+insert {"_id": "data-020", "value": "Quis autem vel eum iure reprehenderit qui in ea", "index": 20}
+
+# Read Phase: 100 random reads
+find data-007
+find data-014
+find data-003
+find data-018
+find data-011
+find data-005
+find data-020
+find data-002
+find data-016
+find data-009
+find data-013
+find data-001
+find data-019
+find data-006
+find data-015
+find data-010
+find data-004
+find data-012
+find data-008
+find data-017
+find data-007
+find data-014
+find data-003
+find data-018
+find data-011
+find data-005
+find data-020
+find data-002
+find data-016
+find data-009
+find data-013
+find data-001
+find data-019
+find data-006
+find data-015
+find data-010
+find data-004
+find data-012
+find data-008
+find data-017
+find data-007
+find data-014
+find data-003
+find data-018
+find data-011
+find data-005
+find data-020
+find data-002
+find data-016
+find data-009
+find data-013
+find data-001
+find data-019
+find data-006
+find data-015
+find data-010
+find data-004
+find data-012
+find data-008
+find data-017
+find data-007
+find data-014
+find data-003
+find data-018
+find data-011
+find data-005
+find data-020
+find data-002
+find data-016
+find data-009
+find data-013
+find data-001
+find data-019
+find data-006
+find data-015
+find data-010
+find data-004
+find data-012
+find data-008
+find data-017
+find data-007
+find data-014
+find data-003
+find data-018
+find data-011
+find data-005
+find data-020
+find data-002
+find data-016
+find data-009
+find data-013
+find data-001
+find data-019
+find data-006
+find data-015
+find data-010
+find data-004
+find data-012
+find data-008
+find data-017
+
+# Statistics
+count
+info

@@ -1,0 +1,273 @@
+# Update-Heavy Benchmark
+# Tests performance under high update load
+# Scenario: 50 inserts followed by 200 updates (each document updated 4 times)
+
+# Initial Setup: Insert 50 documents
+insert {"_id": "update-001", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-002", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-003", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-004", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-005", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-006", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-007", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-008", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-009", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-010", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-011", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-012", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-013", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-014", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-015", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-016", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-017", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-018", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-019", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-020", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-021", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-022", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-023", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-024", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-025", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-026", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-027", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-028", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-029", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-030", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-031", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-032", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-033", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-034", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-035", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-036", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-037", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-038", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-039", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-040", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-041", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-042", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-043", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-044", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-045", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-046", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-047", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-048", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-049", "value": 0, "status": "initial", "version": 1}
+insert {"_id": "update-050", "value": 0, "status": "initial", "version": 1}
+
+# Update Round 1: Change status to "processing"
+update update-001 {"value": 100, "status": "processing", "version": 2}
+update update-002 {"value": 100, "status": "processing", "version": 2}
+update update-003 {"value": 100, "status": "processing", "version": 2}
+update update-004 {"value": 100, "status": "processing", "version": 2}
+update update-005 {"value": 100, "status": "processing", "version": 2}
+update update-006 {"value": 100, "status": "processing", "version": 2}
+update update-007 {"value": 100, "status": "processing", "version": 2}
+update update-008 {"value": 100, "status": "processing", "version": 2}
+update update-009 {"value": 100, "status": "processing", "version": 2}
+update update-010 {"value": 100, "status": "processing", "version": 2}
+update update-011 {"value": 100, "status": "processing", "version": 2}
+update update-012 {"value": 100, "status": "processing", "version": 2}
+update update-013 {"value": 100, "status": "processing", "version": 2}
+update update-014 {"value": 100, "status": "processing", "version": 2}
+update update-015 {"value": 100, "status": "processing", "version": 2}
+update update-016 {"value": 100, "status": "processing", "version": 2}
+update update-017 {"value": 100, "status": "processing", "version": 2}
+update update-018 {"value": 100, "status": "processing", "version": 2}
+update update-019 {"value": 100, "status": "processing", "version": 2}
+update update-020 {"value": 100, "status": "processing", "version": 2}
+update update-021 {"value": 100, "status": "processing", "version": 2}
+update update-022 {"value": 100, "status": "processing", "version": 2}
+update update-023 {"value": 100, "status": "processing", "version": 2}
+update update-024 {"value": 100, "status": "processing", "version": 2}
+update update-025 {"value": 100, "status": "processing", "version": 2}
+update update-026 {"value": 100, "status": "processing", "version": 2}
+update update-027 {"value": 100, "status": "processing", "version": 2}
+update update-028 {"value": 100, "status": "processing", "version": 2}
+update update-029 {"value": 100, "status": "processing", "version": 2}
+update update-030 {"value": 100, "status": "processing", "version": 2}
+update update-031 {"value": 100, "status": "processing", "version": 2}
+update update-032 {"value": 100, "status": "processing", "version": 2}
+update update-033 {"value": 100, "status": "processing", "version": 2}
+update update-034 {"value": 100, "status": "processing", "version": 2}
+update update-035 {"value": 100, "status": "processing", "version": 2}
+update update-036 {"value": 100, "status": "processing", "version": 2}
+update update-037 {"value": 100, "status": "processing", "version": 2}
+update update-038 {"value": 100, "status": "processing", "version": 2}
+update update-039 {"value": 100, "status": "processing", "version": 2}
+update update-040 {"value": 100, "status": "processing", "version": 2}
+update update-041 {"value": 100, "status": "processing", "version": 2}
+update update-042 {"value": 100, "status": "processing", "version": 2}
+update update-043 {"value": 100, "status": "processing", "version": 2}
+update update-044 {"value": 100, "status": "processing", "version": 2}
+update update-045 {"value": 100, "status": "processing", "version": 2}
+update update-046 {"value": 100, "status": "processing", "version": 2}
+update update-047 {"value": 100, "status": "processing", "version": 2}
+update update-048 {"value": 100, "status": "processing", "version": 2}
+update update-049 {"value": 100, "status": "processing", "version": 2}
+update update-050 {"value": 100, "status": "processing", "version": 2}
+
+# Update Round 2: Change status to "validated"
+update update-001 {"value": 200, "status": "validated", "version": 3}
+update update-002 {"value": 200, "status": "validated", "version": 3}
+update update-003 {"value": 200, "status": "validated", "version": 3}
+update update-004 {"value": 200, "status": "validated", "version": 3}
+update update-005 {"value": 200, "status": "validated", "version": 3}
+update update-006 {"value": 200, "status": "validated", "version": 3}
+update update-007 {"value": 200, "status": "validated", "version": 3}
+update update-008 {"value": 200, "status": "validated", "version": 3}
+update update-009 {"value": 200, "status": "validated", "version": 3}
+update update-010 {"value": 200, "status": "validated", "version": 3}
+update update-011 {"value": 200, "status": "validated", "version": 3}
+update update-012 {"value": 200, "status": "validated", "version": 3}
+update update-013 {"value": 200, "status": "validated", "version": 3}
+update update-014 {"value": 200, "status": "validated", "version": 3}
+update update-015 {"value": 200, "status": "validated", "version": 3}
+update update-016 {"value": 200, "status": "validated", "version": 3}
+update update-017 {"value": 200, "status": "validated", "version": 3}
+update update-018 {"value": 200, "status": "validated", "version": 3}
+update update-019 {"value": 200, "status": "validated", "version": 3}
+update update-020 {"value": 200, "status": "validated", "version": 3}
+update update-021 {"value": 200, "status": "validated", "version": 3}
+update update-022 {"value": 200, "status": "validated", "version": 3}
+update update-023 {"value": 200, "status": "validated", "version": 3}
+update update-024 {"value": 200, "status": "validated", "version": 3}
+update update-025 {"value": 200, "status": "validated", "version": 3}
+update update-026 {"value": 200, "status": "validated", "version": 3}
+update update-027 {"value": 200, "status": "validated", "version": 3}
+update update-028 {"value": 200, "status": "validated", "version": 3}
+update update-029 {"value": 200, "status": "validated", "version": 3}
+update update-030 {"value": 200, "status": "validated", "version": 3}
+update update-031 {"value": 200, "status": "validated", "version": 3}
+update update-032 {"value": 200, "status": "validated", "version": 3}
+update update-033 {"value": 200, "status": "validated", "version": 3}
+update update-034 {"value": 200, "status": "validated", "version": 3}
+update update-035 {"value": 200, "status": "validated", "version": 3}
+update update-036 {"value": 200, "status": "validated", "version": 3}
+update update-037 {"value": 200, "status": "validated", "version": 3}
+update update-038 {"value": 200, "status": "validated", "version": 3}
+update update-039 {"value": 200, "status": "validated", "version": 3}
+update update-040 {"value": 200, "status": "validated", "version": 3}
+update update-041 {"value": 200, "status": "validated", "version": 3}
+update update-042 {"value": 200, "status": "validated", "version": 3}
+update update-043 {"value": 200, "status": "validated", "version": 3}
+update update-044 {"value": 200, "status": "validated", "version": 3}
+update update-045 {"value": 200, "status": "validated", "version": 3}
+update update-046 {"value": 200, "status": "validated", "version": 3}
+update update-047 {"value": 200, "status": "validated", "version": 3}
+update update-048 {"value": 200, "status": "validated", "version": 3}
+update update-049 {"value": 200, "status": "validated", "version": 3}
+update update-050 {"value": 200, "status": "validated", "version": 3}
+
+# Update Round 3: Change status to "approved"
+update update-001 {"value": 300, "status": "approved", "version": 4}
+update update-002 {"value": 300, "status": "approved", "version": 4}
+update update-003 {"value": 300, "status": "approved", "version": 4}
+update update-004 {"value": 300, "status": "approved", "version": 4}
+update update-005 {"value": 300, "status": "approved", "version": 4}
+update update-006 {"value": 300, "status": "approved", "version": 4}
+update update-007 {"value": 300, "status": "approved", "version": 4}
+update update-008 {"value": 300, "status": "approved", "version": 4}
+update update-009 {"value": 300, "status": "approved", "version": 4}
+update update-010 {"value": 300, "status": "approved", "version": 4}
+update update-011 {"value": 300, "status": "approved", "version": 4}
+update update-012 {"value": 300, "status": "approved", "version": 4}
+update update-013 {"value": 300, "status": "approved", "version": 4}
+update update-014 {"value": 300, "status": "approved", "version": 4}
+update update-015 {"value": 300, "status": "approved", "version": 4}
+update update-016 {"value": 300, "status": "approved", "version": 4}
+update update-017 {"value": 300, "status": "approved", "version": 4}
+update update-018 {"value": 300, "status": "approved", "version": 4}
+update update-019 {"value": 300, "status": "approved", "version": 4}
+update update-020 {"value": 300, "status": "approved", "version": 4}
+update update-021 {"value": 300, "status": "approved", "version": 4}
+update update-022 {"value": 300, "status": "approved", "version": 4}
+update update-023 {"value": 300, "status": "approved", "version": 4}
+update update-024 {"value": 300, "status": "approved", "version": 4}
+update update-025 {"value": 300, "status": "approved", "version": 4}
+update update-026 {"value": 300, "status": "approved", "version": 4}
+update update-027 {"value": 300, "status": "approved", "version": 4}
+update update-028 {"value": 300, "status": "approved", "version": 4}
+update update-029 {"value": 300, "status": "approved", "version": 4}
+update update-030 {"value": 300, "status": "approved", "version": 4}
+update update-031 {"value": 300, "status": "approved", "version": 4}
+update update-032 {"value": 300, "status": "approved", "version": 4}
+update update-033 {"value": 300, "status": "approved", "version": 4}
+update update-034 {"value": 300, "status": "approved", "version": 4}
+update update-035 {"value": 300, "status": "approved", "version": 4}
+update update-036 {"value": 300, "status": "approved", "version": 4}
+update update-037 {"value": 300, "status": "approved", "version": 4}
+update update-038 {"value": 300, "status": "approved", "version": 4}
+update update-039 {"value": 300, "status": "approved", "version": 4}
+update update-040 {"value": 300, "status": "approved", "version": 4}
+update update-041 {"value": 300, "status": "approved", "version": 4}
+update update-042 {"value": 300, "status": "approved", "version": 4}
+update update-043 {"value": 300, "status": "approved", "version": 4}
+update update-044 {"value": 300, "status": "approved", "version": 4}
+update update-045 {"value": 300, "status": "approved", "version": 4}
+update update-046 {"value": 300, "status": "approved", "version": 4}
+update update-047 {"value": 300, "status": "approved", "version": 4}
+update update-048 {"value": 300, "status": "approved", "version": 4}
+update update-049 {"value": 300, "status": "approved", "version": 4}
+update update-050 {"value": 300, "status": "approved", "version": 4}
+
+# Update Round 4: Change status to "completed"
+update update-001 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632000}
+update update-002 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632001}
+update update-003 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632002}
+update update-004 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632003}
+update update-005 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632004}
+update update-006 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632005}
+update update-007 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632006}
+update update-008 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632007}
+update update-009 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632008}
+update update-010 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632009}
+update update-011 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632010}
+update update-012 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632011}
+update update-013 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632012}
+update update-014 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632013}
+update update-015 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632014}
+update update-016 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632015}
+update update-017 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632016}
+update update-018 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632017}
+update update-019 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632018}
+update update-020 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632019}
+update update-021 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632020}
+update update-022 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632021}
+update update-023 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632022}
+update update-024 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632023}
+update update-025 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632024}
+update update-026 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632025}
+update update-027 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632026}
+update update-028 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632027}
+update update-029 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632028}
+update update-030 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632029}
+update update-031 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632030}
+update update-032 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632031}
+update update-033 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632032}
+update update-034 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632033}
+update update-035 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632034}
+update update-036 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632035}
+update update-037 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632036}
+update update-038 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632037}
+update update-039 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632038}
+update update-040 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632039}
+update update-041 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632040}
+update update-042 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632041}
+update update-043 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632042}
+update update-044 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632043}
+update update-045 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632044}
+update update-046 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632045}
+update update-047 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632046}
+update update-048 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632047}
+update update-049 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632048}
+update update-050 {"value": 400, "status": "completed", "version": 5, "finalizedAt": 1699632049}
+
+# Statistics before compaction
+info
+
+# Compaction (should dramatically reduce file size)
+compact
+
+# Statistics after compaction
+info
+count

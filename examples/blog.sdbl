@@ -1,0 +1,24 @@
+# Blog Example Script
+# Demonstrates using Segmentum DB for a simple blog application
+
+# Create blog posts
+insert {"_id": "post-1", "title": "Getting Started with Rust", "author": "Alice", "content": "Rust is a systems programming language...", "tags": ["rust", "tutorial"], "published": true}
+insert {"_id": "post-2", "title": "Building Databases from Scratch", "author": "Bob", "content": "Learn how to build a document database...", "tags": ["databases", "rust"], "published": true}
+insert {"_id": "post-3", "title": "Draft: Advanced Rust Patterns", "author": "Alice", "content": "Work in progress...", "tags": ["rust", "advanced"], "published": false}
+
+# Read posts
+find post-1
+find post-2
+find post-3
+
+# Update a post (publish the draft)
+update post-3 {"title": "Advanced Rust Patterns", "author": "Alice", "content": "Deep dive into Rust design patterns...", "tags": ["rust", "advanced", "patterns"], "published": true}
+
+# Verify the update
+find post-3
+
+# Delete a post
+delete post-2
+
+# Clean up the database
+compact

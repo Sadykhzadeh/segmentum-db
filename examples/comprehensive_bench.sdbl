@@ -1,0 +1,153 @@
+# Comprehensive Benchmark Suite for Segmentum DB
+# Tests various use cases and performance scenarios
+
+# ============================================
+# Benchmark 1: Simple User Records (10 inserts)
+# ============================================
+insert {"_id": "user-001", "name": "Alice Johnson", "email": "alice@example.com", "age": 28, "active": true}
+insert {"_id": "user-002", "name": "Bob Smith", "email": "bob@example.com", "age": 35, "active": true}
+insert {"_id": "user-003", "name": "Charlie Brown", "email": "charlie@example.com", "age": 42, "active": false}
+insert {"_id": "user-004", "name": "Diana Prince", "email": "diana@example.com", "age": 31, "active": true}
+insert {"_id": "user-005", "name": "Eve Wilson", "email": "eve@example.com", "age": 27, "active": true}
+insert {"_id": "user-006", "name": "Frank Miller", "email": "frank@example.com", "age": 45, "active": false}
+insert {"_id": "user-007", "name": "Grace Lee", "email": "grace@example.com", "age": 29, "active": true}
+insert {"_id": "user-008", "name": "Henry Ford", "email": "henry@example.com", "age": 38, "active": true}
+insert {"_id": "user-009", "name": "Ivy Chen", "email": "ivy@example.com", "age": 26, "active": true}
+insert {"_id": "user-010", "name": "Jack Ryan", "email": "jack@example.com", "age": 33, "active": false}
+
+# ============================================
+# Benchmark 2: Nested Documents (E-commerce Orders)
+# ============================================
+insert {"_id": "order-001", "userId": "user-001", "items": [{"sku": "LAPTOP-001", "qty": 1, "price": 999.99}, {"sku": "MOUSE-001", "qty": 2, "price": 29.99}], "total": 1059.97, "status": "shipped", "timestamp": 1699632000}
+insert {"_id": "order-002", "userId": "user-002", "items": [{"sku": "KEYBOARD-001", "qty": 1, "price": 79.99}], "total": 79.99, "status": "processing", "timestamp": 1699632100}
+insert {"_id": "order-003", "userId": "user-003", "items": [{"sku": "MONITOR-001", "qty": 2, "price": 299.99}, {"sku": "CABLE-001", "qty": 3, "price": 9.99}], "total": 629.95, "status": "delivered", "timestamp": 1699632200}
+insert {"_id": "order-004", "userId": "user-004", "items": [{"sku": "DESK-001", "qty": 1, "price": 399.99}], "total": 399.99, "status": "pending", "timestamp": 1699632300}
+insert {"_id": "order-005", "userId": "user-005", "items": [{"sku": "CHAIR-001", "qty": 1, "price": 249.99}, {"sku": "LAMP-001", "qty": 1, "price": 49.99}], "total": 299.98, "status": "shipped", "timestamp": 1699632400}
+
+# ============================================
+# Benchmark 3: Large Text Fields (Blog Posts)
+# ============================================
+insert {"_id": "post-001", "title": "Introduction to Rust Programming", "author": "user-001", "content": "Rust is a systems programming language that runs blazingly fast, prevents segfaults, and guarantees thread safety. It accomplishes these goals without needing a garbage collector, which makes it a useful language for a number of use cases other languages aren't good at.", "tags": ["rust", "programming", "systems"], "views": 1523, "published": true}
+insert {"_id": "post-002", "title": "Building Databases from Scratch", "author": "user-002", "content": "Creating a database is an excellent way to learn about data structures, file systems, and low-level programming. In this comprehensive guide, we'll explore the fundamentals of database design, including indexes, transaction logs, and query optimization techniques.", "tags": ["databases", "engineering", "tutorial"], "views": 3421, "published": true}
+insert {"_id": "post-003", "title": "Understanding Log-Structured Storage", "author": "user-001", "content": "Log-structured storage systems write data sequentially to the end of a log file, making writes very fast. This approach is used in many modern databases and file systems. The trade-off is that reads may require scanning multiple log segments, which is where compaction and indexing become important.", "tags": ["storage", "databases", "architecture"], "views": 2156, "published": true}
+
+# ============================================
+# Benchmark 4: Random Reads (Simulating Lookups)
+# ============================================
+find user-005
+find order-003
+find post-001
+find user-002
+find order-005
+find user-008
+find post-002
+find user-001
+find order-001
+find user-010
+
+# ============================================
+# Benchmark 5: Sequential Updates (Version Changes)
+# ============================================
+update user-001 {"name": "Alice Johnson", "email": "alice.j@example.com", "age": 29, "active": true, "updated": true}
+update user-002 {"name": "Bob Smith", "email": "bob.smith@example.com", "age": 36, "active": true, "updated": true}
+update user-003 {"name": "Charlie Brown", "email": "charlie.b@example.com", "age": 43, "active": true, "updated": true}
+update user-004 {"name": "Diana Prince", "email": "diana.p@example.com", "age": 32, "active": true, "updated": true}
+update user-005 {"name": "Eve Wilson", "email": "eve.w@example.com", "age": 28, "active": true, "updated": true}
+
+# ============================================
+# Benchmark 6: Complex Nested Updates (Order Status Changes)
+# ============================================
+update order-001 {"userId": "user-001", "items": [{"sku": "LAPTOP-001", "qty": 1, "price": 999.99}, {"sku": "MOUSE-001", "qty": 2, "price": 29.99}], "total": 1059.97, "status": "delivered", "timestamp": 1699632000, "deliveredAt": 1699732000}
+update order-002 {"userId": "user-002", "items": [{"sku": "KEYBOARD-001", "qty": 1, "price": 79.99}], "total": 79.99, "status": "shipped", "timestamp": 1699632100, "shippedAt": 1699732100}
+update order-003 {"userId": "user-003", "items": [{"sku": "MONITOR-001", "qty": 2, "price": 299.99}, {"sku": "CABLE-001", "qty": 3, "price": 9.99}], "total": 629.95, "status": "completed", "timestamp": 1699632200, "completedAt": 1699732200}
+
+# ============================================
+# Benchmark 7: Mixed Read/Write Operations
+# ============================================
+insert {"_id": "session-001", "userId": "user-001", "token": "abc123xyz", "createdAt": 1699632000, "expiresAt": 1699718400}
+find session-001
+update session-001 {"userId": "user-001", "token": "abc123xyz", "createdAt": 1699632000, "expiresAt": 1699718400, "lastActive": 1699650000}
+insert {"_id": "session-002", "userId": "user-002", "token": "def456uvw", "createdAt": 1699632100, "expiresAt": 1699718500}
+find user-001
+find session-002
+
+# ============================================
+# Benchmark 8: High-Frequency Inserts (Log Entries)
+# ============================================
+insert {"_id": "log-001", "level": "INFO", "message": "Server started", "timestamp": 1699632000}
+insert {"_id": "log-002", "level": "DEBUG", "message": "Connection established", "timestamp": 1699632001}
+insert {"_id": "log-003", "level": "INFO", "message": "Request received", "timestamp": 1699632002}
+insert {"_id": "log-004", "level": "WARN", "message": "Slow query detected", "timestamp": 1699632003}
+insert {"_id": "log-005", "level": "ERROR", "message": "Database timeout", "timestamp": 1699632004}
+insert {"_id": "log-006", "level": "INFO", "message": "Request completed", "timestamp": 1699632005}
+insert {"_id": "log-007", "level": "DEBUG", "message": "Cache hit", "timestamp": 1699632006}
+insert {"_id": "log-008", "level": "INFO", "message": "User logged in", "timestamp": 1699632007}
+insert {"_id": "log-009", "level": "WARN", "message": "Rate limit approaching", "timestamp": 1699632008}
+insert {"_id": "log-010", "level": "INFO", "message": "Cleanup completed", "timestamp": 1699632009}
+
+# ============================================
+# Benchmark 9: Batch Deletions
+# ============================================
+delete log-002
+delete log-004
+delete log-006
+delete log-008
+delete session-001
+
+# ============================================
+# Benchmark 10: Database Introspection
+# ============================================
+count
+info
+list
+
+# ============================================
+# Benchmark 11: Auto-ID Generation (No Custom IDs)
+# ============================================
+insert {"type": "metric", "name": "cpu_usage", "value": 45.2, "timestamp": 1699632000}
+insert {"type": "metric", "name": "memory_usage", "value": 62.8, "timestamp": 1699632001}
+insert {"type": "metric", "name": "disk_usage", "value": 78.5, "timestamp": 1699632002}
+insert {"type": "metric", "name": "network_in", "value": 1024.5, "timestamp": 1699632003}
+insert {"type": "metric", "name": "network_out", "value": 2048.3, "timestamp": 1699632004}
+
+# ============================================
+# Benchmark 12: Configuration Storage
+# ============================================
+insert {"_id": "config-app", "theme": "dark", "language": "en", "notifications": true, "autoSave": true, "fontSize": 14}
+insert {"_id": "config-db", "poolSize": 10, "timeout": 5000, "maxConnections": 100, "retryAttempts": 3}
+insert {"_id": "config-cache", "enabled": true, "ttl": 3600, "maxSize": 1024, "strategy": "LRU"}
+find config-app
+update config-app {"theme": "light", "language": "en", "notifications": false, "autoSave": true, "fontSize": 16}
+find config-app
+
+# ============================================
+# Benchmark 13: Time-Series Data
+# ============================================
+insert {"_id": "ts-001", "sensor": "temp-01", "value": 22.5, "unit": "celsius", "timestamp": 1699632000}
+insert {"_id": "ts-002", "sensor": "temp-01", "value": 22.7, "unit": "celsius", "timestamp": 1699632060}
+insert {"_id": "ts-003", "sensor": "temp-01", "value": 23.1, "unit": "celsius", "timestamp": 1699632120}
+insert {"_id": "ts-004", "sensor": "humidity-01", "value": 45.0, "unit": "percent", "timestamp": 1699632000}
+insert {"_id": "ts-005", "sensor": "humidity-01", "value": 46.5, "unit": "percent", "timestamp": 1699632060}
+
+# ============================================
+# Benchmark 14: Document References (Relationships)
+# ============================================
+insert {"_id": "comment-001", "postId": "post-001", "userId": "user-002", "text": "Great article!", "likes": 5, "timestamp": 1699632000}
+insert {"_id": "comment-002", "postId": "post-001", "userId": "user-003", "text": "Very informative, thanks!", "likes": 3, "timestamp": 1699632100}
+insert {"_id": "comment-003", "postId": "post-002", "userId": "user-001", "text": "Looking forward to the next part", "likes": 8, "timestamp": 1699632200}
+find comment-001
+find post-001
+find user-002
+
+# ============================================
+# Benchmark 15: Compaction After Heavy Usage
+# ============================================
+info
+compact
+info
+
+# ============================================
+# Final Statistics
+# ============================================
+count
+list
