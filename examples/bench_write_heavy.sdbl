@@ -1,0 +1,117 @@
+# Write-Heavy Benchmark
+# Tests performance under high write load
+# Scenario: 200 sequential inserts with varying document sizes
+
+# Batch 1: Small documents (10 inserts)
+insert {"_id": "write-001", "type": "small", "data": "A"}
+insert {"_id": "write-002", "type": "small", "data": "B"}
+insert {"_id": "write-003", "type": "small", "data": "C"}
+insert {"_id": "write-004", "type": "small", "data": "D"}
+insert {"_id": "write-005", "type": "small", "data": "E"}
+insert {"_id": "write-006", "type": "small", "data": "F"}
+insert {"_id": "write-007", "type": "small", "data": "G"}
+insert {"_id": "write-008", "type": "small", "data": "H"}
+insert {"_id": "write-009", "type": "small", "data": "I"}
+insert {"_id": "write-010", "type": "small", "data": "J"}
+
+# Batch 2: Medium documents (20 inserts)
+insert {"_id": "write-011", "type": "medium", "title": "Document 11", "content": "This is a medium sized document with some text content"}
+insert {"_id": "write-012", "type": "medium", "title": "Document 12", "content": "This is a medium sized document with some text content"}
+insert {"_id": "write-013", "type": "medium", "title": "Document 13", "content": "This is a medium sized document with some text content"}
+insert {"_id": "write-014", "type": "medium", "title": "Document 14", "content": "This is a medium sized document with some text content"}
+insert {"_id": "write-015", "type": "medium", "title": "Document 15", "content": "This is a medium sized document with some text content"}
+insert {"_id": "write-016", "type": "medium", "title": "Document 16", "content": "This is a medium sized document with some text content"}
+insert {"_id": "write-017", "type": "medium", "title": "Document 17", "content": "This is a medium sized document with some text content"}
+insert {"_id": "write-018", "type": "medium", "title": "Document 18", "content": "This is a medium sized document with some text content"}
+insert {"_id": "write-019", "type": "medium", "title": "Document 19", "content": "This is a medium sized document with some text content"}
+insert {"_id": "write-020", "type": "medium", "title": "Document 20", "content": "This is a medium sized document with some text content"}
+insert {"_id": "write-021", "type": "medium", "title": "Document 21", "content": "This is a medium sized document with some text content"}
+insert {"_id": "write-022", "type": "medium", "title": "Document 22", "content": "This is a medium sized document with some text content"}
+insert {"_id": "write-023", "type": "medium", "title": "Document 23", "content": "This is a medium sized document with some text content"}
+insert {"_id": "write-024", "type": "medium", "title": "Document 24", "content": "This is a medium sized document with some text content"}
+insert {"_id": "write-025", "type": "medium", "title": "Document 25", "content": "This is a medium sized document with some text content"}
+insert {"_id": "write-026", "type": "medium", "title": "Document 26", "content": "This is a medium sized document with some text content"}
+insert {"_id": "write-027", "type": "medium", "title": "Document 27", "content": "This is a medium sized document with some text content"}
+insert {"_id": "write-028", "type": "medium", "title": "Document 28", "content": "This is a medium sized document with some text content"}
+insert {"_id": "write-029", "type": "medium", "title": "Document 29", "content": "This is a medium sized document with some text content"}
+insert {"_id": "write-030", "type": "medium", "title": "Document 30", "content": "This is a medium sized document with some text content"}
+
+# Batch 3: Large documents with nested structures (20 inserts)
+insert {"_id": "write-031", "type": "large", "user": {"name": "User 31", "email": "user31@example.com", "address": {"street": "123 Main St", "city": "NYC"}}, "metadata": {"created": 1699632031, "tags": ["tag1", "tag2", "tag3"]}}
+insert {"_id": "write-032", "type": "large", "user": {"name": "User 32", "email": "user32@example.com", "address": {"street": "124 Main St", "city": "LA"}}, "metadata": {"created": 1699632032, "tags": ["tag1", "tag2", "tag3"]}}
+insert {"_id": "write-033", "type": "large", "user": {"name": "User 33", "email": "user33@example.com", "address": {"street": "125 Main St", "city": "SF"}}, "metadata": {"created": 1699632033, "tags": ["tag1", "tag2", "tag3"]}}
+insert {"_id": "write-034", "type": "large", "user": {"name": "User 34", "email": "user34@example.com", "address": {"street": "126 Main St", "city": "SEA"}}, "metadata": {"created": 1699632034, "tags": ["tag1", "tag2", "tag3"]}}
+insert {"_id": "write-035", "type": "large", "user": {"name": "User 35", "email": "user35@example.com", "address": {"street": "127 Main St", "city": "BOS"}}, "metadata": {"created": 1699632035, "tags": ["tag1", "tag2", "tag3"]}}
+insert {"_id": "write-036", "type": "large", "user": {"name": "User 36", "email": "user36@example.com", "address": {"street": "128 Main St", "city": "CHI"}}, "metadata": {"created": 1699632036, "tags": ["tag1", "tag2", "tag3"]}}
+insert {"_id": "write-037", "type": "large", "user": {"name": "User 37", "email": "user37@example.com", "address": {"street": "129 Main St", "city": "MIA"}}, "metadata": {"created": 1699632037, "tags": ["tag1", "tag2", "tag3"]}}
+insert {"_id": "write-038", "type": "large", "user": {"name": "User 38", "email": "user38@example.com", "address": {"street": "130 Main St", "city": "DAL"}}, "metadata": {"created": 1699632038, "tags": ["tag1", "tag2", "tag3"]}}
+insert {"_id": "write-039", "type": "large", "user": {"name": "User 39", "email": "user39@example.com", "address": {"street": "131 Main St", "city": "HOU"}}, "metadata": {"created": 1699632039, "tags": ["tag1", "tag2", "tag3"]}}
+insert {"_id": "write-040", "type": "large", "user": {"name": "User 40", "email": "user40@example.com", "address": {"street": "132 Main St", "city": "PHX"}}, "metadata": {"created": 1699632040, "tags": ["tag1", "tag2", "tag3"]}}
+insert {"_id": "write-041", "type": "large", "user": {"name": "User 41", "email": "user41@example.com", "address": {"street": "133 Main St", "city": "PHI"}}, "metadata": {"created": 1699632041, "tags": ["tag1", "tag2", "tag3"]}}
+insert {"_id": "write-042", "type": "large", "user": {"name": "User 42", "email": "user42@example.com", "address": {"street": "134 Main St", "city": "DEN"}}, "metadata": {"created": 1699632042, "tags": ["tag1", "tag2", "tag3"]}}
+insert {"_id": "write-043", "type": "large", "user": {"name": "User 43", "email": "user43@example.com", "address": {"street": "135 Main St", "city": "ATL"}}, "metadata": {"created": 1699632043, "tags": ["tag1", "tag2", "tag3"]}}
+insert {"_id": "write-044", "type": "large", "user": {"name": "User 44", "email": "user44@example.com", "address": {"street": "136 Main St", "city": "POR"}}, "metadata": {"created": 1699632044, "tags": ["tag1", "tag2", "tag3"]}}
+insert {"_id": "write-045", "type": "large", "user": {"name": "User 45", "email": "user45@example.com", "address": {"street": "137 Main St", "city": "AUS"}}, "metadata": {"created": 1699632045, "tags": ["tag1", "tag2", "tag3"]}}
+insert {"_id": "write-046", "type": "large", "user": {"name": "User 46", "email": "user46@example.com", "address": {"street": "138 Main St", "city": "LV"}}, "metadata": {"created": 1699632046, "tags": ["tag1", "tag2", "tag3"]}}
+insert {"_id": "write-047", "type": "large", "user": {"name": "User 47", "email": "user47@example.com", "address": {"street": "139 Main St", "city": "MIN"}}, "metadata": {"created": 1699632047, "tags": ["tag1", "tag2", "tag3"]}}
+insert {"_id": "write-048", "type": "large", "user": {"name": "User 48", "email": "user48@example.com", "address": {"street": "140 Main St", "city": "CLE"}}, "metadata": {"created": 1699632048, "tags": ["tag1", "tag2", "tag3"]}}
+insert {"_id": "write-049", "type": "large", "user": {"name": "User 49", "email": "user49@example.com", "address": {"street": "141 Main St", "city": "SD"}}, "metadata": {"created": 1699632049, "tags": ["tag1", "tag2", "tag3"]}}
+insert {"_id": "write-050", "type": "large", "user": {"name": "User 50", "email": "user50@example.com", "address": {"street": "142 Main St", "city": "TB"}}, "metadata": {"created": 1699632050, "tags": ["tag1", "tag2", "tag3"]}}
+
+# Batch 4: Auto-generated IDs (30 inserts)
+insert {"type": "auto", "index": 51, "timestamp": 1699632051}
+insert {"type": "auto", "index": 52, "timestamp": 1699632052}
+insert {"type": "auto", "index": 53, "timestamp": 1699632053}
+insert {"type": "auto", "index": 54, "timestamp": 1699632054}
+insert {"type": "auto", "index": 55, "timestamp": 1699632055}
+insert {"type": "auto", "index": 56, "timestamp": 1699632056}
+insert {"type": "auto", "index": 57, "timestamp": 1699632057}
+insert {"type": "auto", "index": 58, "timestamp": 1699632058}
+insert {"type": "auto", "index": 59, "timestamp": 1699632059}
+insert {"type": "auto", "index": 60, "timestamp": 1699632060}
+insert {"type": "auto", "index": 61, "timestamp": 1699632061}
+insert {"type": "auto", "index": 62, "timestamp": 1699632062}
+insert {"type": "auto", "index": 63, "timestamp": 1699632063}
+insert {"type": "auto", "index": 64, "timestamp": 1699632064}
+insert {"type": "auto", "index": 65, "timestamp": 1699632065}
+insert {"type": "auto", "index": 66, "timestamp": 1699632066}
+insert {"type": "auto", "index": 67, "timestamp": 1699632067}
+insert {"type": "auto", "index": 68, "timestamp": 1699632068}
+insert {"type": "auto", "index": 69, "timestamp": 1699632069}
+insert {"type": "auto", "index": 70, "timestamp": 1699632070}
+insert {"type": "auto", "index": 71, "timestamp": 1699632071}
+insert {"type": "auto", "index": 72, "timestamp": 1699632072}
+insert {"type": "auto", "index": 73, "timestamp": 1699632073}
+insert {"type": "auto", "index": 74, "timestamp": 1699632074}
+insert {"type": "auto", "index": 75, "timestamp": 1699632075}
+insert {"type": "auto", "index": 76, "timestamp": 1699632076}
+insert {"type": "auto", "index": 77, "timestamp": 1699632077}
+insert {"type": "auto", "index": 78, "timestamp": 1699632078}
+insert {"type": "auto", "index": 79, "timestamp": 1699632079}
+insert {"type": "auto", "index": 80, "timestamp": 1699632080}
+
+# Batch 5: Array-heavy documents (20 inserts)
+insert {"_id": "write-081", "type": "arrays", "numbers": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], "strings": ["a", "b", "c", "d", "e"]}
+insert {"_id": "write-082", "type": "arrays", "numbers": [11, 12, 13, 14, 15, 16, 17, 18, 19, 20], "strings": ["f", "g", "h", "i", "j"]}
+insert {"_id": "write-083", "type": "arrays", "numbers": [21, 22, 23, 24, 25, 26, 27, 28, 29, 30], "strings": ["k", "l", "m", "n", "o"]}
+insert {"_id": "write-084", "type": "arrays", "numbers": [31, 32, 33, 34, 35, 36, 37, 38, 39, 40], "strings": ["p", "q", "r", "s", "t"]}
+insert {"_id": "write-085", "type": "arrays", "numbers": [41, 42, 43, 44, 45, 46, 47, 48, 49, 50], "strings": ["u", "v", "w", "x", "y"]}
+insert {"_id": "write-086", "type": "arrays", "numbers": [51, 52, 53, 54, 55, 56, 57, 58, 59, 60], "strings": ["aa", "bb", "cc", "dd", "ee"]}
+insert {"_id": "write-087", "type": "arrays", "numbers": [61, 62, 63, 64, 65, 66, 67, 68, 69, 70], "strings": ["ff", "gg", "hh", "ii", "jj"]}
+insert {"_id": "write-088", "type": "arrays", "numbers": [71, 72, 73, 74, 75, 76, 77, 78, 79, 80], "strings": ["kk", "ll", "mm", "nn", "oo"]}
+insert {"_id": "write-089", "type": "arrays", "numbers": [81, 82, 83, 84, 85, 86, 87, 88, 89, 90], "strings": ["pp", "qq", "rr", "ss", "tt"]}
+insert {"_id": "write-090", "type": "arrays", "numbers": [91, 92, 93, 94, 95, 96, 97, 98, 99, 100], "strings": ["uu", "vv", "ww", "xx", "yy"]}
+insert {"_id": "write-091", "type": "arrays", "numbers": [101, 102, 103, 104, 105], "strings": ["zz", "ab", "cd", "ef", "gh"]}
+insert {"_id": "write-092", "type": "arrays", "numbers": [106, 107, 108, 109, 110], "strings": ["ij", "kl", "mn", "op", "qr"]}
+insert {"_id": "write-093", "type": "arrays", "numbers": [111, 112, 113, 114, 115], "strings": ["st", "uv", "wx", "yz", "abc"]}
+insert {"_id": "write-094", "type": "arrays", "numbers": [116, 117, 118, 119, 120], "strings": ["def", "ghi", "jkl", "mno", "pqr"]}
+insert {"_id": "write-095", "type": "arrays", "numbers": [121, 122, 123, 124, 125], "strings": ["stu", "vwx", "yz1", "234", "567"]}
+insert {"_id": "write-096", "type": "arrays", "numbers": [126, 127, 128, 129, 130], "strings": ["890", "aaa", "bbb", "ccc", "ddd"]}
+insert {"_id": "write-097", "type": "arrays", "numbers": [131, 132, 133, 134, 135], "strings": ["eee", "fff", "ggg", "hhh", "iii"]}
+insert {"_id": "write-098", "type": "arrays", "numbers": [136, 137, 138, 139, 140], "strings": ["jjj", "kkk", "lll", "mmm", "nnn"]}
+insert {"_id": "write-099", "type": "arrays", "numbers": [141, 142, 143, 144, 145], "strings": ["ooo", "ppp", "qqq", "rrr", "sss"]}
+insert {"_id": "write-100", "type": "arrays", "numbers": [146, 147, 148, 149, 150], "strings": ["ttt", "uuu", "vvv", "www", "xxx"]}
+
+# Statistics
+count
+info

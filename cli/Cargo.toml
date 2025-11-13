@@ -1,0 +1,19 @@
+[package]
+name = "cli"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Зависимость от нашего ядра
+segmentum-core = { path = "../core" }
+
+# Зависимости из workspace
+anyhow = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }
+bson = { workspace = true }
+serde_json = { workspace = true }
+
+# Зависимости для CLI
+clap = { version = "4.4", features = ["derive"] }
+rustyline = "13.0"

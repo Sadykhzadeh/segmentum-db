@@ -1,0 +1,38 @@
+# E-commerce Example Script
+# Demonstrates using Segmentum DB for a simple online store
+
+# Add products to catalog
+insert {"_id": "prod-001", "name": "Laptop", "category": "electronics", "price": 999.99, "stock": 15, "brand": "TechCorp"}
+insert {"_id": "prod-002", "name": "Wireless Mouse", "category": "electronics", "price": 29.99, "stock": 50, "brand": "TechCorp"}
+insert {"_id": "prod-003", "name": "Desk Chair", "category": "furniture", "price": 199.99, "stock": 8, "brand": "ComfortLine"}
+insert {"_id": "prod-004", "name": "Coffee Mug", "category": "kitchen", "price": 12.99, "stock": 100, "brand": "HomeGoods"}
+
+# Add customer records
+insert {"_id": "user-001", "name": "Alice Johnson", "email": "alice@example.com", "memberSince": "2024-01-15", "tier": "gold"}
+insert {"_id": "user-002", "name": "Bob Smith", "email": "bob@example.com", "memberSince": "2024-03-20", "tier": "silver"}
+
+# Create orders
+insert {"_id": "order-001", "userId": "user-001", "items": [{"productId": "prod-001", "quantity": 1}, {"productId": "prod-002", "quantity": 2}], "total": 1059.97, "status": "shipped", "date": "2024-11-01"}
+insert {"_id": "order-002", "userId": "user-002", "items": [{"productId": "prod-004", "quantity": 3}], "total": 38.97, "status": "processing", "date": "2024-11-08"}
+
+# Query some records
+find prod-001
+find user-001
+find order-001
+
+# Update product stock after sale
+update prod-001 {"name": "Laptop", "category": "electronics", "price": 999.99, "stock": 14, "brand": "TechCorp"}
+update prod-002 {"name": "Wireless Mouse", "category": "electronics", "price": 29.99, "stock": 48, "brand": "TechCorp"}
+
+# Update order status
+update order-002 {"userId": "user-002", "items": [{"productId": "prod-004", "quantity": 3}], "total": 38.97, "status": "shipped", "date": "2024-11-08", "shippedDate": "2024-11-09"}
+
+# Check updated records
+find prod-001
+find order-002
+
+# Remove out of stock product
+delete prod-003
+
+# Compact database to reclaim space from updates and deletes
+compact

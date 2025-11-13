@@ -1,0 +1,27 @@
+# Rust build artifacts
+/target/
+Cargo.lock
+
+# Database files
+*.sdb
+*.sdb.compact
+
+# Log files
+*.log
+
+# IDE and editor files
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+
+# Test and temporary files
+test_*.sdb
+demo_*.sdb
+temp/
+tmp/
+
+# Backup files
+*.bak
+*~
