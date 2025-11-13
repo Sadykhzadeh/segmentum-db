@@ -140,5 +140,12 @@ jobs:
       - name: Test fragmentation demo
         run: ./target/release/cli --file /tmp/test-frag.sdb --script examples/fragmentation_demo.sdbl
 
-      - name: Test error handling demo
-        run: ./target/release/cli --file /tmp/test-errors.sdb --script examples/error_handling_demo.sdbl
+      - name: Test error handling demo (should fail)
+        run: |
+          if ./target/release/cli --file /tmp/test-errors.sdb --script examples/error_handling_demo.sdbl; then
+            echo "ERROR: Script should have failed but succeeded"
+            exit 1
+          else
+            echo "✓ Script failed as expected (testing error handling)"
+            exit 0
+          fi
