@@ -38,3 +38,9 @@ mod index;
 
 pub use db::{Database, DbInfo};
 pub use error::{DbError, Result};
+
+/// Maximum document size in bytes (16MB, same as MongoDB)
+pub const MAX_DOCUMENT_SIZE: u32 = 16 * 1024 * 1024;
+
+/// Maximum ID length in characters
+pub const MAX_ID_LENGTH: usize = 256;

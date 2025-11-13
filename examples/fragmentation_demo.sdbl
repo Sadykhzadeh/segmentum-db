@@ -1,0 +1,24 @@
+insert {"_id": "post-1", "title": "Introduction to Databases", "author": "Alice", "views": 100}
+insert {"_id": "post-2", "title": "Advanced SQL Techniques", "author": "Bob", "views": 250}
+insert {"_id": "post-3", "title": "NoSQL vs SQL", "author": "Charlie", "views": 180}
+insert {"_id": "post-4", "title": "Database Indexing", "author": "Diana", "views": 320}
+insert {"_id": "post-5", "title": "ACID Properties", "author": "Eve", "views": 290}
+insert {"_id": "post-6", "title": "Database Normalization", "author": "Frank", "views": 150}
+insert {"_id": "post-7", "title": "Transactions Deep Dive", "author": "Grace", "views": 410}
+insert {"_id": "post-8", "title": "Query Optimization", "author": "Henry", "views": 380}
+info
+update post-1 {"title": "Introduction to Databases (Updated)", "author": "Alice", "views": 150}
+update post-2 {"title": "Advanced SQL Techniques (Revised)", "author": "Bob", "views": 300}
+update post-3 {"title": "NoSQL vs SQL (2024 Edition)", "author": "Charlie", "views": 220}
+update post-4 {"title": "Database Indexing Explained", "author": "Diana", "views": 400}
+info
+delete post-5
+delete post-6
+delete post-7
+info
+update post-1 {"title": "Databases 101", "author": "Alice", "views": 200}
+update post-1 {"title": "Databases 101 - Complete Guide", "author": "Alice", "views": 250}
+info
+list
+compact
+info
