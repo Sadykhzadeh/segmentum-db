@@ -2,3 +2,4 @@
 //! Exports command execution functionality for integration tests.
 
 pub mod commands;
+pub mod repl;

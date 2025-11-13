@@ -174,3 +174,23 @@ fn test_ecommerce_workflow() {
     let order = execute_command(&mut db, "select order-1").unwrap();
     assert!(order.contains("shipped"));
 }
+
+#[test]
+fn test_script_stops_on_error() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("error_stop.sdb");
+    let mut db = Database::open(&db_path).unwrap();
+
+    // First insert succeeds
+    execute_command(&mut db, r#"insert {"_id": "doc1", "value": 1}"#).unwrap();
+
+    // Second insert should fail (duplicate ID)
+    let result = execute_command(&mut db, r#"insert {"_id": "doc1", "value": 2}"#);
+    assert!(result.is_err());
+
+    // Verify that only the first document was inserted
+    assert_eq!(db.count(), 1);
+
+    // Verify the error is about duplicate ID
+    assert!(result.unwrap_err().to_string().contains("already exists"));
+}
