@@ -16,9 +16,9 @@ insert {"_id": "order-001", "userId": "user-001", "items": [{"productId": "prod-
 insert {"_id": "order-002", "userId": "user-002", "items": [{"productId": "prod-004", "quantity": 3}], "total": 38.97, "status": "processing", "date": "2024-11-08"}
 
 # Query some records
-find prod-001
-find user-001
-find order-001
+select prod-001
+select user-001
+select order-001
 
 # Update product stock after sale
 update prod-001 {"name": "Laptop", "category": "electronics", "price": 999.99, "stock": 14, "brand": "TechCorp"}
@@ -28,8 +28,8 @@ update prod-002 {"name": "Wireless Mouse", "category": "electronics", "price": 2
 update order-002 {"userId": "user-002", "items": [{"productId": "prod-004", "quantity": 3}], "total": 38.97, "status": "shipped", "date": "2024-11-08", "shippedDate": "2024-11-09"}
 
 # Check updated records
-find prod-001
-find order-002
+select prod-001
+select order-002
 
 # Remove out of stock product
 delete prod-003

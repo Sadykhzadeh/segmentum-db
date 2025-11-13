@@ -220,6 +220,20 @@ impl Database {
         ids
     }
 
+    /// Returns all documents in the database.
+    pub fn get_all_documents(&mut self) -> Result<Vec<Document>> {
+        let mut docs = Vec::new();
+        let ids = self.list();
+
+        for id in ids {
+            if let Some(doc) = self.find(&id)? {
+                docs.push(doc);
+            }
+        }
+
+        Ok(docs)
+    }
+
     /// Runs compaction: copies only live records into a new file and atomically replaces the old one.
     pub fn compact(&mut self) -> Result<()> {
         log::info!("Starting compaction...");

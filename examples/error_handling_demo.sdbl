@@ -1,9 +1,9 @@
 insert {"_id": "valid-doc", "name": "Alice", "age": 30}
-find valid-doc
+select valid-doc
 insert {"_id": "valid-doc", "name": "Bob", "age": 25}
 insert {"_id": "another-doc", "value": 100}
 update nonexistent-id {"value": 999}
 delete nonexistent-id
-find nonexistent-id
-list
+select nonexistent-id
+select
 info

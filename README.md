@@ -34,7 +34,7 @@ Execute a script:
 >> insert {"name": "Alice", "age": 30}
 Inserted with id: 673a8f2b0000000000000001
 
->> find 673a8f2b0000000000000001
+>> select 673a8f2b0000000000000001
 { "_id": ObjectId("673a8f2b0000000000000001"), "name": "Alice", "age": 30 }
 
 >> update 673a8f2b0000000000000001 {"name": "Alice", "age": 31}
@@ -42,6 +42,19 @@ Updated doc 673a8f2b0000000000000001
 
 >> delete 673a8f2b0000000000000001
 Deleted doc 673a8f2b0000000000000001
+
+>> select
+╭──────────────────────────────┬───────────────────────────────────────────╮
+│ _id                          │ fields                                    │
+├──────────────────────────────┼───────────────────────────────────────────┤
+│ user-1                       │ name: "Alice", age: 31                    │
+│ user-2                       │ name: "Bob", age: 25                      │
+│ user-3                       │ name: "Charlie", age: 35                  │
+│ user-4                       │ name: "Diana", age: 28                    │
+│ user-5                       │ name: "Eve", age: 32                      │
+╰──────────────────────────────┴───────────────────────────────────────────╯
+
+Documents: 5
 
 >> info
 Database Statistics:
@@ -58,10 +71,11 @@ Compaction successful.
 ### Available Commands
 
 - `insert <JSON>` - Insert a document
-- `find <id>` - Find document by ID
+- `select` - Show all documents in tabular format (max 50)
+- `select *` - Show ALL documents without limit
+- `select <id>` - Find and display a specific document
 - `update <id> <JSON>` - Update a document
 - `delete <id>` - Delete a document
-- `list` - List all document IDs
 - `info` - Show database statistics and fragmentation
 - `compact` - Run garbage collection
 - `help` - Show help message
@@ -72,7 +86,7 @@ Create a script file (e.g., `commands.sdbl`):
 
 ```
 insert {"_id": "post-1", "title": "Hello World"}
-find post-1
+select post-1
 compact
 ```
 

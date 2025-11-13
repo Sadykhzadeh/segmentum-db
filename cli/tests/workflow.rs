@@ -30,8 +30,8 @@ fn test_full_crud_workflow() {
     )
     .unwrap();
 
-    // List all documents
-    let result = execute_command(&mut db, "list").unwrap();
+    // Select all documents
+    let result = execute_command(&mut db, "select").unwrap();
     assert!(result.contains("user-1"));
     assert!(result.contains("user-2"));
     assert!(result.contains("user-3"));
@@ -44,7 +44,7 @@ fn test_full_crud_workflow() {
     .unwrap();
 
     // Find updated document
-    let result = execute_command(&mut db, "find user-2").unwrap();
+    let result = execute_command(&mut db, "select user-2").unwrap();
     assert!(result.contains("Bob Updated"));
     assert!(result.contains("moderator"));
 
@@ -52,7 +52,7 @@ fn test_full_crud_workflow() {
     execute_command(&mut db, "delete user-3").unwrap();
 
     // Verify deletion
-    let result = execute_command(&mut db, "find user-3");
+    let result = execute_command(&mut db, "select user-3");
     assert!(result.is_err());
 
     // Check info shows correct state
@@ -166,11 +166,11 @@ fn test_ecommerce_workflow() {
     .unwrap();
 
     // Verify final state
-    let result = execute_command(&mut db, "list").unwrap();
+    let result = execute_command(&mut db, "select").unwrap();
     assert!(result.contains("order-1"));
     assert!(result.contains("prod-1"));
     assert!(result.contains("prod-2"));
 
-    let order = execute_command(&mut db, "find order-1").unwrap();
+    let order = execute_command(&mut db, "select order-1").unwrap();
     assert!(order.contains("shipped"));
 }

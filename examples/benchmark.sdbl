@@ -24,16 +24,16 @@ insert {"_id": "bench-019", "data": "Lorem ipsum dolor sit amet", "timestamp": 1
 insert {"_id": "bench-020", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632019, "value": 61}
 
 # Perform random reads
-find bench-010
-find bench-005
-find bench-015
-find bench-001
-find bench-020
-find bench-007
-find bench-018
-find bench-003
-find bench-012
-find bench-016
+select bench-010
+select bench-005
+select bench-015
+select bench-001
+select bench-020
+select bench-007
+select bench-018
+select bench-003
+select bench-012
+select bench-016
 
 # Update some documents
 update bench-001 {"data": "Updated content", "timestamp": 1699632100, "value": 100}
@@ -49,17 +49,17 @@ delete bench-006
 delete bench-008
 
 # More reads to verify
-find bench-001
-find bench-010
-find bench-015
-find bench-020
+select bench-001
+select bench-010
+select bench-015
+select bench-020
 
 # Run compaction
 compact
 
 # Read after compaction
-find bench-001
-find bench-005
-find bench-010
-find bench-015
-find bench-020
+select bench-001
+select bench-005
+select bench-010
+select bench-015
+select bench-020

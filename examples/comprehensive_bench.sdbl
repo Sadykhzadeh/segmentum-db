@@ -34,16 +34,16 @@ insert {"_id": "post-003", "title": "Understanding Log-Structured Storage", "aut
 # ============================================
 # Benchmark 4: Random Reads (Simulating Lookups)
 # ============================================
-find user-005
-find order-003
-find post-001
-find user-002
-find order-005
-find user-008
-find post-002
-find user-001
-find order-001
-find user-010
+select user-005
+select order-003
+select post-001
+select user-002
+select order-005
+select user-008
+select post-002
+select user-001
+select order-001
+select user-010
 
 # ============================================
 # Benchmark 5: Sequential Updates (Version Changes)
@@ -65,11 +65,11 @@ update order-003 {"userId": "user-003", "items": [{"sku": "MONITOR-001", "qty": 
 # Benchmark 7: Mixed Read/Write Operations
 # ============================================
 insert {"_id": "session-001", "userId": "user-001", "token": "abc123xyz", "createdAt": 1699632000, "expiresAt": 1699718400}
-find session-001
+select session-001
 update session-001 {"userId": "user-001", "token": "abc123xyz", "createdAt": 1699632000, "expiresAt": 1699718400, "lastActive": 1699650000}
 insert {"_id": "session-002", "userId": "user-002", "token": "def456uvw", "createdAt": 1699632100, "expiresAt": 1699718500}
-find user-001
-find session-002
+select user-001
+select session-002
 
 # ============================================
 # Benchmark 8: High-Frequency Inserts (Log Entries)
@@ -99,7 +99,7 @@ delete session-001
 # ============================================
 count
 info
-list
+select
 
 # ============================================
 # Benchmark 11: Auto-ID Generation (No Custom IDs)
@@ -116,9 +116,9 @@ insert {"type": "metric", "name": "network_out", "value": 2048.3, "timestamp": 1
 insert {"_id": "config-app", "theme": "dark", "language": "en", "notifications": true, "autoSave": true, "fontSize": 14}
 insert {"_id": "config-db", "poolSize": 10, "timeout": 5000, "maxConnections": 100, "retryAttempts": 3}
 insert {"_id": "config-cache", "enabled": true, "ttl": 3600, "maxSize": 1024, "strategy": "LRU"}
-find config-app
+select config-app
 update config-app {"theme": "light", "language": "en", "notifications": false, "autoSave": true, "fontSize": 16}
-find config-app
+select config-app
 
 # ============================================
 # Benchmark 13: Time-Series Data
@@ -135,9 +135,9 @@ insert {"_id": "ts-005", "sensor": "humidity-01", "value": 46.5, "unit": "percen
 insert {"_id": "comment-001", "postId": "post-001", "userId": "user-002", "text": "Great article!", "likes": 5, "timestamp": 1699632000}
 insert {"_id": "comment-002", "postId": "post-001", "userId": "user-003", "text": "Very informative, thanks!", "likes": 3, "timestamp": 1699632100}
 insert {"_id": "comment-003", "postId": "post-002", "userId": "user-001", "text": "Looking forward to the next part", "likes": 8, "timestamp": 1699632200}
-find comment-001
-find post-001
-find user-002
+select comment-001
+select post-001
+select user-002
 
 # ============================================
 # Benchmark 15: Compaction After Heavy Usage
@@ -150,4 +150,4 @@ info
 # Final Statistics
 # ============================================
 count
-list
+select
