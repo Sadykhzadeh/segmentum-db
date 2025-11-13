@@ -1,0 +1,154 @@
+//! Integration tests for script execution behavior.
+
+use cli::repl::run_script;
+use segmentum_core::Database;
+use std::fs;
+use tempfile::tempdir;
+
+#[test]
+fn test_script_stops_on_error() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("script_error.sdb");
+    let script_path = dir.path().join("error_script.sdbl");
+
+    // Create a script with an error in the middle
+    let script_content = r#"
+insert {"_id": "doc1", "value": 1}
+insert {"_id": "doc1", "value": 2}
+insert {"_id": "doc2", "value": 3}
+select
+"#;
+
+    fs::write(&script_path, script_content).unwrap();
+
+    let mut db = Database::open(&db_path).unwrap();
+    let result = run_script(&mut db, &script_path);
+
+    // Script should fail
+    assert!(result.is_err());
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("Script execution stopped")
+    );
+
+    // Only the first document should be inserted
+    assert_eq!(db.count(), 1);
+
+    // doc1 should exist, doc2 should not
+    assert!(db.find("doc1").unwrap().is_some());
+    assert!(db.find("doc2").unwrap().is_none());
+}
+
+#[test]
+fn test_script_succeeds_with_valid_commands() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("script_success.sdb");
+    let script_path = dir.path().join("success_script.sdbl");
+
+    // Create a valid script
+    let script_content = r#"
+insert {"_id": "user1", "name": "Alice"}
+insert {"_id": "user2", "name": "Bob"}
+insert {"_id": "user3", "name": "Charlie"}
+"#;
+
+    fs::write(&script_path, script_content).unwrap();
+
+    let mut db = Database::open(&db_path).unwrap();
+    let result = run_script(&mut db, &script_path);
+
+    // Script should succeed
+    assert!(result.is_ok());
+
+    // All documents should be inserted
+    assert_eq!(db.count(), 3);
+    assert!(db.find("user1").unwrap().is_some());
+    assert!(db.find("user2").unwrap().is_some());
+    assert!(db.find("user3").unwrap().is_some());
+}
+
+#[test]
+fn test_script_with_comments_and_empty_lines() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("script_comments.sdb");
+    let script_path = dir.path().join("comments_script.sdbl");
+
+    // Create a script with comments and empty lines
+    let script_content = r#"
+# This is a comment
+insert {"_id": "test1", "data": "value1"}
+
+# Another comment
+
+insert {"_id": "test2", "data": "value2"}
+# Final comment
+"#;
+
+    fs::write(&script_path, script_content).unwrap();
+
+    let mut db = Database::open(&db_path).unwrap();
+    let result = run_script(&mut db, &script_path);
+
+    // Script should succeed
+    assert!(result.is_ok());
+
+    // Both documents should be inserted
+    assert_eq!(db.count(), 2);
+}
+
+#[test]
+fn test_script_stops_on_validation_error() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("script_validation.sdb");
+    let script_path = dir.path().join("validation_script.sdbl");
+
+    // Create a script with a validation error (empty ID)
+    let script_content = r#"
+insert {"_id": "valid1", "value": 1}
+insert {"_id": "", "value": 2}
+insert {"_id": "valid2", "value": 3}
+"#;
+
+    fs::write(&script_path, script_content).unwrap();
+
+    let mut db = Database::open(&db_path).unwrap();
+    let result = run_script(&mut db, &script_path);
+
+    // Script should fail
+    assert!(result.is_err());
+
+    // Only the first document should be inserted
+    assert_eq!(db.count(), 1);
+    assert!(db.find("valid1").unwrap().is_some());
+    assert!(db.find("valid2").unwrap().is_none());
+}
+
+#[test]
+fn test_script_stops_on_select_error() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("script_select_error.sdb");
+    let script_path = dir.path().join("select_error_script.sdbl");
+
+    // Create a script that tries to select a non-existent document
+    let script_content = r#"
+insert {"_id": "exists", "value": 1}
+select nonexistent
+insert {"_id": "should-not-insert", "value": 2}
+"#;
+
+    fs::write(&script_path, script_content).unwrap();
+
+    let mut db = Database::open(&db_path).unwrap();
+    let result = run_script(&mut db, &script_path);
+
+    // Script should fail
+    assert!(result.is_err());
+    assert!(result.unwrap_err().to_string().contains("not found"));
+
+    // Only the first document should exist
+    assert_eq!(db.count(), 1);
+    assert!(db.find("exists").unwrap().is_some());
+    assert!(db.find("should-not-insert").unwrap().is_none());
+}
