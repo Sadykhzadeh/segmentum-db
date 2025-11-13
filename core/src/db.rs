@@ -6,14 +6,19 @@ use bson::{oid::ObjectId, Document};
 
 use crate::error::{DbError, Result};
 use crate::index::{extract_id_as_string, Index, IndexEntry};
+use crate::{MAX_DOCUMENT_SIZE, MAX_ID_LENGTH};
 
 /// Database statistics information.
 #[derive(Debug, Clone)]
 pub struct DbInfo {
-    /// Total number of documents in the database.
+    /// Total number of live documents in the database.
     pub document_count: usize,
     /// Total file size in bytes.
     pub file_size_bytes: u64,
+    /// Estimated size after compaction in bytes.
+    pub estimated_compacted_size: u64,
+    /// Fragmentation percentage (0-100).
+    pub fragmentation_percent: f64,
 }
 
 /// A simple append-only log-structured document database.
@@ -96,11 +101,17 @@ impl Database {
             }
         };
 
+        // Validate ID
+        self.validate_id(&id)?;
+
         if self.index.contains_key(&id) {
             return Err(DbError::AlreadyExists(id));
         }
 
-        let data = bson::to_vec(&doc)?;
+        // Serialize and validate document size
+        let data = bson::to_vec(&doc).map_err(|e| DbError::InvalidDocument(e.to_string()))?;
+        self.validate_document_size(&data)?;
+
         let size = data.len() as u32;
         self.file.seek(SeekFrom::End(0))?;
         self.file.write_all(&size.to_le_bytes())?;
@@ -122,11 +133,18 @@ impl Database {
     /// Updates an existing document (append-only). The provided document must have the same `_id`.
     pub fn update(&mut self, doc: Document) -> Result<()> {
         let id = extract_id_as_string(&doc).ok_or(DbError::InvalidCommand)?;
+
+        // Validate ID
+        self.validate_id(&id)?;
+
         if !self.index.contains_key(&id) {
             return Err(DbError::NotFound(id));
         }
 
-        let data = bson::to_vec(&doc)?;
+        // Serialize and validate document size
+        let data = bson::to_vec(&doc).map_err(|e| DbError::InvalidDocument(e.to_string()))?;
+        self.validate_document_size(&data)?;
+
         let size = data.len() as u32;
         self.file.seek(SeekFrom::End(0))?;
         self.file.write_all(&size.to_le_bytes())?;
@@ -171,14 +189,27 @@ impl Database {
         self.index.len()
     }
 
-    /// Returns database statistics.
+    /// Returns database statistics including fragmentation info.
     pub fn info(&mut self) -> Result<DbInfo> {
         let file_size = self.file.metadata()?.len();
         let doc_count = self.index.len();
 
+        // Calculate estimated size after compaction
+        // Each document: 4 bytes (length prefix) + document data
+        let estimated_size: u64 = self.index.values().map(|entry| 4 + entry.size as u64).sum();
+
+        // Calculate fragmentation percentage
+        let fragmentation = if file_size > 0 {
+            ((file_size as f64 - estimated_size as f64) / file_size as f64 * 100.0).max(0.0)
+        } else {
+            0.0
+        };
+
         Ok(DbInfo {
             document_count: doc_count,
             file_size_bytes: file_size,
+            estimated_compacted_size: estimated_size,
+            fragmentation_percent: fragmentation,
         })
     }
 
@@ -238,6 +269,39 @@ impl Database {
         log::info!("Compaction finished.");
         Ok(())
     }
+
+    /// Validates document ID against constraints.
+    fn validate_id(&self, id: &str) -> Result<()> {
+        if id.is_empty() {
+            return Err(DbError::EmptyId);
+        }
+
+        if id.len() > MAX_ID_LENGTH {
+            return Err(DbError::IdTooLong {
+                id: if id.len() > 50 {
+                    format!("{}...", &id[..50])
+                } else {
+                    id.to_string()
+                },
+                length: id.len(),
+                max: MAX_ID_LENGTH,
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Validates document size against maximum limit.
+    fn validate_document_size(&self, data: &[u8]) -> Result<()> {
+        let size = data.len();
+        if size > MAX_DOCUMENT_SIZE as usize {
+            return Err(DbError::DocumentTooLarge {
+                size,
+                max: MAX_DOCUMENT_SIZE,
+            });
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -281,6 +345,487 @@ mod tests {
         let mut db2 = Database::open(&db_path)?;
         assert!(db2.find(&id1)?.is_some());
         assert!(db2.find(&id2)?.is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_insert_duplicate_id_fails() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_dup.sdb");
+        let mut db = Database::open(&db_path)?;
+
+        db.insert(doc! { "_id": "duplicate", "value": 1 })?;
+        let result = db.insert(doc! { "_id": "duplicate", "value": 2 });
+
+        assert!(result.is_err());
+        match result {
+            Err(DbError::AlreadyExists(id)) => assert_eq!(id, "duplicate"),
+            _ => panic!("Expected AlreadyExists error"),
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_find_nonexistent_returns_none() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_find.sdb");
+        let mut db = Database::open(&db_path)?;
+
+        let result = db.find("nonexistent-id")?;
+        assert_eq!(result, None);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_update_nonexistent_fails() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_update.sdb");
+        let mut db = Database::open(&db_path)?;
+
+        let result = db.update(doc! { "_id": "does-not-exist", "value": 42 });
+
+        assert!(result.is_err());
+        match result {
+            Err(DbError::NotFound(id)) => assert_eq!(id, "does-not-exist"),
+            _ => panic!("Expected NotFound error"),
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_delete_nonexistent_returns_false() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_delete.sdb");
+        let mut db = Database::open(&db_path)?;
+
+        let result = db.delete("nonexistent")?;
+        assert!(!result);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_compact_empty_database() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_compact_empty.sdb");
+        let mut db = Database::open(&db_path)?;
+
+        db.compact()?;
+        assert_eq!(db.count(), 0);
+
+        let info = db.info()?;
+        assert_eq!(info.document_count, 0);
+        assert_eq!(info.file_size_bytes, 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_compact_all_deleted() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_compact_all_del.sdb");
+        let mut db = Database::open(&db_path)?;
+
+        let id1 = db.insert(doc! { "value": 1 })?;
+        let id2 = db.insert(doc! { "value": 2 })?;
+        let id3 = db.insert(doc! { "value": 3 })?;
+
+        db.delete(&id1)?;
+        db.delete(&id2)?;
+        db.delete(&id3)?;
+
+        let pre_info = db.info()?;
+        assert!(pre_info.file_size_bytes > 0);
+        assert!(pre_info.fragmentation_percent > 90.0);
+
+        db.compact()?;
+
+        let post_info = db.info()?;
+        assert_eq!(post_info.document_count, 0);
+        assert_eq!(post_info.file_size_bytes, 0);
+        assert_eq!(post_info.fragmentation_percent, 0.0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_large_document_insert() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_large.sdb");
+        let mut db = Database::open(&db_path)?;
+
+        // Create a large document with 1000 fields
+        let mut large_doc = doc! { "_id": "large-doc" };
+        for i in 0..1000 {
+            large_doc.insert(format!("field_{}", i), format!("value_{}", i));
+        }
+
+        let id = db.insert(large_doc.clone())?;
+        let retrieved = db.find(&id)?.unwrap();
+
+        assert_eq!(retrieved.get_str("field_0").unwrap(), "value_0");
+        assert_eq!(retrieved.get_str("field_999").unwrap(), "value_999");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_many_documents_performance() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_many.sdb");
+        let mut db = Database::open(&db_path)?;
+
+        // Insert 100 documents
+        let mut ids = Vec::new();
+        for i in 0..100 {
+            let id = db.insert(doc! {
+                "index": i,
+                "name": format!("doc-{}", i),
+                "data": format!("some data {}", i)
+            })?;
+            ids.push(id);
+        }
+
+        assert_eq!(db.count(), 100);
+
+        // Verify all can be found
+        for id in &ids {
+            assert!(db.find(id)?.is_some());
+        }
+
+        // Delete every other document
+        for (i, id) in ids.iter().enumerate() {
+            if i % 2 == 0 {
+                db.delete(id)?;
+            }
+        }
+
+        assert_eq!(db.count(), 50);
+
+        // Compact and verify
+        db.compact()?;
+        assert_eq!(db.count(), 50);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_info_fragmentation_calculation() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_frag.sdb");
+        let mut db = Database::open(&db_path)?;
+
+        // Fresh database should have 0% fragmentation
+        let info = db.info()?;
+        assert_eq!(info.fragmentation_percent, 0.0);
+
+        // Insert some documents
+        let id1 = db.insert(doc! { "value": "test1" })?;
+        let id2 = db.insert(doc! { "value": "test2" })?;
+        let id3 = db.insert(doc! { "value": "test3" })?;
+
+        let info = db.info()?;
+        assert!(info.fragmentation_percent < 1.0); // Should be nearly 0
+
+        // Update and delete to create fragmentation
+        db.update(doc! { "_id": &id1, "value": "updated1" })?;
+        db.update(doc! { "_id": &id2, "value": "updated2" })?;
+        db.delete(&id3)?;
+
+        let info = db.info()?;
+        assert!(info.fragmentation_percent > 30.0);
+
+        // After compaction, should be 0 again
+        db.compact()?;
+        let info = db.info()?;
+        assert_eq!(info.fragmentation_percent, 0.0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_list_documents() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_list.sdb");
+        let mut db = Database::open(&db_path)?;
+
+        // Empty database
+        let list = db.list();
+        assert_eq!(list.len(), 0);
+
+        // Insert with custom IDs
+        db.insert(doc! { "_id": "zebra", "value": 1 })?;
+        db.insert(doc! { "_id": "alpha", "value": 2 })?;
+        db.insert(doc! { "_id": "beta", "value": 3 })?;
+
+        let list = db.list();
+        assert_eq!(list.len(), 3);
+        // Should be sorted
+        assert_eq!(list, vec!["alpha", "beta", "zebra"]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_update_changes_document() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_update_doc.sdb");
+        let mut db = Database::open(&db_path)?;
+
+        let id = db.insert(doc! { "_id": "test", "name": "Alice", "age": 30 })?;
+
+        let original = db.find(&id)?.unwrap();
+        assert_eq!(original.get_str("name").unwrap(), "Alice");
+        assert_eq!(original.get_i32("age").unwrap(), 30);
+
+        db.update(doc! { "_id": "test", "name": "Bob", "age": 25, "city": "NYC" })?;
+
+        let updated = db.find(&id)?.unwrap();
+        assert_eq!(updated.get_str("name").unwrap(), "Bob");
+        assert_eq!(updated.get_i32("age").unwrap(), 25);
+        assert_eq!(updated.get_str("city").unwrap(), "NYC");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_rebuild_index_after_reopen() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_rebuild.sdb");
+
+        let mut ids = Vec::new();
+        {
+            let mut db = Database::open(&db_path)?;
+            for i in 0..10 {
+                let id = db.insert(doc! { "value": i })?;
+                ids.push(id);
+            }
+            assert_eq!(db.count(), 10);
+        }
+
+        // Reopen and verify index is rebuilt correctly
+        {
+            let mut db = Database::open(&db_path)?;
+            assert_eq!(db.count(), 10);
+
+            for id in &ids {
+                assert!(db.find(id)?.is_some());
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_multiple_updates_same_document() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_multi_update.sdb");
+        let mut db = Database::open(&db_path)?;
+
+        db.insert(doc! { "_id": "doc", "counter": 0 })?;
+
+        for i in 1..=10 {
+            db.update(doc! { "_id": "doc", "counter": i })?;
+        }
+
+        let final_doc = db.find("doc")?.unwrap();
+        assert_eq!(final_doc.get_i32("counter").unwrap(), 10);
+
+        // Should have high fragmentation from old versions
+        let info = db.info()?;
+        assert!(info.fragmentation_percent > 80.0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_insert_without_id_generates_objectid() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_gen_id.sdb");
+        let mut db = Database::open(&db_path)?;
+
+        let id = db.insert(doc! { "name": "test" })?;
+
+        // Should be a valid ObjectId hex string (24 characters)
+        assert_eq!(id.len(), 24);
+
+        let doc = db.find(&id)?.unwrap();
+        assert_eq!(doc.get_str("name").unwrap(), "test");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_count_accuracy() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_count.sdb");
+        let mut db = Database::open(&db_path)?;
+
+        assert_eq!(db.count(), 0);
+
+        let id1 = db.insert(doc! { "value": 1 })?;
+        assert_eq!(db.count(), 1);
+
+        let id2 = db.insert(doc! { "value": 2 })?;
+        assert_eq!(db.count(), 2);
+
+        db.delete(&id1)?;
+        assert_eq!(db.count(), 1);
+
+        db.update(doc! { "_id": &id2, "value": 3 })?;
+        assert_eq!(db.count(), 1); // Update shouldn't change count
+
+        db.delete(&id2)?;
+        assert_eq!(db.count(), 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_special_characters_in_id() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_special.sdb");
+        let mut db = Database::open(&db_path)?;
+
+        let special_ids = vec![
+            "id-with-dashes",
+            "id_with_underscores",
+            "id.with.dots",
+            "id:with:colons",
+            "id@with@symbols",
+            "id with spaces",
+        ];
+
+        for special_id in &special_ids {
+            db.insert(doc! { "_id": special_id, "value": "test" })?;
+        }
+
+        for special_id in &special_ids {
+            assert!(db.find(special_id)?.is_some());
+        }
+
+        assert_eq!(db.count(), special_ids.len());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_empty_id_validation() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_empty_id.sdb");
+        let mut db = Database::open(&db_path)?;
+
+        let result = db.insert(doc! { "_id": "", "value": 1 });
+        assert!(result.is_err());
+        match result {
+            Err(DbError::EmptyId) => {}
+            _ => panic!("Expected EmptyId error"),
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_id_too_long_validation() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_long_id.sdb");
+        let mut db = Database::open(&db_path)?;
+
+        let long_id = "x".repeat(300);
+        let result = db.insert(doc! { "_id": &long_id, "value": 1 });
+
+        assert!(result.is_err());
+        match result {
+            Err(DbError::IdTooLong { length, max, .. }) => {
+                assert_eq!(length, 300);
+                assert_eq!(max, 256);
+            }
+            _ => panic!("Expected IdTooLong error"),
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_document_size_validation() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_size.sdb");
+        let mut db = Database::open(&db_path)?;
+
+        // Create a document that's too large (> 16MB)
+        let huge_string = "x".repeat(17 * 1024 * 1024); // 17MB
+        let result = db.insert(doc! { "_id": "huge", "data": huge_string });
+
+        assert!(result.is_err());
+        match result {
+            Err(DbError::DocumentTooLarge { size, max }) => {
+                assert!(size > max as usize);
+                assert_eq!(max, 16 * 1024 * 1024);
+            }
+            _ => panic!("Expected DocumentTooLarge error"),
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_valid_id_lengths() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_valid_ids.sdb");
+        let mut db = Database::open(&db_path)?;
+
+        // Test boundary cases
+        let id_255 = "x".repeat(255);
+        let id_256 = "y".repeat(256);
+
+        // 255 chars should work
+        db.insert(doc! { "_id": &id_255, "value": 1 })?;
+        assert!(db.find(&id_255)?.is_some());
+
+        // 256 chars should work (exactly at limit)
+        db.insert(doc! { "_id": &id_256, "value": 2 })?;
+        assert!(db.find(&id_256)?.is_some());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_update_validates_id() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_update_val.sdb");
+        let mut db = Database::open(&db_path)?;
+
+        db.insert(doc! { "_id": "valid", "value": 1 })?;
+
+        // Try to update with empty ID
+        let result = db.update(doc! { "_id": "", "value": 2 });
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), DbError::EmptyId));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_update_validates_document_size() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_update_size.sdb");
+        let mut db = Database::open(&db_path)?;
+
+        db.insert(doc! { "_id": "doc", "value": 1 })?;
+
+        // Try to update with huge document
+        let huge_string = "x".repeat(17 * 1024 * 1024);
+        let result = db.update(doc! { "_id": "doc", "data": huge_string });
+
+        assert!(result.is_err());
+        assert!(matches!(
+            result.unwrap_err(),
+            DbError::DocumentTooLarge { .. }
+        ));
 
         Ok(())
     }
