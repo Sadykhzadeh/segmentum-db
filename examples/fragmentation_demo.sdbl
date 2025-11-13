@@ -19,6 +19,6 @@ info
 update post-1 {"title": "Databases 101", "author": "Alice", "views": 200}
 update post-1 {"title": "Databases 101 - Complete Guide", "author": "Alice", "views": 250}
 info
-list
+select
 compact
 info

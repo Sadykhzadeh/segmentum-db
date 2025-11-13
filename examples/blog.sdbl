@@ -7,15 +7,15 @@ insert {"_id": "post-2", "title": "Building Databases from Scratch", "author": "
 insert {"_id": "post-3", "title": "Draft: Advanced Rust Patterns", "author": "Alice", "content": "Work in progress...", "tags": ["rust", "advanced"], "published": false}
 
 # Read posts
-find post-1
-find post-2
-find post-3
+select post-1
+select post-2
+select post-3
 
 # Update a post (publish the draft)
 update post-3 {"title": "Advanced Rust Patterns", "author": "Alice", "content": "Deep dive into Rust design patterns...", "tags": ["rust", "advanced", "patterns"], "published": true}
 
 # Verify the update
-find post-3
+select post-3
 
 # Delete a post
 delete post-2

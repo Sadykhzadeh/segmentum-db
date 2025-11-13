@@ -1,4 +1,6 @@
 use segmentum_core::{Database, DbError};
+use std::collections::BTreeSet;
+use tabled::{settings::Style, Table, Tabled};
 
 /// Parses and executes a single command line.
 pub fn execute_command(db: &mut Database, line: &str) -> Result<String, DbError> {
@@ -14,11 +16,10 @@ pub fn execute_command(db: &mut Database, line: &str) -> Result<String, DbError>
 
     match cmd.as_str() {
         "insert" => handle_insert(db, rest),
-        "find" => handle_find(db, rest),
         "update" => handle_update(db, rest),
         "delete" => handle_delete(db, rest),
         "compact" => handle_compact(db),
-        "list" => handle_list(db),
+        "select" => handle_select(db, rest),
         "info" => handle_info(db),
         "help" => handle_help(),
         _ => Err(DbError::InvalidCommand),
@@ -34,17 +35,6 @@ fn handle_insert(db: &mut Database, args: &str) -> Result<String, DbError> {
         serde_json::from_str(args).map_err(|_| DbError::InvalidCommand)?;
     let id = db.insert(bson_doc)?;
     Ok(format!("Inserted with id: {}", id))
-}
-
-fn handle_find(db: &mut Database, args: &str) -> Result<String, DbError> {
-    if args.is_empty() {
-        return Err(DbError::InvalidCommand);
-    }
-
-    match db.find(args)? {
-        Some(doc) => Ok(format!("{}", doc)),
-        None => Err(DbError::NotFound(args.to_string())),
-    }
 }
 
 fn handle_update(db: &mut Database, args: &str) -> Result<String, DbError> {
@@ -78,12 +68,131 @@ fn handle_compact(db: &mut Database) -> Result<String, DbError> {
     Ok("Compaction successful.".to_string())
 }
 
-fn handle_list(db: &mut Database) -> Result<String, DbError> {
-    let ids = db.list();
-    if ids.is_empty() {
-        Ok("No documents in database.".to_string())
+fn handle_select(db: &mut Database, args: &str) -> Result<String, DbError> {
+    const DEFAULT_LIMIT: usize = 50;
+
+    let args = args.trim();
+
+    // Case 1: select <id> - show specific document (replaces find)
+    if !args.is_empty() && args != "*" {
+        match db.find(args)? {
+            Some(doc) => return Ok(format!("{}", doc)),
+            None => return Err(DbError::NotFound(args.to_string())),
+        }
+    }
+
+    // Case 2: select or select * - show all documents in table
+    let docs = db.get_all_documents()?;
+
+    if docs.is_empty() {
+        return Ok("No documents in database.".to_string());
+    }
+
+    let total_docs = docs.len();
+    let show_all = args == "*";
+    let limited = !show_all && total_docs > DEFAULT_LIMIT;
+    let docs_to_show = if limited {
+        &docs[..DEFAULT_LIMIT]
     } else {
-        Ok(format!("Documents ({}): {}", ids.len(), ids.join(", ")))
+        &docs[..]
+    };
+
+    // Collect all unique field names across documents to show
+    let mut all_fields = BTreeSet::new();
+    all_fields.insert("_id".to_string()); // Always show _id first
+
+    for doc in docs_to_show {
+        for key in doc.keys() {
+            if key != "_id" {
+                all_fields.insert(key.clone());
+            }
+        }
+    }
+
+    let field_list: Vec<String> = all_fields.into_iter().collect();
+
+    // Build table rows
+    #[derive(Tabled)]
+    struct Row {
+        #[tabled(rename = "_id")]
+        id: String,
+        #[tabled(rename = "fields")]
+        fields: String,
+    }
+
+    let mut rows = Vec::new();
+    for doc in docs_to_show {
+        let id = if let Some(bson::Bson::ObjectId(oid)) = doc.get("_id") {
+            oid.to_hex()
+        } else if let Some(bson::Bson::String(s)) = doc.get("_id") {
+            s.clone()
+        } else {
+            "unknown".to_string()
+        };
+
+        // Build field values
+        let mut field_values = Vec::new();
+        for field in &field_list[1..] {
+            // Skip _id as it's already shown
+            if let Some(value) = doc.get(field) {
+                let val_str = format_bson_value(value);
+                field_values.push(format!("{}: {}", field, val_str));
+            }
+        }
+
+        rows.push(Row {
+            id,
+            fields: field_values.join(", "),
+        });
+    }
+
+    let mut table = Table::new(rows);
+    table.with(Style::rounded());
+
+    let mut output = format!("{}\n\n", table);
+
+    if limited {
+        output.push_str(&format!(
+            "Showing {} of {} documents. Use 'select *' to show all.\n",
+            DEFAULT_LIMIT, total_docs
+        ));
+    } else {
+        output.push_str(&format!("Documents: {}", total_docs));
+    }
+
+    Ok(output)
+}
+
+fn format_bson_value(value: &bson::Bson) -> String {
+    match value {
+        bson::Bson::String(s) => {
+            if s.len() > 50 {
+                format!("\"{}...\"", &s[..47])
+            } else {
+                format!("\"{}\"", s)
+            }
+        }
+        bson::Bson::Int32(i) => i.to_string(),
+        bson::Bson::Int64(i) => i.to_string(),
+        bson::Bson::Double(d) => format!("{:.2}", d),
+        bson::Bson::Boolean(b) => b.to_string(),
+        bson::Bson::Null => "null".to_string(),
+        bson::Bson::Array(arr) => {
+            if arr.is_empty() {
+                "[]".to_string()
+            } else {
+                format!("[{} items]", arr.len())
+            }
+        }
+        bson::Bson::Document(doc) => {
+            if doc.is_empty() {
+                "{}".to_string()
+            } else {
+                format!("{{{} fields}}", doc.len())
+            }
+        }
+        bson::Bson::ObjectId(oid) => oid.to_hex(),
+        _ => format!("{:?}", value),
     }
 }
 
@@ -125,16 +234,16 @@ fn handle_help() -> Result<String, DbError> {
   insert <JSON>          Insert a new document
                          Example: insert {"name": "Alice", "age": 30}
 
-  find <id>              Find document by ID
-                         Example: find user-123
-
   update <id> <JSON>     Update an existing document
                          Example: update user-123 {"name": "Bob", "age": 31}
 
   delete <id>            Delete document by ID
                          Example: delete user-123
 
-  list                   List all document IDs
+  select [<id>|*]        Query and display documents
+                         select          - show first 50 documents (or all if ≤50)
+                         select user-123 - show specific document by ID
+                         select *        - show all documents without limit
 
   info                   Show database statistics and fragmentation
                          Displays live documents, file size, and compaction recommendations
@@ -178,12 +287,19 @@ mod tests {
     }
 
     #[test]
-    fn test_find_command() {
+    fn test_select_specific_id() {
         let (mut db, _dir) = create_test_db();
         execute_command(&mut db, r#"insert {"_id": "find-me", "data": "test"}"#).unwrap();
-        let result = execute_command(&mut db, "find find-me");
-        assert!(result.is_ok());
-        assert!(result.unwrap().contains("find-me"));
+        execute_command(&mut db, r#"insert {"_id": "other-doc", "data": "other"}"#).unwrap();
+
+        let result = execute_command(&mut db, "select find-me").unwrap();
+
+        // Should return single document, not a table
+        assert!(result.contains("find-me"));
+        assert!(result.contains("test"));
+        assert!(!result.contains("other-doc")); // Should NOT contain other documents
+        assert!(!result.contains("╭")); // Should NOT be a table format
+        assert!(!result.contains("Documents:")); // Should NOT have document count
     }
 
     #[test]
@@ -203,12 +319,76 @@ mod tests {
     }
 
     #[test]
-    fn test_list_command() {
+    fn test_select_all_command() {
         let (mut db, _dir) = create_test_db();
-        execute_command(&mut db, r#"insert {"_id": "id1", "value": 1}"#).unwrap();
-        let result = execute_command(&mut db, "list");
+        execute_command(&mut db, r#"insert {"_id": "id1", "name": "test"}"#).unwrap();
+        let result = execute_command(&mut db, "select");
         assert!(result.is_ok());
         assert!(result.unwrap().contains("id1"));
+    }
+
+    #[test]
+    fn test_select_with_limit() {
+        let (mut db, _dir) = create_test_db();
+        // Insert more than 50 documents
+        for i in 1..=60 {
+            execute_command(
+                &mut db,
+                &format!(r#"insert {{"_id": "doc-{}", "value": {}}}"#, i, i),
+            )
+            .unwrap();
+        }
+        let result = execute_command(&mut db, "select").unwrap();
+        assert!(result.contains("Showing 50 of 60 documents"));
+        assert!(result.contains("select *"));
+    }
+
+    #[test]
+    fn test_select_star_shows_all() {
+        let (mut db, _dir) = create_test_db();
+        // Insert more than 50 documents
+        for i in 1..=60 {
+            execute_command(
+                &mut db,
+                &format!(r#"insert {{"_id": "doc-{}", "value": {}}}"#, i, i),
+            )
+            .unwrap();
+        }
+        let result = execute_command(&mut db, "select *").unwrap();
+        assert!(result.contains("Documents: 60"));
+        assert!(!result.contains("Showing"));
+    }
+
+    #[test]
+    fn test_select_nonexistent_returns_error() {
+        let (mut db, _dir) = create_test_db();
+        let result = execute_command(&mut db, "select nonexistent-id");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_select_small_dataset_no_limit_message() {
+        let (mut db, _dir) = create_test_db();
+        // Insert exactly 50 documents (at the limit)
+        for i in 1..=50 {
+            execute_command(
+                &mut db,
+                &format!(r#"insert {{"_id": "doc-{}", "value": {}}}"#, i, i),
+            )
+            .unwrap();
+        }
+        let result = execute_command(&mut db, "select").unwrap();
+        // Should show all without limit message
+        assert!(result.contains("Documents: 50"));
+        assert!(!result.contains("Showing"));
+        assert!(!result.contains("select *"));
+    }
+
+    #[test]
+    fn test_select_empty_database() {
+        let (mut db, _dir) = create_test_db();
+        let result = execute_command(&mut db, "select").unwrap();
+        assert_eq!(result, "No documents in database.");
     }
 
     #[test]
@@ -256,7 +436,7 @@ mod tests {
         let (mut db, _dir) = create_test_db();
         let result = execute_command(&mut db, r#"INSERT {"_id": "test1", "value": 1}"#);
         assert!(result.is_ok());
-        let result = execute_command(&mut db, "FiNd test1");
+        let result = execute_command(&mut db, "SeLeCt test1");
         assert!(result.is_ok());
     }
 
@@ -264,7 +444,6 @@ mod tests {
     fn test_missing_arguments() {
         let (mut db, _dir) = create_test_db();
         assert!(execute_command(&mut db, "insert").is_err());
-        assert!(execute_command(&mut db, "find").is_err());
         assert!(execute_command(&mut db, "update").is_err());
         assert!(execute_command(&mut db, "delete").is_err());
     }
