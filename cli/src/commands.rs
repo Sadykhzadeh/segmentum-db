@@ -1,6 +1,6 @@
 use segmentum_core::{Database, DbError};
 use std::collections::BTreeSet;
-use tabled::{settings::Style, Table, Tabled};
+use tabled::{Table, Tabled, settings::Style};
 
 /// Parses and executes a single command line.
 pub fn execute_command(db: &mut Database, line: &str) -> Result<String, DbError> {

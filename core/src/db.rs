@@ -1,11 +1,11 @@
-use std::fs::{rename, File, OpenOptions};
+use std::fs::{File, OpenOptions, rename};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use bson::{oid::ObjectId, Document};
+use bson::{Document, oid::ObjectId};
 
 use crate::error::{DbError, Result};
-use crate::index::{extract_id_as_string, Index, IndexEntry};
+use crate::index::{Index, IndexEntry, extract_id_as_string};
 use crate::{MAX_DOCUMENT_SIZE, MAX_ID_LENGTH};
 
 /// Database statistics information.
