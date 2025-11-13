@@ -33,12 +33,24 @@ pub fn run_repl(db: &mut Database) -> anyhow::Result<()> {
         match readline {
             Ok(line) => {
                 let _ = rl.add_history_entry(line.as_str());
-                if line.trim().eq_ignore_ascii_case("exit") {
-                    break;
-                }
-                match execute_command(db, &line) {
-                    Ok(response) => println!("{}", response),
-                    Err(e) => eprintln!("Error: {}", e),
+
+                // Support multi-line paste by processing each line separately
+                for cmd_line in line.lines() {
+                    let trimmed = cmd_line.trim();
+
+                    // Skip empty lines
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+
+                    if trimmed.eq_ignore_ascii_case("exit") {
+                        return Ok(());
+                    }
+
+                    match execute_command(db, trimmed) {
+                        Ok(response) => println!("{}", response),
+                        Err(e) => eprintln!("Error: {}", e),
+                    }
                 }
             }
             Err(_) => break, // Ctrl-D or other error
