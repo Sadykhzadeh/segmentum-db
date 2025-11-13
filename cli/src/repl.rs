@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use crate::commands::execute_command;
 
 /// Runs commands from a script file.
+/// Stops execution on the first error.
 pub fn run_script(db: &mut Database, path: &PathBuf) -> anyhow::Result<()> {
     let script_content = fs::read_to_string(path)?;
     for line in script_content.lines() {
@@ -17,7 +18,13 @@ pub fn run_script(db: &mut Database, path: &PathBuf) -> anyhow::Result<()> {
         println!("> {}", trimmed);
         match execute_command(db, trimmed) {
             Ok(response) => println!("{}", response),
-            Err(e) => eprintln!("Error: {}", e),
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                return Err(anyhow::anyhow!(
+                    "Script execution stopped due to error: {}",
+                    e
+                ));
+            }
         }
     }
     Ok(())
