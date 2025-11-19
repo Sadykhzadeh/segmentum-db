@@ -1,0 +1,48 @@
+# Website Analytics Dashboard Example
+# Showcases various chart types: Line (page views over time), Pie (traffic sources), Bar (page performance)
+
+# Page views over time (hourly for one day)
+insert {"_id": "pv-00", "metric": "pageviews", "value": 1250, "hour": 0, "timestamp": 1699632000, "date": "2024-11-10"}
+insert {"_id": "pv-01", "metric": "pageviews", "value": 980, "hour": 1, "timestamp": 1699635600, "date": "2024-11-10"}
+insert {"_id": "pv-02", "metric": "pageviews", "value": 750, "hour": 2, "timestamp": 1699639200, "date": "2024-11-10"}
+insert {"_id": "pv-03", "metric": "pageviews", "value": 620, "hour": 3, "timestamp": 1699642800, "date": "2024-11-10"}
+insert {"_id": "pv-04", "metric": "pageviews", "value": 850, "hour": 4, "timestamp": 1699646400, "date": "2024-11-10"}
+insert {"_id": "pv-05", "metric": "pageviews", "value": 1100, "hour": 5, "timestamp": 1699650000, "date": "2024-11-10"}
+insert {"_id": "pv-06", "metric": "pageviews", "value": 1450, "hour": 6, "timestamp": 1699653600, "date": "2024-11-10"}
+insert {"_id": "pv-07", "metric": "pageviews", "value": 1820, "hour": 7, "timestamp": 1699657200, "date": "2024-11-10"}
+insert {"_id": "pv-08", "metric": "pageviews", "value": 2150, "hour": 8, "timestamp": 1699660800, "date": "2024-11-10"}
+insert {"_id": "pv-09", "metric": "pageviews", "value": 2450, "hour": 9, "timestamp": 1699664400, "date": "2024-11-10"}
+insert {"_id": "pv-10", "metric": "pageviews", "value": 2680, "hour": 10, "timestamp": 1699668000, "date": "2024-11-10"}
+insert {"_id": "pv-11", "metric": "pageviews", "value": 2850, "hour": 11, "timestamp": 1699671600, "date": "2024-11-10"}
+insert {"_id": "pv-12", "metric": "pageviews", "value": 2920, "hour": 12, "timestamp": 1699675200, "date": "2024-11-10"}
+insert {"_id": "pv-13", "metric": "pageviews", "value": 2780, "hour": 13, "timestamp": 1699678800, "date": "2024-11-10"}
+insert {"_id": "pv-14", "metric": "pageviews", "value": 2650, "hour": 14, "timestamp": 1699682400, "date": "2024-11-10"}
+insert {"_id": "pv-15", "metric": "pageviews", "value": 2500, "hour": 15, "timestamp": 1699686000, "date": "2024-11-10"}
+
+# Traffic sources (for Pie/Doughnut chart)
+insert {"_id": "traffic-01", "source": "organic", "visitors": 4580, "percentage": 42.5, "date": "2024-11-10"}
+insert {"_id": "traffic-02", "source": "direct", "visitors": 2890, "percentage": 26.8, "date": "2024-11-10"}
+insert {"_id": "traffic-03", "source": "social", "visitors": 1920, "percentage": 17.8, "date": "2024-11-10"}
+insert {"_id": "traffic-04", "source": "referral", "visitors": 980, "percentage": 9.1, "date": "2024-11-10"}
+insert {"_id": "traffic-05", "source": "email", "visitors": 410, "percentage": 3.8, "date": "2024-11-10"}
+
+# Top pages performance (for Bar chart)
+insert {"_id": "page-01", "page": "/home", "views": 12450, "avgTime": 125, "bounceRate": 35.2, "date": "2024-11-10"}
+insert {"_id": "page-02", "page": "/products", "views": 8920, "avgTime": 185, "bounceRate": 42.1, "date": "2024-11-10"}
+insert {"_id": "page-03", "page": "/about", "views": 5680, "avgTime": 95, "bounceRate": 28.5, "date": "2024-11-10"}
+insert {"_id": "page-04", "page": "/blog", "views": 4320, "avgTime": 210, "bounceRate": 45.8, "date": "2024-11-10"}
+insert {"_id": "page-05", "page": "/contact", "views": 2150, "avgTime": 75, "bounceRate": 22.3, "date": "2024-11-10"}
+insert {"_id": "page-06", "page": "/pricing", "views": 1980, "avgTime": 140, "bounceRate": 38.7, "date": "2024-11-10"}
+
+# User engagement metrics (for categorical analysis)
+insert {"_id": "engage-01", "deviceType": "desktop", "sessions": 8920, "avgDuration": 245, "date": "2024-11-10"}
+insert {"_id": "engage-02", "deviceType": "mobile", "sessions": 12580, "avgDuration": 156, "date": "2024-11-10"}
+insert {"_id": "engage-03", "deviceType": "tablet", "sessions": 2650, "avgDuration": 198, "date": "2024-11-10"}
+
+# Geographic distribution (for Bar chart)
+insert {"_id": "geo-01", "country": "United States", "visitors": 8920, "sessions": 15240, "date": "2024-11-10"}
+insert {"_id": "geo-02", "country": "United Kingdom", "visitors": 3250, "sessions": 5680, "date": "2024-11-10"}
+insert {"_id": "geo-03", "country": "Canada", "visitors": 2180, "sessions": 3920, "date": "2024-11-10"}
+insert {"_id": "geo-04", "country": "Germany", "visitors": 1890, "sessions": 3150, "date": "2024-11-10"}
+insert {"_id": "geo-05", "country": "Australia", "visitors": 1450, "sessions": 2680, "date": "2024-11-10"}
+insert {"_id": "geo-06", "country": "France", "visitors": 1120, "sessions": 1980, "date": "2024-11-10"}

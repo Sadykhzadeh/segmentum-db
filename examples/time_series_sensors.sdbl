@@ -1,0 +1,53 @@
+# IoT Sensor Network - Time Series Example
+# Demonstrates temperature, humidity, and sensor readings over time
+# Best showcased with Line and Area charts
+
+# Sensor 1 - Temperature readings (hourly for 24 hours)
+insert {"_id": "sensor1-00", "sensorId": "temp-alpha", "sensorType": "temperature", "value": 22.5, "unit": "celsius", "timestamp": 1699632000, "location": "Room A"}
+insert {"_id": "sensor1-01", "sensorId": "temp-alpha", "sensorType": "temperature", "value": 22.8, "unit": "celsius", "timestamp": 1699635600, "location": "Room A"}
+insert {"_id": "sensor1-02", "sensorId": "temp-alpha", "sensorType": "temperature", "value": 23.2, "unit": "celsius", "timestamp": 1699639200, "location": "Room A"}
+insert {"_id": "sensor1-03", "sensorId": "temp-alpha", "sensorType": "temperature", "value": 23.8, "unit": "celsius", "timestamp": 1699642800, "location": "Room A"}
+insert {"_id": "sensor1-04", "sensorId": "temp-alpha", "sensorType": "temperature", "value": 24.5, "unit": "celsius", "timestamp": 1699646400, "location": "Room A"}
+insert {"_id": "sensor1-05", "sensorId": "temp-alpha", "sensorType": "temperature", "value": 25.1, "unit": "celsius", "timestamp": 1699650000, "location": "Room A"}
+insert {"_id": "sensor1-06", "sensorId": "temp-alpha", "sensorType": "temperature", "value": 25.5, "unit": "celsius", "timestamp": 1699653600, "location": "Room A"}
+insert {"_id": "sensor1-07", "sensorId": "temp-alpha", "sensorType": "temperature", "value": 25.8, "unit": "celsius", "timestamp": 1699657200, "location": "Room A"}
+insert {"_id": "sensor1-08", "sensorId": "temp-alpha", "sensorType": "temperature", "value": 25.3, "unit": "celsius", "timestamp": 1699660800, "location": "Room A"}
+insert {"_id": "sensor1-09", "sensorId": "temp-alpha", "sensorType": "temperature", "value": 24.7, "unit": "celsius", "timestamp": 1699664400, "location": "Room A"}
+insert {"_id": "sensor1-10", "sensorId": "temp-alpha", "sensorType": "temperature", "value": 24.0, "unit": "celsius", "timestamp": 1699668000, "location": "Room A"}
+insert {"_id": "sensor1-11", "sensorId": "temp-alpha", "sensorType": "temperature", "value": 23.4, "unit": "celsius", "timestamp": 1699671600, "location": "Room A"}
+
+# Sensor 2 - Humidity readings
+insert {"_id": "sensor2-00", "sensorId": "humid-beta", "sensorType": "humidity", "value": 45.2, "unit": "percent", "timestamp": 1699632000, "location": "Room B"}
+insert {"_id": "sensor2-01", "sensorId": "humid-beta", "sensorType": "humidity", "value": 46.5, "unit": "percent", "timestamp": 1699635600, "location": "Room B"}
+insert {"_id": "sensor2-02", "sensorId": "humid-beta", "sensorType": "humidity", "value": 47.8, "unit": "percent", "timestamp": 1699639200, "location": "Room B"}
+insert {"_id": "sensor2-03", "sensorId": "humid-beta", "sensorType": "humidity", "value": 49.1, "unit": "percent", "timestamp": 1699642800, "location": "Room B"}
+insert {"_id": "sensor2-04", "sensorId": "humid-beta", "sensorType": "humidity", "value": 50.5, "unit": "percent", "timestamp": 1699646400, "location": "Room B"}
+insert {"_id": "sensor2-05", "sensorId": "humid-beta", "sensorType": "humidity", "value": 51.2, "unit": "percent", "timestamp": 1699650000, "location": "Room B"}
+insert {"_id": "sensor2-06", "sensorId": "humid-beta", "sensorType": "humidity", "value": 52.0, "unit": "percent", "timestamp": 1699653600, "location": "Room B"}
+insert {"_id": "sensor2-07", "sensorId": "humid-beta", "sensorType": "humidity", "value": 51.5, "unit": "percent", "timestamp": 1699657200, "location": "Room B"}
+insert {"_id": "sensor2-08", "sensorId": "humid-beta", "sensorType": "humidity", "value": 50.8, "unit": "percent", "timestamp": 1699660800, "location": "Room B"}
+insert {"_id": "sensor2-09", "sensorId": "humid-beta", "sensorType": "humidity", "value": 49.2, "unit": "percent", "timestamp": 1699664400, "location": "Room B"}
+insert {"_id": "sensor2-10", "sensorId": "humid-beta", "sensorType": "humidity", "value": 47.8, "unit": "percent", "timestamp": 1699668000, "location": "Room B"}
+insert {"_id": "sensor2-11", "sensorId": "humid-beta", "sensorType": "humidity", "value": 46.5, "unit": "percent", "timestamp": 1699671600, "location": "Room B"}
+
+# Sensor 3 - Pressure readings
+insert {"_id": "sensor3-00", "sensorId": "press-gamma", "sensorType": "pressure", "value": 1013.2, "unit": "hPa", "timestamp": 1699632000, "location": "Room C"}
+insert {"_id": "sensor3-01", "sensorId": "press-gamma", "sensorType": "pressure", "value": 1013.5, "unit": "hPa", "timestamp": 1699635600, "location": "Room C"}
+insert {"_id": "sensor3-02", "sensorId": "press-gamma", "sensorType": "pressure", "value": 1013.8, "unit": "hPa", "timestamp": 1699639200, "location": "Room C"}
+insert {"_id": "sensor3-03", "sensorId": "press-gamma", "sensorType": "pressure", "value": 1014.1, "unit": "hPa", "timestamp": 1699642800, "location": "Room C"}
+insert {"_id": "sensor3-04", "sensorId": "press-gamma", "sensorType": "pressure", "value": 1014.5, "unit": "hPa", "timestamp": 1699646400, "location": "Room C"}
+insert {"_id": "sensor3-05", "sensorId": "press-gamma", "sensorType": "pressure", "value": 1014.8, "unit": "hPa", "timestamp": 1699650000, "location": "Room C"}
+insert {"_id": "sensor3-06", "sensorId": "press-gamma", "sensorType": "pressure", "value": 1015.2, "unit": "hPa", "timestamp": 1699653600, "location": "Room C"}
+insert {"_id": "sensor3-07", "sensorId": "press-gamma", "sensorType": "pressure", "value": 1015.5, "unit": "hPa", "timestamp": 1699657200, "location": "Room C"}
+insert {"_id": "sensor3-08", "sensorId": "press-gamma", "sensorType": "pressure", "value": 1015.1, "unit": "hPa", "timestamp": 1699660800, "location": "Room C"}
+insert {"_id": "sensor3-09", "sensorId": "press-gamma", "sensorType": "pressure", "value": 1014.7, "unit": "hPa", "timestamp": 1699664400, "location": "Room C"}
+insert {"_id": "sensor3-10", "sensorId": "press-gamma", "sensorType": "pressure", "value": 1014.3, "unit": "hPa", "timestamp": 1699668000, "location": "Room C"}
+insert {"_id": "sensor3-11", "sensorId": "press-gamma", "sensorType": "pressure", "value": 1013.9, "unit": "hPa", "timestamp": 1699671600, "location": "Room C"}
+
+# Aggregate sensor status by type (for Pie/Doughnut chart)
+insert {"_id": "status-01", "status": "active", "sensorType": "temperature", "count": 8, "date": "2024-11-10"}
+insert {"_id": "status-02", "status": "active", "sensorType": "humidity", "count": 7, "date": "2024-11-10"}
+insert {"_id": "status-03", "status": "active", "sensorType": "pressure", "count": 6, "date": "2024-11-10"}
+insert {"_id": "status-04", "status": "inactive", "sensorType": "temperature", "count": 2, "date": "2024-11-10"}
+insert {"_id": "status-05", "status": "inactive", "sensorType": "humidity", "count": 3, "date": "2024-11-10"}
+insert {"_id": "status-06", "status": "maintenance", "sensorType": "pressure", "count": 1, "date": "2024-11-10"}

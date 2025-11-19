@@ -1,0 +1,42 @@
+# Sales Revenue Example
+# Demonstrates monthly sales trends, product categories, and regional performance
+
+# Monthly revenue (for Line/Area chart)
+insert {"_id": "rev-01", "month": "January", "revenue": 125000, "year": 2024, "timestamp": 1704067200, "date": "2024-01-01"}
+insert {"_id": "rev-02", "month": "February", "revenue": 138000, "year": 2024, "timestamp": 1706745600, "date": "2024-02-01"}
+insert {"_id": "rev-03", "month": "March", "revenue": 152000, "year": 2024, "timestamp": 1709251200, "date": "2024-03-01"}
+insert {"_id": "rev-04", "month": "April", "revenue": 145000, "year": 2024, "timestamp": 1711929600, "date": "2024-04-01"}
+insert {"_id": "rev-05", "month": "May", "revenue": 168000, "year": 2024, "timestamp": 1714521600, "date": "2024-05-01"}
+insert {"_id": "rev-06", "month": "June", "revenue": 182000, "year": 2024, "timestamp": 1717200000, "date": "2024-06-01"}
+insert {"_id": "rev-07", "month": "July", "revenue": 195000, "year": 2024, "timestamp": 1719792000, "date": "2024-07-01"}
+insert {"_id": "rev-08", "month": "August", "revenue": 188000, "year": 2024, "timestamp": 1722470400, "date": "2024-08-01"}
+insert {"_id": "rev-09", "month": "September", "revenue": 201000, "year": 2024, "timestamp": 1725148800, "date": "2024-09-01"}
+insert {"_id": "rev-10", "month": "October", "revenue": 215000, "year": 2024, "timestamp": 1727740800, "date": "2024-10-01"}
+insert {"_id": "rev-11", "month": "November", "revenue": 228000, "year": 2024, "timestamp": 1730419200, "date": "2024-11-01"}
+
+# Product category performance (for Bar/Pie chart)
+insert {"_id": "cat-01", "category": "Electronics", "sales": 485000, "units": 2450, "growth": 15.2, "quarter": "Q4"}
+insert {"_id": "cat-02", "category": "Clothing", "sales": 312000, "units": 5820, "growth": 8.7, "quarter": "Q4"}
+insert {"_id": "cat-03", "category": "Home & Garden", "sales": 268000, "units": 3150, "growth": 12.3, "quarter": "Q4"}
+insert {"_id": "cat-04", "category": "Sports", "sales": 195000, "units": 1980, "growth": 6.5, "quarter": "Q4"}
+insert {"_id": "cat-05", "category": "Toys", "sales": 142000, "units": 4250, "growth": 18.9, "quarter": "Q4"}
+insert {"_id": "cat-06", "category": "Books", "sales": 98000, "units": 8920, "growth": 3.2, "quarter": "Q4"}
+
+# Regional sales distribution (for Bar chart)
+insert {"_id": "region-01", "region": "North America", "sales": 850000, "stores": 45, "avgPerStore": 18889, "quarter": "Q4"}
+insert {"_id": "region-02", "region": "Europe", "sales": 620000, "stores": 32, "avgPerStore": 19375, "quarter": "Q4"}
+insert {"_id": "region-03", "region": "Asia Pacific", "sales": 480000, "stores": 28, "avgPerStore": 17143, "quarter": "Q4"}
+insert {"_id": "region-04", "region": "Latin America", "sales": 185000, "stores": 12, "avgPerStore": 15417, "quarter": "Q4"}
+insert {"_id": "region-05", "region": "Middle East", "sales": 120000, "stores": 8, "avgPerStore": 15000, "quarter": "Q4"}
+
+# Sales by channel (for Doughnut chart)
+insert {"_id": "channel-01", "channel": "Online", "sales": 1285000, "percentage": 58.5, "orders": 18920, "quarter": "Q4"}
+insert {"_id": "channel-02", "channel": "Retail Store", "sales": 720000, "percentage": 32.8, "orders": 8450, "quarter": "Q4"}
+insert {"_id": "channel-03", "channel": "Mobile App", "sales": 190000, "percentage": 8.7, "orders": 5680, "quarter": "Q4"}
+
+# Top selling products (for Bar chart)
+insert {"_id": "prod-01", "product": "Wireless Headphones", "sales": 89500, "units": 1250, "rating": 4.8, "quarter": "Q4"}
+insert {"_id": "prod-02", "product": "Smart Watch", "sales": 125000, "units": 980, "rating": 4.6, "quarter": "Q4"}
+insert {"_id": "prod-03", "product": "Laptop Stand", "sales": 45000, "units": 2150, "rating": 4.7, "quarter": "Q4"}
+insert {"_id": "prod-04", "product": "USB-C Hub", "sales": 38000, "units": 1890, "rating": 4.5, "quarter": "Q4"}
+insert {"_id": "prod-05", "product": "Desk Lamp", "sales": 28500, "units": 1420, "rating": 4.4, "quarter": "Q4"}
