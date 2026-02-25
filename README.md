@@ -1,5 +1,7 @@
 # Segmentum DB
 
+![Segmentum logo](./segmentum.png)
+
 A lightweight embeddable document database written in Rust, demonstrating log-structured storage architecture inspired by industrial NoSQL systems.
 
 ## Features
