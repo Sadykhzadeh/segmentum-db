@@ -56,13 +56,13 @@ fn test_reopen_database_multiple_times() {
         db.insert(doc! { "_id": "doc3", "session": 2 }).unwrap();
     }
 
-    // Third session: delete and compact to persist deletion
+    // Third session: delete and compact
     {
         let mut db = Database::open(&db_path).unwrap();
         assert_eq!(db.count(), 3);
         db.delete("doc2").unwrap();
         assert_eq!(db.count(), 2);
-        // Compact to persist the deletion (delete only removes from index)
+        // Compact to reclaim the space of the deleted document
         db.compact().unwrap();
     }
 

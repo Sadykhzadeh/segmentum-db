@@ -8,6 +8,11 @@ use crate::error::{DbError, Result};
 use crate::index::{Index, IndexEntry, extract_id_as_string};
 use crate::{MAX_DOCUMENT_SIZE, MAX_ID_LENGTH};
 
+/// High bit of a record's length prefix: the record is a delete marker whose
+/// body is the id of the removed document. Real documents are capped at
+/// `MAX_DOCUMENT_SIZE`, so the bit is never set on them.
+const TOMBSTONE_FLAG: u32 = 0x8000_0000;
+
 /// Database statistics information.
 #[derive(Debug, Clone)]
 pub struct DbInfo {
@@ -66,7 +71,18 @@ impl Database {
                 }
                 Err(e) => return Err(e.into()),
             }
-            let doc_len = u32::from_le_bytes(len_buf);
+            let header = u32::from_le_bytes(len_buf);
+            if header & TOMBSTONE_FLAG != 0 {
+                let mut id = vec![0u8; (header & !TOMBSTONE_FLAG) as usize];
+                self.file.read_exact(&mut id)?;
+                let id = String::from_utf8(id).map_err(|_| DbError::CorruptedData {
+                    offset: self.file.stream_position().unwrap_or(0),
+                    reason: "tombstone id is not valid UTF-8".to_string(),
+                })?;
+                self.index.remove(&id);
+                continue;
+            }
+            let doc_len = header;
             let data_offset = self.file.stream_position()?;
             let mut data = vec![0u8; doc_len as usize];
             self.file.read_exact(&mut data)?;
@@ -176,7 +192,14 @@ impl Database {
 
     /// Deletes a document by `_id`. Physical bytes remain until compaction.
     pub fn delete(&mut self, id: &str) -> Result<bool> {
-        if self.index.remove(id).is_some() {
+        if self.index.contains_key(id) {
+            self.file.seek(SeekFrom::End(0))?;
+            let mut record = Vec::with_capacity(4 + id.len());
+            record.extend_from_slice(&(TOMBSTONE_FLAG | id.len() as u32).to_le_bytes());
+            record.extend_from_slice(id.as_bytes());
+            self.file.write_all(&record)?;
+            self.file.flush()?;
+            self.index.remove(id);
             log::info!("Deleted doc with id {}", id);
             Ok(true)
         } else {
