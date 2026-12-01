@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions, rename};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use bson::{Document, oid::ObjectId};
@@ -12,6 +12,24 @@ use crate::{MAX_DOCUMENT_SIZE, MAX_ID_LENGTH};
 /// body is the id of the removed document. Real documents are capped at
 /// `MAX_DOCUMENT_SIZE`, so the bit is never set on them.
 const TOMBSTONE_FLAG: u32 = 0x8000_0000;
+
+/// Smallest valid BSON document: a length and a terminating zero byte.
+const MIN_DOCUMENT_SIZE: u32 = 5;
+
+/// Reads `n` bytes and reports whether all of them are zero.
+fn rest_is_zero(reader: &mut impl Read, mut n: u64) -> std::io::Result<bool> {
+    let mut buf = [0u8; 8192];
+    while n > 0 {
+        let len = n.min(buf.len() as u64) as usize;
+        let chunk = &mut buf[..len];
+        reader.read_exact(chunk)?;
+        if chunk.iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+        n -= chunk.len() as u64;
+    }
+    Ok(true)
+}
 
 /// Database statistics information.
 #[derive(Debug, Clone)]
@@ -55,48 +73,91 @@ impl Database {
     }
 
     /// Rebuilds the in-memory index by scanning the whole file.
-    /// File format:
-    /// [u32 doc_len_le][doc_bytes ...][u32 doc_len_le][doc_bytes ...]...
+    ///
+    /// File format, a sequence of records:
+    /// `[u32 len_le][len bytes of BSON]` for a document, or
+    /// `[u32 (TOMBSTONE_FLAG | len)_le][len bytes of id]` for a delete marker.
+    ///
+    /// A crash can leave an incomplete record at the end of the file (a cut
+    /// length prefix, a cut body, or a zero-filled tail). Such a tail is
+    /// dropped and the file is truncated to the last complete record, so new
+    /// appends never land behind garbage. A bad record that is followed by
+    /// more data cannot be a torn write and is reported as corruption.
     fn rebuild_index(&mut self) -> Result<()> {
         self.index.clear();
+        let file_len = self.file.metadata()?.len();
         self.file.seek(SeekFrom::Start(0))?;
+        let mut reader = BufReader::new(&self.file);
+        let mut body = Vec::new();
+        let mut pos = 0u64;
 
-        loop {
-            // Read length prefix (u32 LE). If EOF reached cleanly, stop.
+        let valid_end = loop {
+            if file_len - pos < 4 {
+                break pos;
+            }
             let mut len_buf = [0u8; 4];
-            match self.file.read_exact(&mut len_buf) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    break;
-                }
-                Err(e) => return Err(e.into()),
-            }
+            reader.read_exact(&mut len_buf)?;
             let header = u32::from_le_bytes(len_buf);
-            if header & TOMBSTONE_FLAG != 0 {
-                let mut id = vec![0u8; (header & !TOMBSTONE_FLAG) as usize];
-                self.file.read_exact(&mut id)?;
-                let id = String::from_utf8(id).map_err(|_| DbError::CorruptedData {
-                    offset: self.file.stream_position().unwrap_or(0),
-                    reason: "tombstone id is not valid UTF-8".to_string(),
-                })?;
-                self.index.remove(&id);
-                continue;
+            let is_tombstone = header & TOMBSTONE_FLAG != 0;
+            let body_len = header & !TOMBSTONE_FLAG;
+            let end = pos + 4 + body_len as u64;
+            if end > file_len {
+                break pos;
             }
-            let doc_len = header;
-            let data_offset = self.file.stream_position()?;
-            let mut data = vec![0u8; doc_len as usize];
-            self.file.read_exact(&mut data)?;
 
-            let doc: Document = bson::from_slice(&data)?;
-            if let Some(id_str) = extract_id_as_string(&doc) {
-                self.index.insert(
-                    id_str,
-                    IndexEntry {
-                        offset: data_offset,
-                        size: doc_len,
-                    },
-                );
+            let corrupt = |reason: &str| DbError::CorruptedData {
+                offset: pos,
+                reason: reason.to_string(),
+            };
+            let legal = if is_tombstone {
+                (1..=MAX_ID_LENGTH as u32).contains(&body_len)
+            } else {
+                (MIN_DOCUMENT_SIZE..=MAX_DOCUMENT_SIZE).contains(&body_len)
+            };
+            if !legal {
+                if header == 0 && rest_is_zero(&mut reader, file_len - pos - 4)? {
+                    break pos;
+                }
+                return Err(corrupt("invalid record length"));
             }
+
+            body.resize(body_len as usize, 0);
+            reader.read_exact(&mut body)?;
+            if is_tombstone {
+                match std::str::from_utf8(&body) {
+                    Ok(id) => {
+                        self.index.remove(id);
+                    }
+                    Err(_) if end == file_len => break pos,
+                    Err(_) => return Err(corrupt("tombstone id is not valid UTF-8")),
+                }
+            } else {
+                match bson::from_slice::<Document>(&body) {
+                    Ok(doc) => {
+                        if let Some(id) = extract_id_as_string(&doc) {
+                            let entry = IndexEntry {
+                                offset: pos + 4,
+                                size: body_len,
+                            };
+                            self.index.insert(id, entry);
+                        }
+                    }
+                    Err(_) if end == file_len => break pos,
+                    Err(e) => return Err(corrupt(&e.to_string())),
+                }
+            }
+            pos = end;
+        };
+        drop(reader);
+
+        if valid_end < file_len {
+            log::warn!(
+                "Discarding {} bytes of incomplete data at the end of the log (offset {}).",
+                file_len - valid_end,
+                valid_end
+            );
+            self.file.set_len(valid_end)?;
+            self.file.sync_all()?;
         }
         log::info!(
             "Index rebuild finished. {} entries loaded.",
