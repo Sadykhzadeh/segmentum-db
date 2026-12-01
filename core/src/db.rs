@@ -34,6 +34,22 @@ fn rest_is_zero(reader: &mut impl Read, mut n: u64) -> std::io::Result<bool> {
     Ok(true)
 }
 
+/// Flushes the directory entry of `path` so a rename into it survives a crash.
+/// Windows cannot open a directory as a file; NTFS journals the rename itself.
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Database statistics information.
 #[derive(Debug, Clone)]
 pub struct DbInfo {
@@ -400,11 +416,13 @@ impl Database {
         drop(out);
         drop(src);
 
-        // Close and reopen file to ensure proper handling across platforms
+        // The new file's contents must be on disk before the rename makes it
+        // the database, and the rename itself must survive a crash.
+        new_file.sync_all()?;
         rename(&compact_path, &self.path)?;
+        sync_parent_dir(&self.path)?;
 
-        // Reopen file and replace index
-        self.file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        self.file = new_file;
         self.index = new_index;
         log::info!("Compaction finished.");
         Ok(())
