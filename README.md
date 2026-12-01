@@ -6,9 +6,10 @@ A lightweight embeddable document database written in Rust, demonstrating log-st
 
 ## Features
 
-- **Append-only architecture** - Safe, crash-resistant writes
+- **Append-only architecture** - Every write is appended and fsynced; a torn write at the end of the file is detected and discarded on the next open
 - **In-memory indexing** - O(1) document lookup by ID
-- **Manual compaction** - Garbage collection to reclaim disk space
+- **Manual compaction** - Garbage collection to reclaim disk space, crash-safe (temp file, fsync, atomic rename)
+- **Single writer** - The file is locked while open; a second open fails instead of corrupting the log
 - **BSON storage** - Efficient binary serialization
 - **Data validation** - 16MB document limit, 256-char ID limit
 - **Comprehensive error handling** - Detailed error messages with context
@@ -28,6 +29,24 @@ Execute a script:
 ./target/release/cli --file shop.sdb --script examples/ecommerce.sdbl
 ```
 
+## Using it as a library
+
+```rust
+use bson::doc;
+use segmentum_core::Database;
+
+let mut db = Database::open("mydata.sdb")?;
+let id = db.insert(doc! { "name": "Alice" })?;
+db.update(doc! { "_id": &id, "name": "Alice", "age": 31 })?;
+db.delete(&id)?;
+db.compact()?;
+```
+
+Every write is flushed to disk before it returns. For a bulk load, call
+`db.set_sync_on_write(false)` first and `db.sync()` once at the end; the
+unsynced writes can be lost on power failure until then. Requires Rust 1.89 or
+newer (file locking from the standard library).
+
 ## Usage
 
 ### Interactive Mode
@@ -37,7 +56,7 @@ Execute a script:
 Inserted with id: 673a8f2b0000000000000001
 
 >> select 673a8f2b0000000000000001
-{ "_id": ObjectId("673a8f2b0000000000000001"), "name": "Alice", "age": 30 }
+{ "name": "Alice", "age": 30, "_id": ObjectId("673a8f2b0000000000000001") }
 
 >> update 673a8f2b0000000000000001 {"name": "Alice", "age": 31}
 Updated doc 673a8f2b0000000000000001
@@ -49,11 +68,11 @@ Deleted doc 673a8f2b0000000000000001
 ╭──────────────────────────────┬───────────────────────────────────────────╮
 │ _id                          │ fields                                    │
 ├──────────────────────────────┼───────────────────────────────────────────┤
-│ user-1                       │ name: "Alice", age: 31                    │
-│ user-2                       │ name: "Bob", age: 25                      │
-│ user-3                       │ name: "Charlie", age: 35                  │
-│ user-4                       │ name: "Diana", age: 28                    │
-│ user-5                       │ name: "Eve", age: 32                      │
+│ user-1                       │ age: 31, name: "Alice"                    │
+│ user-2                       │ age: 25, name: "Bob"                      │
+│ user-3                       │ age: 35, name: "Charlie"                  │
+│ user-4                       │ age: 28, name: "Diana"                    │
+│ user-5                       │ age: 32, name: "Eve"                      │
 ╰──────────────────────────────┴───────────────────────────────────────────╯
 
 Documents: 5
@@ -123,6 +142,23 @@ This project demonstrates key concepts of log-structured storage:
 - **Compaction** - Garbage collection that rewrites only live documents
 - **Persistence** - Index is rebuilt from file on startup
 
+### File format and crash behaviour
+
+The file is a sequence of records. A document record is a little-endian `u32`
+length followed by that many bytes of BSON. A delete is a tombstone record: the
+same prefix with the high bit set, followed by the id of the removed document.
+Compaction drops tombstones along with superseded versions.
+
+On open the log is replayed. If the last record is incomplete (cut length
+prefix, cut body, zero-filled tail, or a final record that is not valid BSON),
+it is treated as a torn write: it is dropped and the file is truncated to the
+last complete record. A bad record that is followed by more data cannot come
+from a torn write, so `open` returns a `CorruptedData` error and leaves the
+file alone.
+
+There are no per-record checksums, so a flipped bit inside a record body that
+still parses as BSON is not detected.
+
 ## Development
 
 Run tests:
@@ -145,12 +181,21 @@ cargo fmt
 
 ## Testing
 
-The project includes 141+ comprehensive tests:
+The project includes over 140 tests:
 
 - Unit tests for all modules
 - Integration tests for real-world scenarios
 - Edge case coverage
 - Error handling validation
+- Crash recovery: the log is cut at every byte offset and reopened, plus corrupted and zero-filled tails
+
+A small benchmark (insert, get, update, compact, reopen) is in
+`core/examples/bench.rs`:
+
+```bash
+cargo run --release -p segmentum-core --example bench -- 10000 100000
+cargo run --release -p segmentum-core --example bench -- --sync 2000
+```
 
 ## Educational Value
 
@@ -161,7 +206,6 @@ This project demonstrates:
 - In-memory indexing strategies
 - Garbage collection via compaction
 - BSON serialization/deserialization
-- Production-ready error handling
 - Comprehensive testing practices
 - Rust best practices
 
