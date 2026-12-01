@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions, rename};
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use bson::{Document, oid::ObjectId};
@@ -15,6 +15,9 @@ const TOMBSTONE_FLAG: u32 = 0x8000_0000;
 
 /// Smallest valid BSON document: a length and a terminating zero byte.
 const MIN_DOCUMENT_SIZE: u32 = 5;
+
+/// Buffer size for the sequential copy done by compaction.
+const COMPACT_BUF: usize = 256 * 1024;
 
 /// Reads `n` bytes and reports whether all of them are zero.
 fn rest_is_zero(reader: &mut impl Read, mut n: u64) -> std::io::Result<bool> {
@@ -359,30 +362,43 @@ impl Database {
         compact_path.set_file_name(compact_name);
 
         // Write only live documents in index order
-        let mut new_file = OpenOptions::new()
+        let new_file = OpenOptions::new()
             .create(true)
             .write(true)
             .read(true)
             .truncate(true)
             .open(&compact_path)?;
 
+        // Copy live records in file order so the source is read sequentially.
+        let mut live: Vec<(&String, &IndexEntry)> = self.index.iter().collect();
+        live.sort_unstable_by_key(|(_, entry)| entry.offset);
+
+        let mut src = BufReader::with_capacity(COMPACT_BUF, &self.file);
+        src.seek(SeekFrom::Start(0))?;
+        let mut src_pos = 0u64;
+        let mut out = BufWriter::with_capacity(COMPACT_BUF, &new_file);
+        let mut out_pos = 0u64;
+        let mut buf = Vec::new();
         let mut new_index: Index = Index::new();
-        for (id, entry) in self.index.iter() {
-            self.file.seek(SeekFrom::Start(entry.offset))?;
-            let mut buf = vec![0u8; entry.size as usize];
-            self.file.read_exact(&mut buf)?;
-            new_file.write_all(&entry.size.to_le_bytes())?;
-            let new_offset = new_file.stream_position()?;
-            new_file.write_all(&buf)?;
+        for (id, entry) in live {
+            src.seek_relative(entry.offset as i64 - src_pos as i64)?;
+            buf.resize(entry.size as usize, 0);
+            src.read_exact(&mut buf)?;
+            src_pos = entry.offset + entry.size as u64;
+            out.write_all(&entry.size.to_le_bytes())?;
+            out.write_all(&buf)?;
             new_index.insert(
                 id.clone(),
                 IndexEntry {
-                    offset: new_offset,
+                    offset: out_pos + 4,
                     size: entry.size,
                 },
             );
+            out_pos += 4 + entry.size as u64;
         }
-        new_file.flush()?;
+        out.flush()?;
+        drop(out);
+        drop(src);
 
         // Close and reopen file to ensure proper handling across platforms
         rename(&compact_path, &self.path)?;
