@@ -257,7 +257,7 @@ impl Database {
                 size,
             },
         );
-        log::info!("Inserted doc with id {}", &id);
+        log::info!("Inserted doc with id {}", id);
         Ok(id)
     }
 
