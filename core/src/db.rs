@@ -1,4 +1,4 @@
-use std::fs::{File, OpenOptions, rename};
+use std::fs::{File, OpenOptions, TryLockError, rename};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -81,6 +81,13 @@ impl Database {
             .create(true)
             .truncate(false)
             .open(&path)?;
+        file.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "database file is already open in another process or handle",
+            ),
+            TryLockError::Error(e) => e,
+        })?;
 
         let mut db = Database {
             file,
@@ -419,6 +426,7 @@ impl Database {
         // The new file's contents must be on disk before the rename makes it
         // the database, and the rename itself must survive a crash.
         new_file.sync_all()?;
+        new_file.lock()?;
         rename(&compact_path, &self.path)?;
         sync_parent_dir(&self.path)?;
 

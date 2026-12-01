@@ -188,3 +188,30 @@ fn unsynced_mode_still_persists_and_can_be_flushed_explicitly() {
     }
     assert_eq!(Database::open(&path).unwrap().count(), 100);
 }
+
+#[test]
+fn second_open_of_the_same_file_is_refused_while_the_first_is_alive() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let mut first = Database::open(&path).unwrap();
+    first.insert(doc! { "_id": "a" }).unwrap();
+
+    match Database::open(&path) {
+        Err(DbError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock),
+        Err(e) => panic!("unexpected error: {e}"),
+        Ok(_) => panic!("two writers on one log would corrupt it"),
+    }
+
+    drop(first);
+    assert_eq!(Database::open(&path).unwrap().count(), 1);
+}
+
+#[test]
+fn compaction_keeps_the_file_locked() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let mut db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a" }).unwrap();
+    db.compact().unwrap();
+    assert!(Database::open(&path).is_err());
+}
