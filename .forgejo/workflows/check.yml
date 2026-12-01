@@ -1,0 +1,46 @@
+name: check
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: docker
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable -c rustfmt -c clippy
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --all --locked
+
+      - name: Example scripts
+        run: |
+          cargo build --release --locked
+          dir=$(mktemp -d)
+          for name in blog ecommerce fragmentation_demo; do
+            ./target/release/cli --file "$dir/$name.sdb" --script "examples/$name.sdbl"
+          done
+          # This one is meant to fail; the script must stop with a non-zero exit code.
+          if ./target/release/cli --file "$dir/errors.sdb" --script examples/error_handling_demo.sdbl; then
+            echo "error_handling_demo.sdbl should have failed" >&2
+            exit 1
+          fi
