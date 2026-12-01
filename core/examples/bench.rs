@@ -1,6 +1,7 @@
 //! Plain `std::time` benchmark: insert / get / update / reopen / compact.
 //!
-//! Run with `cargo run --release -p segmentum-core --example bench [-- <doc counts>]`.
+//! Run with `cargo run --release -p segmentum-core --example bench -- [--sync] [doc counts]`.
+//! Writes are not fsynced per operation unless `--sync` is given (use small counts then).
 
 use std::time::Instant;
 
@@ -16,12 +17,13 @@ fn report(label: &str, n: usize, secs: f64) {
     );
 }
 
-fn run(n: usize) {
+fn run(n: usize, sync: bool) {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("bench.sdb");
-    println!("{n} documents");
+    println!("{n} documents, sync_on_write={sync}");
 
     let mut db = Database::open(&path).expect("open");
+    db.set_sync_on_write(sync);
     let t = Instant::now();
     for i in 0..n {
         db.insert(doc! {
@@ -74,16 +76,15 @@ fn run(n: usize) {
 }
 
 fn main() {
-    let sizes: Vec<usize> = std::env::args()
-        .skip(1)
-        .filter_map(|a| a.parse().ok())
-        .collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let sync = args.iter().any(|a| a == "--sync");
+    let sizes: Vec<usize> = args.iter().filter_map(|a| a.parse().ok()).collect();
     let sizes = if sizes.is_empty() {
         vec![10_000, 100_000]
     } else {
         sizes
     };
     for n in sizes {
-        run(n);
+        run(n, sync);
     }
 }

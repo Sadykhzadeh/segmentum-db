@@ -49,6 +49,7 @@ pub struct Database {
     file: File,
     path: PathBuf,
     index: Index,
+    sync_on_write: bool,
 }
 
 impl Database {
@@ -66,6 +67,7 @@ impl Database {
             file,
             path,
             index: Index::new(),
+            sync_on_write: true,
         };
 
         db.rebuild_index()?;
@@ -166,6 +168,43 @@ impl Database {
         Ok(())
     }
 
+    /// Chooses whether every write is flushed to stable storage before it
+    /// returns (the default). Turning it off makes bulk loads much faster, but
+    /// writes that the OS has not flushed yet are lost on power failure; call
+    /// [`Database::sync`] to flush them explicitly.
+    pub fn set_sync_on_write(&mut self, enabled: bool) {
+        self.sync_on_write = enabled;
+    }
+
+    /// Flushes all written data to stable storage.
+    pub fn sync(&self) -> Result<()> {
+        self.file.sync_data()?;
+        Ok(())
+    }
+
+    /// Appends one record (`header` + `body`) with a single write, makes it
+    /// durable, and returns the file offset of the body. If the write fails the
+    /// file is cut back so a half-written record never sits in the middle of
+    /// the log.
+    fn append(&mut self, header: u32, body: &[u8]) -> Result<u64> {
+        let start = self.file.seek(SeekFrom::End(0))?;
+        let mut record = Vec::with_capacity(4 + body.len());
+        record.extend_from_slice(&header.to_le_bytes());
+        record.extend_from_slice(body);
+        let written = self.file.write_all(&record).and_then(|()| {
+            if self.sync_on_write {
+                self.file.sync_data()
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = written {
+            let _ = self.file.set_len(start);
+            return Err(e.into());
+        }
+        Ok(start + 4)
+    }
+
     /// Inserts a new document. If `_id` is missing, generates an ObjectId and returns its hex string.
     pub fn insert(&mut self, mut doc: Document) -> Result<String> {
         let id = match extract_id_as_string(&doc) {
@@ -190,11 +229,7 @@ impl Database {
         self.validate_document_size(&data)?;
 
         let size = data.len() as u32;
-        self.file.seek(SeekFrom::End(0))?;
-        self.file.write_all(&size.to_le_bytes())?;
-        let data_offset = self.file.stream_position()?;
-        self.file.write_all(&data)?;
-        self.file.flush()?;
+        let data_offset = self.append(size, &data)?;
 
         self.index.insert(
             id.clone(),
@@ -223,11 +258,7 @@ impl Database {
         self.validate_document_size(&data)?;
 
         let size = data.len() as u32;
-        self.file.seek(SeekFrom::End(0))?;
-        self.file.write_all(&size.to_le_bytes())?;
-        let data_offset = self.file.stream_position()?;
-        self.file.write_all(&data)?;
-        self.file.flush()?;
+        let data_offset = self.append(size, &data)?;
 
         self.index.insert(
             id,
@@ -254,12 +285,7 @@ impl Database {
     /// Deletes a document by `_id`. Physical bytes remain until compaction.
     pub fn delete(&mut self, id: &str) -> Result<bool> {
         if self.index.contains_key(id) {
-            self.file.seek(SeekFrom::End(0))?;
-            let mut record = Vec::with_capacity(4 + id.len());
-            record.extend_from_slice(&(TOMBSTONE_FLAG | id.len() as u32).to_le_bytes());
-            record.extend_from_slice(id.as_bytes());
-            self.file.write_all(&record)?;
-            self.file.flush()?;
+            self.append(TOMBSTONE_FLAG | id.len() as u32, id.as_bytes())?;
             self.index.remove(id);
             log::info!("Deleted doc with id {}", id);
             Ok(true)

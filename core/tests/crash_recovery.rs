@@ -173,3 +173,18 @@ fn zero_filled_tail_is_discarded() {
     drop(db);
     assert_eq!(Database::open(&path).unwrap().count(), 2);
 }
+
+#[test]
+fn unsynced_mode_still_persists_and_can_be_flushed_explicitly() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.set_sync_on_write(false);
+        for i in 0..100 {
+            db.insert(doc! { "_id": format!("d{i}"), "v": i }).unwrap();
+        }
+        db.sync().unwrap();
+    }
+    assert_eq!(Database::open(&path).unwrap().count(), 100);
+}
