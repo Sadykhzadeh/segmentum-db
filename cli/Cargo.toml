@@ -2,6 +2,10 @@
 name = "cli"
 version = "0.1.1"
 edition = "2024"
+description = "Command-line REPL and script runner for the Segmentum document database"
+license.workspace = true
+repository.workspace = true
+readme = "../README.md"
 
 [[bin]]
 name = "cli"

@@ -5,6 +5,10 @@ members = [
     "cli",
 ]
 
+[workspace.package]
+license = "MIT"
+repository = "https://github.com/Sadykhzadeh/segmentum-db"
+
 # Shared dependencies for the whole workspace, so that versions stay the same
 [workspace.dependencies]
 anyhow = "1.0"

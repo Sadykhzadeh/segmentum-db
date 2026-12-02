@@ -2,6 +2,10 @@
 name = "segmentum-core"
 version = "0.1.1"
 edition = "2024"
+description = "A lightweight embeddable document database written in Rust, demonstrating log-structured storage architecture inspired by industrial NoSQL systems."
+license.workspace = true
+repository.workspace = true
+readme = "../README.md"
 
 [dependencies]
 bson = { workspace = true }
