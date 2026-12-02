@@ -12,17 +12,17 @@ name = "cli"
 path = "src/lib.rs"
 
 [dependencies]
-# Зависимость от нашего ядра
+# Dependency on the core crate
 segmentum-core = { path = "../core" }
 
-# Зависимости из workspace
+# Dependencies from the workspace
 anyhow = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }
 bson = { workspace = true }
 serde_json = { workspace = true }
 
-# Зависимости для CLI
+# Dependencies for the CLI
 clap = { version = "4.6", features = ["derive"] }
 rustyline = "19.0"
 tabled = "0.22"

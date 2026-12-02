@@ -5,7 +5,7 @@ members = [
     "cli",
 ]
 
-# Общие зависимости для всего workspace, чтобы версии были одинаковыми
+# Shared dependencies for the whole workspace, so that versions stay the same
 [workspace.dependencies]
 anyhow = "1.0"
 bson = { version = "3.1", features = ["serde"] }
