@@ -160,7 +160,7 @@ impl Database {
                     Err(_) => return Err(corrupt("tombstone id is not valid UTF-8")),
                 }
             } else {
-                match bson::from_slice::<Document>(&body) {
+                match Document::from_reader(&body[..]) {
                     Ok(doc) => {
                         if let Some(id) = extract_id_as_string(&doc) {
                             let entry = IndexEntry {
@@ -251,7 +251,9 @@ impl Database {
         }
 
         // Serialize and validate document size
-        let data = bson::to_vec(&doc).map_err(|e| DbError::InvalidDocument(e.to_string()))?;
+        let data = doc
+            .to_vec()
+            .map_err(|e| DbError::InvalidDocument(e.to_string()))?;
         self.validate_document_size(&data)?;
 
         let size = data.len() as u32;
@@ -280,7 +282,9 @@ impl Database {
         }
 
         // Serialize and validate document size
-        let data = bson::to_vec(&doc).map_err(|e| DbError::InvalidDocument(e.to_string()))?;
+        let data = doc
+            .to_vec()
+            .map_err(|e| DbError::InvalidDocument(e.to_string()))?;
         self.validate_document_size(&data)?;
 
         let size = data.len() as u32;
@@ -302,7 +306,7 @@ impl Database {
             self.file.seek(SeekFrom::Start(entry.offset))?;
             let mut buf = vec![0u8; entry.size as usize];
             self.file.read_exact(&mut buf)?;
-            let doc: Document = bson::from_slice(&buf)?;
+            let doc: Document = Document::from_reader(&buf[..])?;
             return Ok(Some(doc));
         }
         Ok(None)

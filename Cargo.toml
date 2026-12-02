@@ -8,8 +8,8 @@ members = [
 # Общие зависимости для всего workspace, чтобы версии были одинаковыми
 [workspace.dependencies]
 anyhow = "1.0"
-bson = "2.7"
+bson = { version = "3.1", features = ["serde"] }
 serde_json = "1.0"
-thiserror = "1.0"
+thiserror = "2.0"
 log = "0.4"
-env_logger = "0.10"
+env_logger = "0.11"

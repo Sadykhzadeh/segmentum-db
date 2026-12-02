@@ -6,11 +6,8 @@ pub enum DbError {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
-    #[error("BSON serialization error: {0}")]
-    BsonSerialization(#[from] bson::ser::Error),
-
-    #[error("BSON deserialization error: {0}")]
-    BsonDeserialization(#[from] bson::de::Error),
+    #[error("BSON error: {0}")]
+    Bson(#[from] bson::error::Error),
 
     #[error("Document with id '{0}' not found")]
     NotFound(String),
