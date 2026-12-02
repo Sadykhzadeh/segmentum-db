@@ -1,7 +1,7 @@
 //! Integration tests for database info and statistics.
 
 use bson::doc;
-use segmentum_core::Database;
+use segmentum_core::{Database, FORMAT_VERSION, HEADER_SIZE};
 use tempfile::tempdir;
 
 #[test]
@@ -12,8 +12,9 @@ fn test_info_on_empty_database() {
 
     let info = db.info().unwrap();
     assert_eq!(info.document_count, 0);
-    assert_eq!(info.file_size_bytes, 0);
-    assert_eq!(info.estimated_compacted_size, 0);
+    assert_eq!(info.format_version, FORMAT_VERSION);
+    assert_eq!(info.file_size_bytes, HEADER_SIZE as u64);
+    assert_eq!(info.estimated_compacted_size, HEADER_SIZE as u64);
     assert_eq!(info.fragmentation_percent, 0.0);
 }
 
@@ -28,8 +29,9 @@ fn test_info_after_inserts() {
 
     let info = db.info().unwrap();
     assert_eq!(info.document_count, 2);
-    assert!(info.file_size_bytes > 0);
-    assert!(info.fragmentation_percent < 1.0);
+    assert!(info.file_size_bytes > HEADER_SIZE as u64);
+    // Single inserts leave only the frame bytes that compaction would merge.
+    assert!(info.fragmentation_percent < 20.0);
 }
 
 #[test]
@@ -162,11 +164,16 @@ fn test_info_estimated_size_calculation() {
 
     let info = db.info().unwrap();
 
-    // Estimated size should account for all live documents
-    // Each doc has 4 bytes header + document data
-    assert!(info.estimated_compacted_size > 0);
+    // Estimated size should account for the header and all live documents
+    assert!(info.estimated_compacted_size > HEADER_SIZE as u64);
     assert!(info.estimated_compacted_size <= info.file_size_bytes);
 
-    // With no fragmentation, sizes should be nearly equal
+    // With no garbage the only difference is framing: the three single
+    // inserts are three frames, compaction would write one (12 bytes each).
+    assert_eq!(info.file_size_bytes - info.estimated_compacted_size, 2 * 12);
+
+    // After compaction the estimate is exact.
+    db.compact().unwrap();
+    let info = db.info().unwrap();
     assert_eq!(info.file_size_bytes, info.estimated_compacted_size);
 }

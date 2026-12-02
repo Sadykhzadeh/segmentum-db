@@ -11,6 +11,7 @@ readme = "../README.md"
 bson = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
+crc32c = "0.6"
 
 [dev-dependencies]
 tempfile = "3.27"

@@ -1,38 +1,32 @@
-use std::fs::{File, OpenOptions, TryLockError, rename};
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions, TryLockError, remove_file, rename};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use bson::{Document, oid::ObjectId};
+use bson::Document;
 
+use crate::batch::{BatchOp, WriteBatch};
 use crate::error::{DbError, Result};
+use crate::format::{
+    FORMAT_VERSION, FRAME_HEADER_SIZE, FRAME_OVERHEAD, Frame, FrameBuilder, HEADER_SIZE,
+    MIN_FRAME_SIZE, OpKind, check_header, check_put_op, declared_frame_len, encode_header,
+    is_partial_header, put_op_len,
+};
 use crate::index::{Index, IndexEntry, extract_id_as_string};
 use crate::{MAX_DOCUMENT_SIZE, MAX_ID_LENGTH};
-
-/// High bit of a record's length prefix: the record is a delete marker whose
-/// body is the id of the removed document. Real documents are capped at
-/// `MAX_DOCUMENT_SIZE`, so the bit is never set on them.
-const TOMBSTONE_FLAG: u32 = 0x8000_0000;
-
-/// Smallest valid BSON document: a length and a terminating zero byte.
-const MIN_DOCUMENT_SIZE: u32 = 5;
 
 /// Buffer size for the sequential copy done by compaction.
 const COMPACT_BUF: usize = 256 * 1024;
 
-/// Reads `n` bytes and reports whether all of them are zero.
-fn rest_is_zero(reader: &mut impl Read, mut n: u64) -> std::io::Result<bool> {
-    let mut buf = [0u8; 8192];
-    while n > 0 {
-        let len = n.min(buf.len() as u64) as usize;
-        let chunk = &mut buf[..len];
-        reader.read_exact(chunk)?;
-        if chunk.iter().any(|&b| b != 0) {
-            return Ok(false);
-        }
-        n -= chunk.len() as u64;
-    }
-    Ok(true)
-}
+/// Compaction writes the live documents in frames of at most this many operations...
+const COMPACT_BATCH_OPS: usize = 1000;
+
+/// ...and of at most this many bytes of operations (a single larger document
+/// gets a frame of its own).
+const COMPACT_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Buffer size for the sequential reads of recovery and verification.
+const SCAN_BUF: usize = 256 * 1024;
 
 /// Flushes the directory entry of `path` so a rename into it survives a crash.
 /// Windows cannot open a directory as a file; NTFS journals the rename itself.
@@ -50,9 +44,111 @@ fn sync_parent_dir(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Outcome of one sequential pass over the frames of a file.
+struct Walk {
+    /// End of the last frame that verified (the header size if none did).
+    valid_end: u64,
+    /// Why the frame at `valid_end` did not verify; `None` if the file ends
+    /// cleanly after the last frame.
+    failure: Option<&'static str>,
+}
+
+/// Reads the frames that follow the header, one after another, and calls
+/// `visit` with each frame that verified completely. Stops at the first frame
+/// that does not.
+fn walk_frames(
+    file: &File,
+    file_len: u64,
+    mut visit: impl FnMut(u64, &Frame),
+) -> std::io::Result<Walk> {
+    let mut reader = BufReader::with_capacity(SCAN_BUF, file);
+    reader.seek(SeekFrom::Start(HEADER_SIZE as u64))?;
+    let mut pos = HEADER_SIZE as u64;
+    let mut buf = Vec::new();
+    loop {
+        let remaining = file_len - pos;
+        let stop = |reason| Walk {
+            valid_end: pos,
+            failure: Some(reason),
+        };
+        if remaining == 0 {
+            return Ok(Walk {
+                valid_end: pos,
+                failure: None,
+            });
+        }
+        if remaining < FRAME_HEADER_SIZE as u64 {
+            return Ok(stop("incomplete frame header"));
+        }
+        buf.resize(FRAME_HEADER_SIZE, 0);
+        reader.read_exact(&mut buf)?;
+        let total = match declared_frame_len(&buf) {
+            Ok(total) => total,
+            Err(e) => return Ok(stop(e.reason())),
+        };
+        if total as u64 > remaining {
+            return Ok(stop("incomplete frame"));
+        }
+        buf.resize(total, 0);
+        reader.read_exact(&mut buf[FRAME_HEADER_SIZE..])?;
+        match Frame::parse(&buf) {
+            Ok(frame) => visit(pos, &frame),
+            Err(e) => return Ok(stop(e.reason())),
+        }
+        pos += total as u64;
+    }
+}
+
+/// Looks for a frame that verifies completely anywhere in `from..file_len`
+/// and returns the offset of the first one. A frame that does not verify
+/// cannot be told apart from a torn write by looking at it alone; a valid
+/// frame behind it can only mean damage in the middle of the file.
+fn find_frame_after(file: &File, from: u64, file_len: u64) -> std::io::Result<Option<u64>> {
+    // Positions examined per window; each window also carries the bytes a
+    // candidate header needs beyond its last position.
+    const WINDOW: usize = 1 << 20;
+    const LOOKAHEAD: usize = FRAME_HEADER_SIZE + 1;
+    let mut file = file;
+    let mut window = vec![0u8; WINDOW + LOOKAHEAD];
+    let mut candidate = Vec::new();
+    let mut base = from;
+    while base + MIN_FRAME_SIZE as u64 <= file_len {
+        let want = (window.len() as u64).min(file_len - base) as usize;
+        file.seek(SeekFrom::Start(base))?;
+        file.read_exact(&mut window[..want])?;
+        let positions = (want + 1).saturating_sub(LOOKAHEAD).min(WINDOW);
+        for i in 0..positions {
+            // Cheap screen: a plausible header followed by a known operation kind.
+            let Ok(total) = declared_frame_len(&window[i..i + FRAME_HEADER_SIZE]) else {
+                continue;
+            };
+            if !matches!(window[i + FRAME_HEADER_SIZE], 1 | 2) {
+                continue;
+            }
+            let at = base + i as u64;
+            if at + total as u64 > file_len {
+                continue;
+            }
+            candidate.resize(total, 0);
+            file.seek(SeekFrom::Start(at))?;
+            file.read_exact(&mut candidate)?;
+            if Frame::parse(&candidate).is_ok() {
+                return Ok(Some(at));
+            }
+        }
+        base += positions as u64;
+        if positions == 0 {
+            break;
+        }
+    }
+    Ok(None)
+}
+
 /// Database statistics information.
 #[derive(Debug, Clone)]
 pub struct DbInfo {
+    /// File format version of the database file.
+    pub format_version: u32,
     /// Total number of live documents in the database.
     pub document_count: usize,
     /// Total file size in bytes.
@@ -61,6 +157,98 @@ pub struct DbInfo {
     pub estimated_compacted_size: u64,
     /// Fragmentation percentage (0-100).
     pub fragmentation_percent: f64,
+}
+
+/// What kind of damage [`Database::verify`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProblemKind {
+    /// Data that did not verify runs to the end of the file and nothing valid
+    /// follows it: what an interrupted write leaves behind. `open` would cut
+    /// the file at the reported offset.
+    TornTail,
+    /// A valid frame follows the bad data (or the header is bad): damage to
+    /// committed data. `open` refuses such a file.
+    Corruption,
+}
+
+/// The first place where a file stopped verifying.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyProblem {
+    /// Offset of the first byte that is not part of a verified frame.
+    pub offset: u64,
+    pub kind: ProblemKind,
+    pub reason: String,
+}
+
+/// Result of [`Database::verify`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyReport {
+    /// Format version read from the header.
+    pub format_version: u32,
+    /// File size in bytes.
+    pub file_size_bytes: u64,
+    /// Frames that verified.
+    pub frames: u64,
+    /// Operations in those frames (`puts` + `deletes`).
+    pub operations: u64,
+    pub puts: u64,
+    pub deletes: u64,
+    /// Bytes covered by the header and the verified frames.
+    pub verified_bytes: u64,
+    /// The first problem, if any. Nothing after it was checked.
+    pub problem: Option<VerifyProblem>,
+}
+
+impl VerifyReport {
+    /// True if the whole file verified.
+    pub fn is_clean(&self) -> bool {
+        self.problem.is_none()
+    }
+}
+
+/// An index change that is applied once its frame is on disk.
+struct Change {
+    key: String,
+    /// Offset from the frame start and document size of a put; `None` for a delete.
+    put: Option<(usize, u32)>,
+}
+
+/// Why a batch could not be committed.
+enum CommitError {
+    /// One operation failed validation; nothing was written.
+    Operation {
+        index: usize,
+        operation: &'static str,
+        source: DbError,
+    },
+    /// The frame could not be written.
+    Write(DbError),
+}
+
+impl CommitError {
+    /// The error of a single-operation call: the plain cause.
+    fn into_single(self) -> DbError {
+        match self {
+            CommitError::Operation { source, .. } => source,
+            CommitError::Write(e) => e,
+        }
+    }
+
+    /// The error of a batch commit: validation errors name the operation.
+    fn into_batch(self) -> DbError {
+        match self {
+            CommitError::Operation {
+                index,
+                operation,
+                source,
+            } => DbError::BatchOperation {
+                index,
+                operation,
+                source: Box::new(source),
+            },
+            CommitError::Write(e) => e,
+        }
+    }
 }
 
 /// A simple append-only log-structured document database.
@@ -96,101 +284,93 @@ impl Database {
             sync_on_write: true,
         };
 
-        db.rebuild_index()?;
+        db.recover()?;
         Ok(db)
     }
 
-    /// Rebuilds the in-memory index by scanning the whole file.
+    /// Checks the header and rebuilds the in-memory index by walking the
+    /// frames. An empty file becomes a new database.
     ///
-    /// File format, a sequence of records:
-    /// `[u32 len_le][len bytes of BSON]` for a document, or
-    /// `[u32 (TOMBSTONE_FLAG | len)_le][len bytes of id]` for a delete marker.
-    ///
-    /// A crash can leave an incomplete record at the end of the file (a cut
-    /// length prefix, a cut body, or a zero-filled tail). Such a tail is
-    /// dropped and the file is truncated to the last complete record, so new
-    /// appends never land behind garbage. A bad record that is followed by
-    /// more data cannot be a torn write and is reported as corruption.
-    fn rebuild_index(&mut self) -> Result<()> {
-        self.index.clear();
+    /// A frame is applied only if its trailer checksum and every operation
+    /// checksum verify. At the first frame that does not, the rest of the file
+    /// is searched for a valid frame. If there is one, committed data would be
+    /// lost by cutting the file, so open fails with a corruption error that
+    /// names the offset. Otherwise nothing valid follows: the bad frame is a
+    /// write a crash cut short, and the file is truncated to the last good
+    /// frame so new frames never land behind garbage.
+    fn recover(&mut self) -> Result<()> {
         let file_len = self.file.metadata()?.len();
+        if file_len == 0 {
+            return self.write_header();
+        }
+
+        let mut header = [0u8; HEADER_SIZE];
+        if file_len < HEADER_SIZE as u64 {
+            let short = &mut header[..file_len as usize];
+            self.file.seek(SeekFrom::Start(0))?;
+            self.file.read_exact(short)?;
+            if is_partial_header(short) {
+                // Creation was interrupted before the header was complete; no
+                // frame can have been written yet.
+                log::warn!("Rewriting an incomplete header ({file_len} bytes).");
+                return self.write_header();
+            }
+            return Err(DbError::NotADatabase);
+        }
         self.file.seek(SeekFrom::Start(0))?;
-        let mut reader = BufReader::new(&self.file);
-        let mut body = Vec::new();
-        let mut pos = 0u64;
+        self.file.read_exact(&mut header)?;
+        check_header(&header)?;
 
-        let valid_end = loop {
-            if file_len - pos < 4 {
-                break pos;
-            }
-            let mut len_buf = [0u8; 4];
-            reader.read_exact(&mut len_buf)?;
-            let header = u32::from_le_bytes(len_buf);
-            let is_tombstone = header & TOMBSTONE_FLAG != 0;
-            let body_len = header & !TOMBSTONE_FLAG;
-            let end = pos + 4 + body_len as u64;
-            if end > file_len {
-                break pos;
-            }
-
-            let corrupt = |reason: &str| DbError::CorruptedData {
-                offset: pos,
-                reason: reason.to_string(),
-            };
-            let legal = if is_tombstone {
-                (1..=MAX_ID_LENGTH as u32).contains(&body_len)
-            } else {
-                (MIN_DOCUMENT_SIZE..=MAX_DOCUMENT_SIZE).contains(&body_len)
-            };
-            if !legal {
-                if header == 0 && rest_is_zero(&mut reader, file_len - pos - 4)? {
-                    break pos;
-                }
-                return Err(corrupt("invalid record length"));
-            }
-
-            body.resize(body_len as usize, 0);
-            reader.read_exact(&mut body)?;
-            if is_tombstone {
-                match std::str::from_utf8(&body) {
-                    Ok(id) => {
-                        self.index.remove(id);
+        let mut index = Index::new();
+        let walk = walk_frames(&self.file, file_len, |pos, frame| {
+            for op in frame.ops() {
+                match op.kind {
+                    OpKind::Put => {
+                        index.insert(
+                            op.key.to_string(),
+                            IndexEntry {
+                                offset: pos + op.offset as u64,
+                                size: op.value.len() as u32,
+                            },
+                        );
                     }
-                    Err(_) if end == file_len => break pos,
-                    Err(_) => return Err(corrupt("tombstone id is not valid UTF-8")),
-                }
-            } else {
-                match Document::from_reader(&body[..]) {
-                    Ok(doc) => {
-                        if let Some(id) = extract_id_as_string(&doc) {
-                            let entry = IndexEntry {
-                                offset: pos + 4,
-                                size: body_len,
-                            };
-                            self.index.insert(id, entry);
-                        }
+                    OpKind::Delete => {
+                        index.remove(op.key);
                     }
-                    Err(_) if end == file_len => break pos,
-                    Err(e) => return Err(corrupt(&e.to_string())),
                 }
             }
-            pos = end;
-        };
-        drop(reader);
+        })?;
 
-        if valid_end < file_len {
+        if let Some(reason) = walk.failure {
+            if let Some(next) = find_frame_after(&self.file, walk.valid_end + 1, file_len)? {
+                return Err(DbError::CorruptedData {
+                    offset: walk.valid_end,
+                    reason: format!(
+                        "{reason}; a valid frame follows at offset {next}, so this is damage in the middle of the file and not a torn write"
+                    ),
+                });
+            }
             log::warn!(
-                "Discarding {} bytes of incomplete data at the end of the log (offset {}).",
-                file_len - valid_end,
-                valid_end
+                "Discarding {} bytes of incomplete data at the end of the log (offset {}): {}.",
+                file_len - walk.valid_end,
+                walk.valid_end,
+                reason
             );
-            self.file.set_len(valid_end)?;
+            self.file.set_len(walk.valid_end)?;
             self.file.sync_all()?;
         }
-        log::info!(
-            "Index rebuild finished. {} entries loaded.",
-            self.index.len()
-        );
+        log::info!("Index rebuild finished. {} entries loaded.", index.len());
+        self.index = index;
+        Ok(())
+    }
+
+    /// Writes the header of a new database into an empty (or header-less) file.
+    fn write_header(&mut self) -> Result<()> {
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(&encode_header())?;
+        self.file.sync_all()?;
+        sync_parent_dir(&self.path)?;
         Ok(())
     }
 
@@ -208,16 +388,12 @@ impl Database {
         Ok(())
     }
 
-    /// Appends one record (`header` + `body`) with a single write, makes it
-    /// durable, and returns the file offset of the body. If the write fails the
-    /// file is cut back so a half-written record never sits in the middle of
-    /// the log.
-    fn append(&mut self, header: u32, body: &[u8]) -> Result<u64> {
+    /// Appends one frame with a single write, makes it durable, and returns
+    /// the file offset it starts at. If the write fails the file is cut back
+    /// so a half-written frame never sits in the middle of the log.
+    fn append(&mut self, frame: &[u8]) -> Result<u64> {
         let start = self.file.seek(SeekFrom::End(0))?;
-        let mut record = Vec::with_capacity(4 + body.len());
-        record.extend_from_slice(&header.to_le_bytes());
-        record.extend_from_slice(body);
-        let written = self.file.write_all(&record).and_then(|()| {
+        let written = self.file.write_all(frame).and_then(|()| {
             if self.sync_on_write {
                 self.file.sync_data()
             } else {
@@ -228,100 +404,165 @@ impl Database {
             let _ = self.file.set_len(start);
             return Err(e.into());
         }
-        Ok(start + 4)
+        Ok(start)
+    }
+
+    /// Validates one operation against the database and the operations before
+    /// it in the same batch, and adds it to the frame. `seen` records, for
+    /// every id the batch has touched so far, whether it exists afterwards; it
+    /// is only kept up to date when the batch has more than one operation.
+    fn stage(
+        &self,
+        op: BatchOp,
+        frame: &mut FrameBuilder,
+        changes: &mut Vec<Change>,
+        seen: &mut HashMap<String, bool>,
+        track: bool,
+    ) -> Result<()> {
+        let exists = |id: &str, seen: &HashMap<String, bool>| match seen.get(id) {
+            Some(&exists) => exists,
+            None => self.index.contains_key(id),
+        };
+        match op {
+            BatchOp::Insert { id, doc } => {
+                self.validate_id(&id)?;
+                if exists(&id, seen) {
+                    return Err(DbError::AlreadyExists(id));
+                }
+                let data = serialize(&doc)?;
+                self.validate_document_size(&data)?;
+                let offset = frame.push_put(&id, &data)?;
+                if track {
+                    seen.insert(id.clone(), true);
+                }
+                changes.push(Change {
+                    key: id,
+                    put: Some((offset, data.len() as u32)),
+                });
+            }
+            BatchOp::Update(doc) => {
+                let id = extract_id_as_string(&doc).ok_or(DbError::InvalidCommand)?;
+                self.validate_id(&id)?;
+                if !exists(&id, seen) {
+                    return Err(DbError::NotFound(id));
+                }
+                let data = serialize(&doc)?;
+                self.validate_document_size(&data)?;
+                let offset = frame.push_put(&id, &data)?;
+                changes.push(Change {
+                    key: id,
+                    put: Some((offset, data.len() as u32)),
+                });
+            }
+            BatchOp::Delete(id) => {
+                if !exists(&id, seen) {
+                    return Err(DbError::NotFound(id));
+                }
+                frame.push_delete(&id)?;
+                if track {
+                    seen.insert(id.clone(), false);
+                }
+                changes.push(Change { key: id, put: None });
+            }
+        }
+        Ok(())
+    }
+
+    /// The one write path. Validates every operation first, writes them as a
+    /// single frame, and only then changes the index.
+    fn commit_ops(&mut self, ops: Vec<BatchOp>) -> std::result::Result<(), CommitError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let track = ops.len() > 1;
+        let mut seen = HashMap::new();
+        let mut frame = FrameBuilder::new();
+        let mut changes = Vec::with_capacity(ops.len());
+        for (index, op) in ops.into_iter().enumerate() {
+            let operation = op.name();
+            self.stage(op, &mut frame, &mut changes, &mut seen, track)
+                .map_err(|source| CommitError::Operation {
+                    index,
+                    operation,
+                    source,
+                })?;
+        }
+
+        let start = self.append(&frame.finish()).map_err(CommitError::Write)?;
+        for change in changes {
+            match change.put {
+                Some((offset, size)) => {
+                    self.index.insert(
+                        change.key,
+                        IndexEntry {
+                            offset: start + offset as u64,
+                            size,
+                        },
+                    );
+                }
+                None => {
+                    self.index.remove(&change.key);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Commits a batch of inserts, updates and deletes as one frame: after a
+    /// crash either all of its operations are in the database or none.
+    ///
+    /// The whole batch is validated first, against the database and the
+    /// batch's own earlier operations. If any operation is invalid the error
+    /// names it, nothing is written and the database is unchanged. An empty
+    /// batch writes nothing.
+    pub fn commit(&mut self, batch: WriteBatch) -> Result<()> {
+        self.commit_ops(batch.ops).map_err(CommitError::into_batch)
     }
 
     /// Inserts a new document. If `_id` is missing, generates an ObjectId and returns its hex string.
-    pub fn insert(&mut self, mut doc: Document) -> Result<String> {
-        let id = match extract_id_as_string(&doc) {
-            Some(id) => id,
-            None => {
-                let oid = ObjectId::new();
-                let id_hex = oid.to_hex();
-                doc.insert("_id", oid);
-                id_hex
-            }
-        };
-
-        // Validate ID
-        self.validate_id(&id)?;
-
-        if self.index.contains_key(&id) {
-            return Err(DbError::AlreadyExists(id));
-        }
-
-        // Serialize and validate document size
-        let data = doc
-            .to_vec()
-            .map_err(|e| DbError::InvalidDocument(e.to_string()))?;
-        self.validate_document_size(&data)?;
-
-        let size = data.len() as u32;
-        let data_offset = self.append(size, &data)?;
-
-        self.index.insert(
-            id.clone(),
-            IndexEntry {
-                offset: data_offset,
-                size,
-            },
-        );
+    pub fn insert(&mut self, doc: Document) -> Result<String> {
+        let mut batch = WriteBatch::new();
+        let id = batch.insert(doc);
+        self.commit_ops(batch.ops)
+            .map_err(CommitError::into_single)?;
         log::info!("Inserted doc with id {}", id);
         Ok(id)
     }
 
     /// Updates an existing document (append-only). The provided document must have the same `_id`.
     pub fn update(&mut self, doc: Document) -> Result<()> {
-        let id = extract_id_as_string(&doc).ok_or(DbError::InvalidCommand)?;
-
-        // Validate ID
-        self.validate_id(&id)?;
-
-        if !self.index.contains_key(&id) {
-            return Err(DbError::NotFound(id));
-        }
-
-        // Serialize and validate document size
-        let data = doc
-            .to_vec()
-            .map_err(|e| DbError::InvalidDocument(e.to_string()))?;
-        self.validate_document_size(&data)?;
-
-        let size = data.len() as u32;
-        let data_offset = self.append(size, &data)?;
-
-        self.index.insert(
-            id,
-            IndexEntry {
-                offset: data_offset,
-                size,
-            },
-        );
-        Ok(())
+        let mut batch = WriteBatch::new();
+        batch.update(doc);
+        self.commit_ops(batch.ops).map_err(CommitError::into_single)
     }
 
-    /// Finds a document by `_id`.
+    /// Finds a document by `_id`. The record's checksum is verified on every
+    /// read, so damaged data is reported instead of returned.
     pub fn find(&mut self, id: &str) -> Result<Option<Document>> {
-        if let Some(entry) = self.index.get(id) {
-            self.file.seek(SeekFrom::Start(entry.offset))?;
-            let mut buf = vec![0u8; entry.size as usize];
-            self.file.read_exact(&mut buf)?;
-            let doc: Document = Document::from_reader(&buf[..])?;
-            return Ok(Some(doc));
-        }
-        Ok(None)
+        let Some(entry) = self.index.get(id) else {
+            return Ok(None);
+        };
+        let mut buf = vec![0u8; put_op_len(id.len(), entry.size as usize)];
+        self.file.seek(SeekFrom::Start(entry.offset))?;
+        self.file.read_exact(&mut buf)?;
+        let doc = check_put_op(&buf, id, entry.size as usize).map_err(|reason| {
+            DbError::CorruptedData {
+                offset: entry.offset,
+                reason: format!("{reason} (document '{id}')"),
+            }
+        })?;
+        Ok(Some(Document::from_reader(doc)?))
     }
 
     /// Deletes a document by `_id`. Physical bytes remain until compaction.
     pub fn delete(&mut self, id: &str) -> Result<bool> {
-        if self.index.contains_key(id) {
-            self.append(TOMBSTONE_FLAG | id.len() as u32, id.as_bytes())?;
-            self.index.remove(id);
-            log::info!("Deleted doc with id {}", id);
-            Ok(true)
-        } else {
-            Ok(false)
+        if !self.index.contains_key(id) {
+            return Ok(false);
         }
+        self.commit_ops(vec![BatchOp::Delete(id.to_string())])
+            .map_err(CommitError::into_single)?;
+        log::info!("Deleted doc with id {}", id);
+        Ok(true)
     }
 
     /// Returns the total count of documents in the database.
@@ -334,9 +575,19 @@ impl Database {
         let file_size = self.file.metadata()?.len();
         let doc_count = self.index.len();
 
-        // Calculate estimated size after compaction
-        // Each document: 4 bytes (length prefix) + document data
-        let estimated_size: u64 = self.index.values().map(|entry| 4 + entry.size as u64).sum();
+        // Estimated size after compaction: the header, the live documents
+        // (key, length, checksum and BSON each) and the framing of the
+        // frames compaction would write. A frame that compaction closes early
+        // because of the byte limit (large documents) adds FRAME_OVERHEAD
+        // bytes that this estimate leaves out.
+        let frames = doc_count.div_ceil(COMPACT_BATCH_OPS);
+        let estimated_size: u64 = HEADER_SIZE as u64
+            + (frames * FRAME_OVERHEAD) as u64
+            + self
+                .index
+                .iter()
+                .map(|(id, entry)| put_op_len(id.len(), entry.size as usize) as u64)
+                .sum::<u64>();
 
         // Calculate fragmentation percentage
         let fragmentation = if file_size > 0 {
@@ -346,6 +597,7 @@ impl Database {
         };
 
         Ok(DbInfo {
+            format_version: FORMAT_VERSION,
             document_count: doc_count,
             file_size_bytes: file_size,
             estimated_compacted_size: estimated_size,
@@ -374,6 +626,77 @@ impl Database {
         Ok(docs)
     }
 
+    /// Walks the whole file and checks the header and every checksum, without
+    /// changing anything. A problem is reported in the result, not as an
+    /// error; `Err` means the file could not be read.
+    ///
+    /// Damage is classified by the rule `open` applies: bad data with nothing
+    /// valid behind it is a torn tail, bad data followed by a valid frame is
+    /// corruption of committed data. Checking stops at the first problem.
+    pub fn verify(&mut self) -> Result<VerifyReport> {
+        let file_len = self.file.metadata()?.len();
+        let mut report = VerifyReport {
+            format_version: FORMAT_VERSION,
+            file_size_bytes: file_len,
+            frames: 0,
+            operations: 0,
+            puts: 0,
+            deletes: 0,
+            verified_bytes: 0,
+            problem: None,
+        };
+        let header_problem = |reason: String| VerifyProblem {
+            offset: 0,
+            kind: ProblemKind::Corruption,
+            reason,
+        };
+
+        if file_len < HEADER_SIZE as u64 {
+            report.problem = Some(header_problem("file is shorter than the header".into()));
+            return Ok(report);
+        }
+        let mut header = [0u8; HEADER_SIZE];
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.read_exact(&mut header)?;
+        if let Err(e) = check_header(&header) {
+            report.problem = Some(header_problem(e.to_string()));
+            return Ok(report);
+        }
+
+        let walk = walk_frames(&self.file, file_len, |_, frame| {
+            report.frames += 1;
+            for op in frame.ops() {
+                report.operations += 1;
+                match op.kind {
+                    OpKind::Put => report.puts += 1,
+                    OpKind::Delete => report.deletes += 1,
+                }
+            }
+        })?;
+        report.verified_bytes = walk.valid_end;
+        if let Some(reason) = walk.failure {
+            let (kind, reason) = match find_frame_after(&self.file, walk.valid_end + 1, file_len)? {
+                Some(next) => (
+                    ProblemKind::Corruption,
+                    format!("{reason}; a valid frame follows at offset {next}"),
+                ),
+                None => (
+                    ProblemKind::TornTail,
+                    format!(
+                        "{reason}; {} bytes at the end of the file do not verify",
+                        file_len - walk.valid_end
+                    ),
+                ),
+            };
+            report.problem = Some(VerifyProblem {
+                offset: walk.valid_end,
+                kind,
+                reason,
+            });
+        }
+        Ok(report)
+    }
+
     /// Runs compaction: copies only live records into a new file and atomically replaces the old one.
     pub fn compact(&mut self) -> Result<()> {
         log::info!("Starting compaction...");
@@ -388,13 +711,35 @@ impl Database {
         );
         compact_path.set_file_name(compact_name);
 
-        // Write only live documents in index order
+        let swapped = self.write_compacted(&compact_path).and_then(|built| {
+            rename(&compact_path, &self.path)?;
+            sync_parent_dir(&self.path)?;
+            Ok(built)
+        });
+        let (new_file, new_index) = match swapped {
+            Ok(built) => built,
+            Err(e) => {
+                let _ = remove_file(&compact_path);
+                return Err(e);
+            }
+        };
+
+        self.file = new_file;
+        self.index = new_index;
+        log::info!("Compaction finished.");
+        Ok(())
+    }
+
+    /// Writes a complete, synced and locked copy of the live documents to
+    /// `compact_path` and returns it with its index. The database file itself
+    /// is not touched, so a failure or a crash at any point leaves it intact.
+    fn write_compacted(&self, compact_path: &Path) -> Result<(File, Index)> {
         let new_file = OpenOptions::new()
             .create(true)
             .write(true)
             .read(true)
             .truncate(true)
-            .open(&compact_path)?;
+            .open(compact_path)?;
 
         // Copy live records in file order so the source is read sequentially.
         let mut live: Vec<(&String, &IndexEntry)> = self.index.iter().collect();
@@ -404,24 +749,49 @@ impl Database {
         src.seek(SeekFrom::Start(0))?;
         let mut src_pos = 0u64;
         let mut out = BufWriter::with_capacity(COMPACT_BUF, &new_file);
-        let mut out_pos = 0u64;
-        let mut buf = Vec::new();
+        out.write_all(&encode_header())?;
+        let mut out_pos = HEADER_SIZE as u64;
         let mut new_index: Index = Index::new();
+
+        let mut op = Vec::new();
+        let mut frame = FrameBuilder::new();
+        // Documents of the frame being built: key, offset in the frame, size.
+        let mut pending: Vec<(&String, usize, u32)> = Vec::new();
         for (id, entry) in live {
+            let op_len = put_op_len(id.len(), entry.size as usize);
             src.seek_relative(entry.offset as i64 - src_pos as i64)?;
-            buf.resize(entry.size as usize, 0);
-            src.read_exact(&mut buf)?;
-            src_pos = entry.offset + entry.size as u64;
-            out.write_all(&entry.size.to_le_bytes())?;
-            out.write_all(&buf)?;
-            new_index.insert(
-                id.clone(),
-                IndexEntry {
-                    offset: out_pos + 4,
-                    size: entry.size,
-                },
-            );
-            out_pos += 4 + entry.size as u64;
+            op.resize(op_len, 0);
+            src.read_exact(&mut op)?;
+            src_pos = entry.offset + op_len as u64;
+            // Never copy a record that does not verify: re-framing it would
+            // give damaged data a fresh, valid checksum.
+            check_put_op(&op, id, entry.size as usize).map_err(|reason| {
+                DbError::CorruptedData {
+                    offset: entry.offset,
+                    reason: format!(
+                        "{reason} (document '{id}'); compaction stopped and the database file was not changed"
+                    ),
+                }
+            })?;
+
+            let full = frame.operation_count() >= COMPACT_BATCH_OPS
+                || (frame.operation_count() > 0
+                    && frame.payload_len() + op_len > COMPACT_BATCH_BYTES);
+            if full {
+                let full_frame = std::mem::replace(&mut frame, FrameBuilder::new());
+                write_frame(
+                    full_frame,
+                    &mut pending,
+                    &mut out,
+                    &mut new_index,
+                    &mut out_pos,
+                )?;
+            }
+            let offset = frame.push_encoded(&op)?;
+            pending.push((id, offset, entry.size));
+        }
+        if frame.operation_count() > 0 {
+            write_frame(frame, &mut pending, &mut out, &mut new_index, &mut out_pos)?;
         }
         out.flush()?;
         drop(out);
@@ -431,13 +801,7 @@ impl Database {
         // the database, and the rename itself must survive a crash.
         new_file.sync_all()?;
         new_file.lock()?;
-        rename(&compact_path, &self.path)?;
-        sync_parent_dir(&self.path)?;
-
-        self.file = new_file;
-        self.index = new_index;
-        log::info!("Compaction finished.");
-        Ok(())
+        Ok((new_file, new_index))
     }
 
     /// Validates document ID against constraints.
@@ -472,6 +836,35 @@ impl Database {
         }
         Ok(())
     }
+}
+
+/// Writes a finished compaction frame and indexes the documents it holds.
+fn write_frame(
+    frame: FrameBuilder,
+    pending: &mut Vec<(&String, usize, u32)>,
+    out: &mut impl Write,
+    index: &mut Index,
+    out_pos: &mut u64,
+) -> Result<()> {
+    let bytes = frame.finish();
+    out.write_all(&bytes)?;
+    for (id, offset, size) in pending.drain(..) {
+        index.insert(
+            id.clone(),
+            IndexEntry {
+                offset: *out_pos + offset as u64,
+                size,
+            },
+        );
+    }
+    *out_pos += bytes.len() as u64;
+    Ok(())
+}
+
+/// Serializes a document to BSON bytes.
+fn serialize(doc: &Document) -> Result<Vec<u8>> {
+    doc.to_vec()
+        .map_err(|e| DbError::InvalidDocument(e.to_string()))
 }
 
 #[cfg(test)]
@@ -589,7 +982,7 @@ mod tests {
 
         let info = db.info()?;
         assert_eq!(info.document_count, 0);
-        assert_eq!(info.file_size_bytes, 0);
+        assert_eq!(info.file_size_bytes, HEADER_SIZE as u64);
 
         Ok(())
     }
@@ -616,7 +1009,7 @@ mod tests {
 
         let post_info = db.info()?;
         assert_eq!(post_info.document_count, 0);
-        assert_eq!(post_info.file_size_bytes, 0);
+        assert_eq!(post_info.file_size_bytes, HEADER_SIZE as u64);
         assert_eq!(post_info.fragmentation_percent, 0.0);
 
         Ok(())
@@ -698,8 +1091,9 @@ mod tests {
         let id2 = db.insert(doc! { "value": "test2" })?;
         let id3 = db.insert(doc! { "value": "test3" })?;
 
+        // Only the per-frame bytes that compaction would merge are reclaimable
         let info = db.info()?;
-        assert!(info.fragmentation_percent < 1.0); // Should be nearly 0
+        assert!(info.fragmentation_percent < 20.0);
 
         // Update and delete to create fragmentation
         db.update(doc! { "_id": &id1, "value": "updated1" })?;

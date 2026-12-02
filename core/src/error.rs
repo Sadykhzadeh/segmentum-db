@@ -36,6 +36,30 @@ pub enum DbError {
 
     #[error("Invalid BSON document: {0}")]
     InvalidDocument(String),
+
+    #[error(
+        "Not a segmentum database file (it may be a database from version 0.1, whose file format is no longer supported)"
+    )]
+    NotADatabase,
+
+    #[error("Unsupported file format version {found}; this build reads format version {supported}")]
+    UnsupportedVersion { found: u32, supported: u32 },
+
+    #[error("The database uses features this build does not support (flags {flags:#010x})")]
+    UnsupportedFeatures { flags: u32 },
+
+    #[error("Batch operation {index} ({operation}) failed: {source}")]
+    BatchOperation {
+        index: usize,
+        operation: &'static str,
+        source: Box<DbError>,
+    },
+
+    #[error("Batch is too large: {size} bytes of operations, the maximum is {max} bytes")]
+    BatchTooLarge { size: usize, max: usize },
+
+    #[error("Batch has too many operations, the maximum is {max}")]
+    BatchTooManyOperations { max: usize },
 }
 
 /// Result alias used throughout the crate, with [`DbError`] as the error type.

@@ -32,12 +32,19 @@
 //! }
 //! ```
 
+mod batch;
 mod db;
 mod error;
+mod format;
 mod index;
 
-pub use db::{Database, DbInfo};
+pub use batch::WriteBatch;
+pub use db::{Database, DbInfo, ProblemKind, VerifyProblem, VerifyReport};
 pub use error::{DbError, Result};
+pub use format::{
+    FORMAT_VERSION, HEADER_SIZE, MAX_FRAME_OPERATIONS as MAX_BATCH_OPERATIONS,
+    MAX_FRAME_PAYLOAD as MAX_BATCH_BYTES,
+};
 
 /// Maximum document size in bytes (16MB, same as MongoDB)
 pub const MAX_DOCUMENT_SIZE: u32 = 16 * 1024 * 1024;

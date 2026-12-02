@@ -1,7 +1,7 @@
 //! Integration tests for database persistence and reopening.
 
 use bson::doc;
-use segmentum_core::Database;
+use segmentum_core::{Database, HEADER_SIZE};
 use tempfile::tempdir;
 
 #[test]
@@ -117,7 +117,7 @@ fn test_empty_database_operations() {
 
     let info = db.info().unwrap();
     assert_eq!(info.document_count, 0);
-    assert_eq!(info.file_size_bytes, 0);
+    assert_eq!(info.file_size_bytes, HEADER_SIZE as u64);
 
     assert_eq!(db.find("anything").unwrap(), None);
     assert!(!db.delete("anything").unwrap());

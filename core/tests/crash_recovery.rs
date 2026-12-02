@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use bson::{Document, doc};
-use segmentum_core::{Database, DbError};
+use segmentum_core::{Database, DbError, HEADER_SIZE};
 use tempfile::tempdir;
 
 type State = BTreeMap<String, Document>;
@@ -76,7 +76,7 @@ fn truncation_at_every_byte_recovers_last_complete_operation() {
 }
 
 #[test]
-fn bad_length_prefix_at_tail_is_discarded() {
+fn bad_frame_header_at_tail_is_discarded() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
     {
@@ -85,9 +85,10 @@ fn bad_length_prefix_at_tail_is_discarded() {
     }
     let good_len = fs::metadata(&path).unwrap().len();
 
-    // A length prefix claiming almost 4 GiB, followed by a few stray bytes.
+    // A frame header claiming almost 4 GiB of payload, followed by a few stray bytes.
     let mut bytes = fs::read(&path).unwrap();
     bytes.extend_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+    bytes.extend_from_slice(&1u32.to_le_bytes());
     bytes.extend_from_slice(&[1, 2, 3]);
     fs::write(&path, bytes).unwrap();
 
@@ -100,7 +101,7 @@ fn bad_length_prefix_at_tail_is_discarded() {
 }
 
 #[test]
-fn garbage_in_final_complete_record_is_discarded() {
+fn garbage_in_final_complete_frame_is_discarded() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
     {
@@ -109,11 +110,12 @@ fn garbage_in_final_complete_record_is_discarded() {
     }
     let good_len = fs::metadata(&path).unwrap().len();
 
-    // A record whose length prefix is complete and whose bytes are all there,
-    // but whose content is not BSON (e.g. zero-filled pages after power loss).
+    // A frame whose header is plausible and whose bytes are all there, but
+    // whose content fails every checksum (e.g. zero-filled pages after power loss).
     let mut bytes = fs::read(&path).unwrap();
     bytes.extend_from_slice(&40u32.to_le_bytes());
-    bytes.extend_from_slice(&[0u8; 40]);
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 40 + 4]);
     fs::write(&path, bytes).unwrap();
 
     let mut db = Database::open(&path).unwrap();
@@ -135,19 +137,21 @@ fn corruption_in_the_middle_is_reported_not_dropped() {
         db.insert(doc! { "_id": "third", "v": 3 }).unwrap();
     }
     let mut bytes = fs::read(&path).unwrap();
-    // Wreck the body of the first record (keep its length prefix valid).
-    let first_len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
-    for b in &mut bytes[4..4 + first_len] {
+    // Wreck the operations of the first frame (keep its header valid).
+    let first_payload =
+        u32::from_le_bytes(bytes[HEADER_SIZE..HEADER_SIZE + 4].try_into().unwrap()) as usize;
+    let body = HEADER_SIZE + 8;
+    for b in &mut bytes[body..body + first_payload] {
         *b = 0xFF;
     }
     fs::write(&path, &bytes).unwrap();
 
     match Database::open(&path) {
-        Err(DbError::CorruptedData { offset, .. }) => assert_eq!(offset, 0),
+        Err(DbError::CorruptedData { offset, .. }) => assert_eq!(offset, HEADER_SIZE as u64),
         Err(e) => panic!("expected CorruptedData, got {e}"),
         Ok(_) => panic!("open must not silently accept a corrupted middle record"),
     }
-    // Nothing was truncated: the later records are still on disk.
+    // Nothing was truncated: the later frames are still on disk.
     assert_eq!(fs::read(&path).unwrap(), bytes);
 }
 
