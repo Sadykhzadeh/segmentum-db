@@ -113,5 +113,4 @@ insert {"_id": "write-099", "type": "arrays", "numbers": [141, 142, 143, 144, 14
 insert {"_id": "write-100", "type": "arrays", "numbers": [146, 147, 148, 149, 150], "strings": ["ttt", "uuu", "vvv", "www", "xxx"]}
 
 # Statistics
-count
 info
