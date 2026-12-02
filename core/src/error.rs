@@ -38,6 +38,7 @@ pub enum DbError {
     InvalidDocument(String),
 }
 
+/// Result alias used throughout the crate, with [`DbError`] as the error type.
 pub type Result<T> = std::result::Result<T, DbError>;
 
 #[cfg(test)]
