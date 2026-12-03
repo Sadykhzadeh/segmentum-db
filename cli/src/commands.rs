@@ -21,6 +21,7 @@ pub fn execute_command(db: &mut Database, line: &str) -> Result<String, DbError>
         "compact" => handle_compact(db),
         "select" => handle_select(db, rest),
         "info" => handle_info(db),
+        "verify" => handle_verify(db),
         "help" => handle_help(),
         _ => Err(DbError::InvalidCommand),
     }
@@ -204,10 +205,12 @@ fn handle_info(db: &mut Database) -> Result<String, DbError> {
 
     let mut output = format!(
         "Database Statistics:\n\
+         ├─ Format version: {}\n\
          ├─ Documents: {}\n\
          ├─ File size: {:.2} KB ({} bytes)\n\
          ├─ Estimated size after compact: {:.2} KB ({} bytes)\n\
          ├─ Fragmentation: {:.1}%",
+        info.format_version,
         info.document_count,
         size_kb,
         info.file_size_bytes,
@@ -227,6 +230,30 @@ fn handle_info(db: &mut Database) -> Result<String, DbError> {
     }
 
     Ok(output)
+}
+
+fn handle_verify(db: &mut Database) -> Result<String, DbError> {
+    let report = db.verify()?;
+    if let Some(problem) = report.problem {
+        return Err(DbError::CorruptedData {
+            offset: problem.offset,
+            reason: problem.reason,
+        });
+    }
+    Ok(format!(
+        "Verification:\n\
+         ├─ Format version: {}\n\
+         ├─ Frames: {} ({} operations: {} puts, {} deletes)\n\
+         ├─ Verified: {} of {} bytes\n\
+         └─ ✓ Every checksum verified",
+        report.format_version,
+        report.frames,
+        report.operations,
+        report.puts,
+        report.deletes,
+        report.verified_bytes,
+        report.file_size_bytes
+    ))
 }
 
 fn handle_help() -> Result<String, DbError> {
@@ -249,6 +276,9 @@ fn handle_help() -> Result<String, DbError> {
                          Displays live documents, file size, and compaction recommendations
 
   compact                Run garbage collection to reclaim space
+
+  verify                 Check the header and every checksum in the file
+                         Reports the first problem found; changes nothing
 
   help                   Show this help message
 
@@ -397,6 +427,23 @@ mod tests {
         let result = execute_command(&mut db, "info");
         assert!(result.is_ok());
         assert!(result.unwrap().contains("Database Statistics"));
+    }
+
+    #[test]
+    fn test_info_shows_format_version() {
+        let (mut db, _dir) = create_test_db();
+        let result = execute_command(&mut db, "info").unwrap();
+        assert!(result.contains("Format version: 1"));
+    }
+
+    #[test]
+    fn test_verify_command() {
+        let (mut db, _dir) = create_test_db();
+        execute_command(&mut db, r#"insert {"_id": "a", "value": 1}"#).unwrap();
+        execute_command(&mut db, "delete a").unwrap();
+        let result = execute_command(&mut db, "verify").unwrap();
+        assert!(result.contains("Frames: 2 (2 operations: 1 puts, 1 deletes)"));
+        assert!(result.contains("Every checksum verified"));
     }
 
     #[test]
