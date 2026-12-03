@@ -183,7 +183,7 @@ pub struct VerifyProblem {
 /// Result of [`Database::verify`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyReport {
-    /// Format version read from the header.
+    /// Format version of the file; 0 if the header did not verify.
     pub format_version: u32,
     /// File size in bytes.
     pub file_size_bytes: u64,
@@ -634,67 +634,24 @@ impl Database {
     /// valid behind it is a torn tail, bad data followed by a valid frame is
     /// corruption of committed data. Checking stops at the first problem.
     pub fn verify(&mut self) -> Result<VerifyReport> {
-        let file_len = self.file.metadata()?.len();
-        let mut report = VerifyReport {
-            format_version: FORMAT_VERSION,
-            file_size_bytes: file_len,
-            frames: 0,
-            operations: 0,
-            puts: 0,
-            deletes: 0,
-            verified_bytes: 0,
-            problem: None,
-        };
-        let header_problem = |reason: String| VerifyProblem {
-            offset: 0,
-            kind: ProblemKind::Corruption,
-            reason,
-        };
+        verify_handle(&self.file)
+    }
 
-        if file_len < HEADER_SIZE as u64 {
-            report.problem = Some(header_problem("file is shorter than the header".into()));
-            return Ok(report);
-        }
-        let mut header = [0u8; HEADER_SIZE];
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.read_exact(&mut header)?;
-        if let Err(e) = check_header(&header) {
-            report.problem = Some(header_problem(e.to_string()));
-            return Ok(report);
-        }
-
-        let walk = walk_frames(&self.file, file_len, |_, frame| {
-            report.frames += 1;
-            for op in frame.ops() {
-                report.operations += 1;
-                match op.kind {
-                    OpKind::Put => report.puts += 1,
-                    OpKind::Delete => report.deletes += 1,
-                }
-            }
+    /// Verifies the database file at `path` the way [`Database::verify`]
+    /// does, without opening it as a database: nothing is repaired or cut
+    /// off, so a file that `open` refuses can still be inspected. The file is
+    /// locked for reading, so this fails if another handle has it open for
+    /// writing.
+    pub fn verify_file<P: AsRef<Path>>(path: P) -> Result<VerifyReport> {
+        let file = OpenOptions::new().read(true).open(path)?;
+        file.try_lock_shared().map_err(|e| match e {
+            TryLockError::WouldBlock => std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "database file is already open for writing in another process or handle",
+            ),
+            TryLockError::Error(e) => e,
         })?;
-        report.verified_bytes = walk.valid_end;
-        if let Some(reason) = walk.failure {
-            let (kind, reason) = match find_frame_after(&self.file, walk.valid_end + 1, file_len)? {
-                Some(next) => (
-                    ProblemKind::Corruption,
-                    format!("{reason}; a valid frame follows at offset {next}"),
-                ),
-                None => (
-                    ProblemKind::TornTail,
-                    format!(
-                        "{reason}; {} bytes at the end of the file do not verify",
-                        file_len - walk.valid_end
-                    ),
-                ),
-            };
-            report.problem = Some(VerifyProblem {
-                offset: walk.valid_end,
-                kind,
-                reason,
-            });
-        }
-        Ok(report)
+        verify_handle(&file)
     }
 
     /// Runs compaction: copies only live records into a new file and atomically replaces the old one.
@@ -836,6 +793,73 @@ impl Database {
         }
         Ok(())
     }
+}
+
+/// Walks the file behind `file` and builds a [`VerifyReport`].
+fn verify_handle(file: &File) -> Result<VerifyReport> {
+    let mut file = file;
+    let file_len = file.metadata()?.len();
+    let mut report = VerifyReport {
+        format_version: 0,
+        file_size_bytes: file_len,
+        frames: 0,
+        operations: 0,
+        puts: 0,
+        deletes: 0,
+        verified_bytes: 0,
+        problem: None,
+    };
+    let header_problem = |reason: String| VerifyProblem {
+        offset: 0,
+        kind: ProblemKind::Corruption,
+        reason,
+    };
+
+    if file_len < HEADER_SIZE as u64 {
+        report.problem = Some(header_problem("file is shorter than the header".into()));
+        return Ok(report);
+    }
+    let mut header = [0u8; HEADER_SIZE];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut header)?;
+    if let Err(e) = check_header(&header) {
+        report.problem = Some(header_problem(e.to_string()));
+        return Ok(report);
+    }
+    report.format_version = FORMAT_VERSION;
+
+    let walk = walk_frames(file, file_len, |_, frame| {
+        report.frames += 1;
+        for op in frame.ops() {
+            report.operations += 1;
+            match op.kind {
+                OpKind::Put => report.puts += 1,
+                OpKind::Delete => report.deletes += 1,
+            }
+        }
+    })?;
+    report.verified_bytes = walk.valid_end;
+    if let Some(reason) = walk.failure {
+        let (kind, reason) = match find_frame_after(file, walk.valid_end + 1, file_len)? {
+            Some(next) => (
+                ProblemKind::Corruption,
+                format!("{reason}; a valid frame follows at offset {next}"),
+            ),
+            None => (
+                ProblemKind::TornTail,
+                format!(
+                    "{reason}; {} bytes at the end of the file do not verify",
+                    file_len - walk.valid_end
+                ),
+            ),
+        };
+        report.problem = Some(VerifyProblem {
+            offset: walk.valid_end,
+            kind,
+            reason,
+        });
+    }
+    Ok(report)
 }
 
 /// Writes a finished compaction frame and indexes the documents it holds.
