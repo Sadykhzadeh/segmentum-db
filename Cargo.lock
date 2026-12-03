@@ -192,7 +192,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bson",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "segmentum-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bson",
  "crc32c",

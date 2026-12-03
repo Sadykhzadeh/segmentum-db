@@ -1,0 +1,53 @@
+# Changelog
+
+## 0.2.0
+
+This release changes the file format. Files written by 0.1.x cannot be opened
+by 0.2 and there is no converter; the file is refused with a message that says
+so and is left untouched.
+
+### Changed
+
+- **File format 1**, specified in [FORMAT.md](./FORMAT.md). The file starts with
+  a 32-byte header holding a signature, the format version, feature flags and a
+  CRC-32C. Open refuses a wrong signature, another version, unknown feature
+  flags and a damaged header.
+- Every write is one commit frame with a CRC-32C on each operation and on the
+  frame. A single insert, update or delete is a frame of one operation.
+- Recovery applies a frame only if all of its checksums verify. A bad frame
+  with nothing valid behind it is a torn tail and is cut off, as before. A bad
+  frame followed by a valid one is damage in the middle of the file: `open`
+  fails with `CorruptedData` naming the offset and no longer risks dropping
+  commits that came after it.
+- `find` verifies the checksum of the record it reads.
+- Compaction writes the new format, in frames of at most 100 operations, and
+  verifies every document it copies.
+- Open no longer decodes BSON, so it is faster; the file is larger by 23 bytes
+  plus the key for every single-operation write (11 bytes plus the key per
+  document inside a batch).
+- `DbInfo` has a new field, `format_version`. The size estimate after
+  compaction now includes the header and the frame overhead.
+- The CLI `info` command shows the format version.
+- The README no longer claims a minimum Rust version; it lists the toolchains
+  the project was tested with.
+
+### Added
+
+- `WriteBatch` and `Database::commit`: inserts, updates and deletes committed
+  as one atomic frame, validated as a whole before anything is written.
+- `Database::verify` and `Database::verify_file`: check the header and every
+  checksum without changing anything, and report torn tails and corruption
+  separately. The CLI has a `verify` command.
+- The `MAX_BATCH_BYTES`, `MAX_BATCH_OPERATIONS`, `FORMAT_VERSION` and
+  `HEADER_SIZE` constants, and the error variants `NotADatabase`,
+  `UnsupportedVersion`, `UnsupportedFeatures`, `BatchOperation`,
+  `BatchTooLarge` and `BatchTooManyOperations`.
+- Dependency: `crc32c` (CRC-32C with hardware acceleration where available).
+- Tests: every single-bit flip and every truncation point of a database file,
+  a seeded model test, header, batch, verify and compaction tests.
+- The benchmark in `core/examples/bench.rs` covers commit sizes, open time,
+  reads, compaction and file size per document.
+
+## 0.1.1
+
+Last release with the unversioned, checksum-less file format.
