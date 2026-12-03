@@ -1,90 +1,335 @@
-//! Plain `std::time` benchmark: insert / get / update / reopen / compact.
+//! Plain `std::time` benchmark of the write path, recovery, reads, batches and
+//! compaction. Every figure is the median of several runs, with the range.
 //!
-//! Run with `cargo run --release -p segmentum-core --example bench -- [--sync] [doc counts]`.
-//! Writes are not fsynced per operation unless `--sync` is given (use small counts then).
+//! ```text
+//! cargo run --release -p segmentum-core --example bench -- [--quick] [--runs N] [--dir PATH]
+//! ```
+//!
+//! `--dir` chooses where the scratch databases go (default: the system temp
+//! directory); fsync cost depends entirely on that disk. `--quick` uses
+//! smaller sizes for a smoke run. Open times are with a warm page cache.
 
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use bson::doc;
-use segmentum_core::Database;
+use bson::{Document, doc};
+use segmentum_core::{Database, WriteBatch};
+use tempfile::TempDir;
 
-fn report(label: &str, n: usize, secs: f64) {
+/// A document of about 130 bytes: an id, two numbers and a 64-byte payload.
+fn typical(i: usize) -> Document {
+    doc! {
+        "_id": format!("doc-{i}"),
+        "name": format!("name {i}"),
+        "n": i as i64,
+        "payload": "x".repeat(64),
+    }
+}
+
+/// A document of about 30 bytes, for the open-time runs at a million documents.
+fn small(i: usize) -> Document {
+    doc! { "_id": format!("doc-{i}"), "n": i as i64 }
+}
+
+struct Stats {
+    median: f64,
+    min: f64,
+    max: f64,
+}
+
+/// Runs `f` `runs` times; `f` returns the measured value of one run.
+fn measure(runs: usize, mut f: impl FnMut() -> f64) -> Stats {
+    let mut values: Vec<f64> = (0..runs).map(|_| f()).collect();
+    values.sort_by(|a, b| a.total_cmp(b));
+    Stats {
+        median: values[values.len() / 2],
+        min: values[0],
+        max: values[values.len() - 1],
+    }
+}
+
+fn rate_line(label: &str, n: usize, secs: &Stats) {
+    // A shorter time is a higher rate, so the range swaps.
     println!(
-        "  {label:<10} {:>9.1} ms  {:>10.0} ops/s  {:>8.2} us/op",
-        secs * 1e3,
-        n as f64 / secs,
-        secs * 1e6 / n as f64
+        "  {label:<46} {:>12.0} ops/s   (range {:.0} - {:.0})   median {:.1} ms",
+        n as f64 / secs.median,
+        n as f64 / secs.max,
+        n as f64 / secs.min,
+        secs.median * 1e3
     );
 }
 
-fn run(n: usize, sync: bool) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("bench.sdb");
-    println!("{n} documents, sync_on_write={sync}");
-
-    let mut db = Database::open(&path).expect("open");
-    db.set_sync_on_write(sync);
-    let t = Instant::now();
-    for i in 0..n {
-        db.insert(doc! {
-            "_id": format!("doc-{i}"),
-            "name": format!("name {i}"),
-            "n": i as i64,
-            "payload": "x".repeat(64),
-        })
-        .expect("insert");
-    }
-    report("insert", n, t.elapsed().as_secs_f64());
-
-    let t = Instant::now();
-    for i in 0..n {
-        let found = db.find(&format!("doc-{i}")).expect("find");
-        assert!(found.is_some());
-    }
-    report("get", n, t.elapsed().as_secs_f64());
-
-    let t = Instant::now();
-    for i in 0..n / 2 {
-        db.update(doc! { "_id": format!("doc-{i}"), "n": -(i as i64), "payload": "y".repeat(64) })
-            .expect("update");
-    }
-    report("update", n / 2, t.elapsed().as_secs_f64());
-
-    for i in 0..n / 4 {
-        db.delete(&format!("doc-{i}")).expect("delete");
-    }
-    let before = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-
-    let t = Instant::now();
-    db.compact().expect("compact");
-    let secs = t.elapsed().as_secs_f64();
-    let after = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+fn time_line(label: &str, secs: &Stats) {
     println!(
-        "  compact    {:>9.1} ms  ({} -> {} bytes)",
-        secs * 1e3,
-        before,
-        after
+        "  {label:<46} {:>10.1} ms   (range {:.1} - {:.1})",
+        secs.median * 1e3,
+        secs.min * 1e3,
+        secs.max * 1e3
     );
+}
 
-    let live = db.count();
-    drop(db);
-    let t = Instant::now();
-    let db = Database::open(&path).expect("reopen");
-    let secs = t.elapsed().as_secs_f64();
-    assert_eq!(db.count(), live);
-    println!("  reopen     {:>9.1} ms  ({live} live docs)", secs * 1e3);
+struct Bench {
+    runs: usize,
+    quick: bool,
+    dir: Option<PathBuf>,
+}
+
+impl Bench {
+    fn scratch(&self) -> TempDir {
+        match &self.dir {
+            Some(base) => {
+                fs::create_dir_all(base).expect("create scratch dir");
+                tempfile::tempdir_in(base).expect("tempdir")
+            }
+            None => tempfile::tempdir().expect("tempdir"),
+        }
+    }
+
+    fn size(&self, full: usize, quick: usize) -> usize {
+        if self.quick { quick } else { full }
+    }
+
+    fn single_inserts(&self) {
+        println!("Single inserts, one commit each (typical documents)");
+        for (sync, n) in [
+            (true, self.size(1_000, 200)),
+            (false, self.size(100_000, 20_000)),
+        ] {
+            let secs = measure(self.runs, || {
+                let dir = self.scratch();
+                let mut db = Database::open(dir.path().join("b.sdb")).unwrap();
+                db.set_sync_on_write(sync);
+                let t = Instant::now();
+                for i in 0..n {
+                    db.insert(typical(i)).unwrap();
+                }
+                t.elapsed().as_secs_f64()
+            });
+            rate_line(
+                &format!(
+                    "insert, sync {}  ({n} docs)",
+                    if sync { "on " } else { "off" }
+                ),
+                n,
+                &secs,
+            );
+        }
+    }
+
+    /// The same documents committed one by one, in batches of 1000, and as one batch.
+    fn commit_granularity(&self) {
+        let n = self.size(10_000, 2_000);
+        println!("{n} documents with fsync on, by commit size");
+        for (label, per_commit) in [
+            (format!("{n} single commits"), 1),
+            (format!("{} batches of 1000", n / 1000), 1000),
+            ("one batch".to_string(), n),
+        ] {
+            let secs = measure(self.runs, || {
+                let dir = self.scratch();
+                let mut db = Database::open(dir.path().join("b.sdb")).unwrap();
+                let t = Instant::now();
+                if per_commit == 1 {
+                    for i in 0..n {
+                        db.insert(typical(i)).unwrap();
+                    }
+                } else {
+                    for chunk in (0..n).collect::<Vec<_>>().chunks(per_commit) {
+                        let mut batch = WriteBatch::new();
+                        for &i in chunk {
+                            batch.insert(typical(i));
+                        }
+                        db.commit(batch).unwrap();
+                    }
+                }
+                t.elapsed().as_secs_f64()
+            });
+            rate_line(&label, n, &secs);
+        }
+    }
+
+    /// Builds a file of `n` small documents committed one by one.
+    fn build_small(&self, dir: &Path, n: usize) -> PathBuf {
+        let path = dir.join("big.sdb");
+        let mut db = Database::open(&path).unwrap();
+        db.set_sync_on_write(false);
+        for i in 0..n {
+            db.insert(small(i)).unwrap();
+        }
+        db.sync().unwrap();
+        path
+    }
+
+    fn open_times(&self) {
+        println!("Open (index rebuild), small documents, warm cache");
+        for n in [self.size(100_000, 20_000), self.size(1_000_000, 100_000)] {
+            let dir = self.scratch();
+            let path = self.build_small(dir.path(), n);
+            let size = fs::metadata(&path).unwrap().len();
+            let secs = measure(self.runs, || {
+                let t = Instant::now();
+                let db = Database::open(&path).unwrap();
+                let secs = t.elapsed().as_secs_f64();
+                assert_eq!(db.count(), n);
+                secs
+            });
+            time_line(
+                &format!("open {n} docs as single commits ({} MB)", size / 1_000_000),
+                &secs,
+            );
+
+            Database::open(&path).unwrap().compact().unwrap();
+            let size = fs::metadata(&path).unwrap().len();
+            let secs = measure(self.runs, || {
+                let t = Instant::now();
+                let db = Database::open(&path).unwrap();
+                let secs = t.elapsed().as_secs_f64();
+                assert_eq!(db.count(), n);
+                secs
+            });
+            time_line(
+                &format!("open {n} docs after compaction ({} MB)", size / 1_000_000),
+                &secs,
+            );
+        }
+    }
+
+    fn find_throughput(&self) {
+        let n = self.size(100_000, 20_000);
+        let lookups = n * 2;
+        let dir = self.scratch();
+        let mut db = Database::open(dir.path().join("b.sdb")).unwrap();
+        db.set_sync_on_write(false);
+        for i in 0..n {
+            db.insert(typical(i)).unwrap();
+        }
+        println!("Reads");
+        let secs = measure(self.runs, || {
+            let t = Instant::now();
+            for i in 0..lookups {
+                // A fixed stride visits the documents in scattered order.
+                let id = format!("doc-{}", (i * 7919) % n);
+                assert!(db.find(&id).unwrap().is_some());
+            }
+            t.elapsed().as_secs_f64()
+        });
+        rate_line(
+            &format!("find, {lookups} lookups over {n} docs"),
+            lookups,
+            &secs,
+        );
+    }
+
+    fn compaction(&self) {
+        let n = self.size(100_000, 20_000);
+        println!("Compaction");
+        let mut sizes = (0, 0);
+        let secs = measure(self.runs, || {
+            let dir = self.scratch();
+            let mut db = Database::open(dir.path().join("b.sdb")).unwrap();
+            db.set_sync_on_write(false);
+            for i in 0..n {
+                db.insert(typical(i)).unwrap();
+            }
+            for i in (0..n).step_by(2) {
+                db.delete(&format!("doc-{i}")).unwrap();
+            }
+            let before = db.info().unwrap().file_size_bytes;
+            let t = Instant::now();
+            db.compact().unwrap();
+            let secs = t.elapsed().as_secs_f64();
+            sizes = (before, db.info().unwrap().file_size_bytes);
+            secs
+        });
+        time_line(
+            &format!(
+                "compact {n} docs, half deleted ({} -> {} MB)",
+                sizes.0 / 1_000_000,
+                sizes.1 / 1_000_000
+            ),
+            &secs,
+        );
+    }
+
+    fn file_size(&self) {
+        let n = self.size(100_000, 20_000);
+        println!("File size per document ({n} typical documents)");
+        let bson_bytes: usize = (0..n).map(|i| typical(i).to_vec().unwrap().len()).sum();
+        println!(
+            "  {:<46} {:>10.2} bytes",
+            "BSON per document",
+            bson_bytes as f64 / n as f64
+        );
+
+        let dir = self.scratch();
+        let mut db = Database::open(dir.path().join("singles.sdb")).unwrap();
+        db.set_sync_on_write(false);
+        for i in 0..n {
+            db.insert(typical(i)).unwrap();
+        }
+        let singles = db.info().unwrap().file_size_bytes;
+        println!(
+            "  {:<46} {:>10.2} bytes",
+            "file, single commits",
+            singles as f64 / n as f64
+        );
+        db.compact().unwrap();
+        let compacted = db.info().unwrap().file_size_bytes;
+        println!(
+            "  {:<46} {:>10.2} bytes",
+            "file, after compaction",
+            compacted as f64 / n as f64
+        );
+
+        let mut db = Database::open(dir.path().join("batched.sdb")).unwrap();
+        db.set_sync_on_write(false);
+        for chunk in (0..n).collect::<Vec<_>>().chunks(1000) {
+            let mut batch = WriteBatch::new();
+            for &i in chunk {
+                batch.insert(typical(i));
+            }
+            db.commit(batch).unwrap();
+        }
+        let batched = db.info().unwrap().file_size_bytes;
+        println!(
+            "  {:<46} {:>10.2} bytes",
+            "file, batches of 1000",
+            batched as f64 / n as f64
+        );
+    }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let sync = args.iter().any(|a| a == "--sync");
-    let sizes: Vec<usize> = args.iter().filter_map(|a| a.parse().ok()).collect();
-    let sizes = if sizes.is_empty() {
-        vec![10_000, 100_000]
-    } else {
-        sizes
+    let mut bench = Bench {
+        runs: 5,
+        quick: false,
+        dir: None,
     };
-    for n in sizes {
-        run(n, sync);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--quick" => bench.quick = true,
+            "--runs" => bench.runs = it.next().and_then(|v| v.parse().ok()).expect("--runs N"),
+            "--dir" => bench.dir = Some(PathBuf::from(it.next().expect("--dir PATH"))),
+            other => panic!("unknown argument {other}"),
+        }
     }
+    assert!(bench.runs > 0);
+    println!(
+        "segmentum bench: {} runs per figure, median (range)\n",
+        bench.runs
+    );
+    bench.single_inserts();
+    println!();
+    bench.commit_granularity();
+    println!();
+    bench.open_times();
+    println!();
+    bench.find_throughput();
+    println!();
+    bench.compaction();
+    println!();
+    bench.file_size();
 }
