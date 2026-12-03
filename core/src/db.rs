@@ -18,12 +18,15 @@ use crate::{MAX_DOCUMENT_SIZE, MAX_ID_LENGTH};
 /// Buffer size for the sequential copy done by compaction.
 const COMPACT_BUF: usize = 256 * 1024;
 
-/// Compaction writes the live documents in frames of at most this many operations...
-const COMPACT_BATCH_OPS: usize = 1000;
+/// Compaction writes the live documents in frames of at most this many
+/// operations... Frames cost 12 bytes each, and a damaged final frame is
+/// indistinguishable from a torn write and is cut off by `open`, so small
+/// frames also limit how much one flipped bit in the last frame can cost.
+const COMPACT_BATCH_OPS: usize = 100;
 
 /// ...and of at most this many bytes of operations (a single larger document
 /// gets a frame of its own).
-const COMPACT_BATCH_BYTES: usize = 4 * 1024 * 1024;
+const COMPACT_BATCH_BYTES: usize = 1024 * 1024;
 
 /// Buffer size for the sequential reads of recovery and verification.
 const SCAN_BUF: usize = 256 * 1024;
