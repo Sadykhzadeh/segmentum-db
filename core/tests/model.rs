@@ -1,0 +1,278 @@
+//! Model test: a deterministic pseudo-random sequence of inserts, updates,
+//! deletes, batches (valid and invalid), compactions and reopens, mirrored in
+//! a `BTreeMap` and compared after every step.
+
+mod common;
+
+use std::collections::btree_map::Entry;
+use std::fs;
+use std::path::PathBuf;
+
+use bson::{Document, doc};
+use common::{Rng, State, bytes_of, state_of};
+use segmentum_core::{Database, DbError, WriteBatch};
+use tempfile::{TempDir, tempdir};
+
+const ID_POOL: u64 = 24;
+
+struct Harness {
+    _dir: TempDir,
+    path: PathBuf,
+    db: Option<Database>,
+    model: State,
+    rng: Rng,
+    counter: i64,
+    sync: bool,
+}
+
+impl Harness {
+    fn new(seed: u64, sync: bool) -> Self {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("model.sdb");
+        let mut db = Database::open(&path).unwrap();
+        db.set_sync_on_write(sync);
+        Harness {
+            _dir: dir,
+            path,
+            db: Some(db),
+            model: State::new(),
+            rng: Rng::new(seed),
+            counter: 0,
+            sync,
+        }
+    }
+
+    fn db(&mut self) -> &mut Database {
+        self.db.as_mut().unwrap()
+    }
+
+    fn file_len(&self) -> u64 {
+        fs::metadata(&self.path).unwrap().len()
+    }
+
+    fn pick_id(&mut self) -> String {
+        format!("id-{}", self.rng.below(ID_POOL))
+    }
+
+    fn make_doc(&mut self, id: &str) -> Document {
+        self.counter += 1;
+        let pad = match self.rng.below(20) {
+            0 => 3000,
+            1..=6 => 0,
+            _ => self.rng.below(120) as usize,
+        };
+        doc! { "_id": id, "n": self.counter, "pad": "p".repeat(pad) }
+    }
+
+    fn step(&mut self) {
+        let roll = self.rng.below(100);
+        match roll {
+            0..=27 => self.insert(),
+            28..=45 => self.update(),
+            46..=58 => self.delete(),
+            59..=84 => self.batch(),
+            85..=87 => self.compact(),
+            88..=92 => self.reopen(),
+            93..=95 => self.verify(),
+            96 => {
+                // An empty batch writes nothing.
+                let len = self.file_len();
+                self.db().commit(WriteBatch::new()).unwrap();
+                assert_eq!(self.file_len(), len);
+            }
+            _ => self.insert_without_id(),
+        }
+    }
+
+    fn insert(&mut self) {
+        let id = self.pick_id();
+        let doc = self.make_doc(&id);
+        let len = self.file_len();
+        let result = self.db().insert(doc.clone());
+        match self.model.entry(id.clone()) {
+            Entry::Occupied(_) => {
+                assert!(
+                    matches!(result, Err(DbError::AlreadyExists(_))),
+                    "{result:?}"
+                );
+                assert_eq!(self.file_len(), len, "a failed insert wrote bytes");
+            }
+            Entry::Vacant(slot) => {
+                assert_eq!(result.unwrap(), id);
+                slot.insert(bytes_of(&doc));
+            }
+        }
+    }
+
+    fn insert_without_id(&mut self) {
+        self.counter += 1;
+        let doc = doc! { "n": self.counter };
+        let id = self.db().insert(doc.clone()).unwrap();
+        let stored = self.db().find(&id).unwrap().unwrap();
+        assert_eq!(stored.get_i64("n").unwrap(), self.counter);
+        self.model.insert(id, bytes_of(&stored));
+    }
+
+    fn update(&mut self) {
+        let id = self.pick_id();
+        let doc = self.make_doc(&id);
+        let len = self.file_len();
+        let result = self.db().update(doc.clone());
+        match self.model.entry(id) {
+            Entry::Occupied(mut slot) => {
+                result.unwrap();
+                slot.insert(bytes_of(&doc));
+            }
+            Entry::Vacant(_) => {
+                assert!(matches!(result, Err(DbError::NotFound(_))), "{result:?}");
+                assert_eq!(self.file_len(), len);
+            }
+        }
+    }
+
+    fn delete(&mut self) {
+        let id = self.pick_id();
+        let existed = self.model.remove(&id).is_some();
+        assert_eq!(self.db().delete(&id).unwrap(), existed);
+    }
+
+    fn batch(&mut self) {
+        let count = 1 + self.rng.below(6) as usize;
+        let mut plan: Vec<String> = Vec::new();
+        let mut batch = WriteBatch::new();
+        // The model as the batch's own earlier operations leave it, and the
+        // first operation that must be rejected, if any.
+        let mut after = self.model.clone();
+        let mut first_error: Option<usize> = None;
+
+        for index in 0..count {
+            let id = self.pick_id();
+            let exists = after.contains_key(&id);
+            match self.rng.below(3) {
+                0 => {
+                    let doc = self.make_doc(&id);
+                    batch.insert(doc.clone());
+                    if exists {
+                        first_error.get_or_insert(index);
+                    } else if first_error.is_none() {
+                        after.insert(id.clone(), bytes_of(&doc));
+                    }
+                    plan.push(format!("insert {id}"));
+                }
+                1 => {
+                    let doc = self.make_doc(&id);
+                    batch.update(doc.clone());
+                    if !exists {
+                        first_error.get_or_insert(index);
+                    } else if first_error.is_none() {
+                        after.insert(id.clone(), bytes_of(&doc));
+                    }
+                    plan.push(format!("update {id}"));
+                }
+                _ => {
+                    batch.delete(id.clone());
+                    if !exists {
+                        first_error.get_or_insert(index);
+                    } else if first_error.is_none() {
+                        after.remove(&id);
+                    }
+                    plan.push(format!("delete {id}"));
+                }
+            }
+        }
+
+        let len = self.file_len();
+        let result = self.db().commit(batch);
+        match first_error {
+            None => {
+                result.unwrap_or_else(|e| panic!("valid batch {plan:?} failed: {e}"));
+                self.model = after;
+            }
+            Some(index) => {
+                match result {
+                    Err(DbError::BatchOperation { index: got, .. }) => {
+                        assert_eq!(got, index, "plan {plan:?}")
+                    }
+                    other => panic!("batch {plan:?} should fail at {index}, got {other:?}"),
+                }
+                assert_eq!(self.file_len(), len, "a rejected batch wrote bytes");
+            }
+        }
+    }
+
+    fn compact(&mut self) {
+        self.db().compact().unwrap();
+    }
+
+    fn reopen(&mut self) {
+        self.db = None;
+        let mut db = Database::open(&self.path).unwrap();
+        // Alternate the durability mode now and then; the format is the same.
+        if self.rng.below(4) == 0 {
+            self.sync = !self.sync;
+        }
+        db.set_sync_on_write(self.sync);
+        self.db = Some(db);
+    }
+
+    fn verify(&mut self) {
+        let report = self.db().verify().unwrap();
+        assert!(report.is_clean(), "{report:?}");
+        assert_eq!(report.verified_bytes, report.file_size_bytes);
+        let live = self.model.len() as u64;
+        assert!(report.puts >= live);
+        let info = self.db().info().unwrap();
+        assert!(info.estimated_compacted_size <= info.file_size_bytes);
+    }
+
+    fn check(&mut self, step: usize) {
+        let state = state_of(self.db());
+        assert_eq!(state, self.model, "state differs after step {step}");
+        assert_eq!(self.db().count(), self.model.len());
+        let expected: Vec<String> = self.model.keys().cloned().collect();
+        assert_eq!(self.db().list(), expected);
+        let all = self.db().get_all_documents().unwrap();
+        assert_eq!(all.len(), self.model.len());
+    }
+}
+
+fn run(seed: u64, steps: usize, sync: bool) {
+    let mut h = Harness::new(seed, sync);
+    for step in 0..steps {
+        h.step();
+        h.check(step);
+    }
+    // Finish with a reopen and a compaction and compare once more.
+    h.reopen();
+    h.check(steps);
+    h.compact();
+    h.check(steps + 1);
+    h.reopen();
+    h.check(steps + 2);
+    h.verify();
+}
+
+#[test]
+fn model_seed_1() {
+    run(1, 4000, false);
+}
+
+#[test]
+fn model_seed_2() {
+    run(0x9E37_79B9_7F4A_7C15, 4000, false);
+}
+
+#[test]
+fn model_seed_3() {
+    run(20_261_114, 4000, false);
+}
+
+#[test]
+fn model_seed_4() {
+    run(0xDEAD_BEEF, 4000, false);
+}
+
+#[test]
+fn model_with_fsync_on_every_commit() {
+    run(77, 600, true);
+}
