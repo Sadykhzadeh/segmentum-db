@@ -1,0 +1,282 @@
+# Segmentum file format 1
+
+This document specifies the on-disk format written by Segmentum 0.2 and later.
+A database is one file. It starts with a fixed header and continues with
+commit frames, each holding one or more operations. Nothing else is in the
+file. An independent implementation needs only this document.
+
+Format 1 is not compatible with the files of version 0.1, which had no
+signature, no version and no checksums. There is no converter: version 0.1
+files are refused with an explicit message.
+
+## Conventions
+
+- All integers are unsigned and little-endian.
+- A checksum is CRC-32C (Castagnoli): polynomial `0x1EDC6F41` (reflected
+  `0x82F63B78`), initial value `0xFFFFFFFF`, final XOR `0xFFFFFFFF`, as
+  stored by x86-64 `crc32` and ARM64 `crc32c` instructions. The check value is
+  `crc32c("123456789") = 0xE3069283`. The CRC of an empty input is 0, and the
+  CRC of a concatenation is obtained by continuing from the previous result.
+- Offsets are in bytes from the start of the file.
+
+## File layout
+
+```
++--------------+---------+---------+-----+---------+
+| header (32)  | frame 0 | frame 1 | ... | frame n |
++--------------+---------+---------+-----+---------+
+```
+
+Frames follow each other with no padding and no gaps. A file with a header
+and no frames is an empty database.
+
+## Header (32 bytes at offset 0)
+
+| Offset | Size | Field         | Value                                                   |
+|-------:|-----:|---------------|---------------------------------------------------------|
+|      0 |    8 | signature     | `89 53 45 47 0D 0A 1A 00`                               |
+|      8 |    4 | version       | `1` for this format                                     |
+|     12 |    4 | feature flags | `0`; every bit is reserved for a future feature         |
+|     16 |   12 | reserved      | all zero                                                |
+|     28 |    4 | header CRC    | CRC-32C of bytes 0 to 27                                |
+
+The signature is chosen the way the PNG signature is: the first byte has the
+high bit set, so the file cannot be mistaken for text and 7-bit transfers
+damage it; the `0D 0A` pair detects newline translation; `1A` stops a DOS
+`type`; and the final zero byte keeps C string handling away from it. The
+bytes `53 45 47` are the letters `SEG`.
+
+Feature flags exist so that a later version can add features an older reader
+must not touch: a reader refuses a file with any flag set that it does not
+implement. A change that old readers can safely ignore needs neither a new
+version nor a flag; anything else needs one or the other.
+
+## Frame
+
+A frame is the unit of commit. Everything in it is applied, or none of it.
+
+```
++--------------------+----------------------------+----------------+
+| frame header (8)   | operations (payload length)| trailer (4)    |
++--------------------+----------------------------+----------------+
+```
+
+### Frame header
+
+| Offset | Size | Field          | Rule                                              |
+|-------:|-----:|----------------|---------------------------------------------------|
+|      0 |    4 | payload length | bytes of operations; at most 67,108,864 (64 MiB)  |
+|      4 |    4 | operation count| 1 to 1,048,576; payload length at least 8 per op  |
+
+A frame is therefore at most 8 + 67,108,864 + 4 bytes. The limits are the
+largest a writer may produce and the largest a reader accepts. 64 MiB holds
+four documents of the maximum size.
+
+### Operations
+
+Operations are stored back to back, in the order they are applied. The count
+in the frame header says how many there are, and they must fill the payload
+exactly.
+
+A put (kind 1) stores a document under a key:
+
+| Size     | Field           | Rule                                            |
+|---------:|-----------------|-------------------------------------------------|
+|        1 | kind            | `01`                                            |
+|        2 | key length      | 1 to 256                                        |
+| key len  | key             | UTF-8                                           |
+|        4 | document length | 5 to 16,777,216 (16 MiB)                        |
+| doc len  | document        | one BSON document                               |
+|        4 | operation CRC   | CRC-32C of every byte of this operation before it |
+
+A delete (kind 2) removes a key:
+
+| Size     | Field           | Rule                                            |
+|---------:|-----------------|-------------------------------------------------|
+|        1 | kind            | `02`                                            |
+|        2 | key length      | 1 to 256                                        |
+| key len  | key             | UTF-8                                           |
+|        4 | operation CRC   | CRC-32C of every byte of this operation before it |
+
+Any other kind byte is invalid; in particular a zero byte is, so a zero-filled
+region never parses as an operation. The key is the document's `_id`: the
+string itself, or for an ObjectId the 24 lowercase hexadecimal characters. A
+put's document carries the same `_id`, so keys are redundant with the
+documents; the redundancy lets an index be built without decoding any BSON.
+
+### Trailer
+
+| Size | Field     | Rule                                                           |
+|-----:|-----------|----------------------------------------------------------------|
+|    4 | frame CRC | CRC-32C over the 8 bytes of the frame header, followed by the operation CRCs of the frame, 4 bytes each, in order |
+
+The frame CRC covers the payload length and the operation count (which no
+operation checksum covers) and chains the operation checksums, so it also
+fixes the order and the number of operations. Each operation CRC covers
+everything else.
+
+### A frame verifies
+
+A frame **verifies** if and only if all of these hold:
+
+1. the header fields are within the ranges above;
+2. the file contains the whole frame (8 + payload length + 4 bytes);
+3. exactly `operation count` operations parse from the payload, each with a
+   valid kind, a key length and key (valid UTF-8), a document length in range
+   for a put, and a stored operation CRC equal to the CRC of its bytes;
+4. the operations end exactly at the end of the payload;
+5. the frame CRC is correct.
+
+### Semantics
+
+Applying the frames in file order, a put sets the document of its key and a
+delete removes the key. The state of the database is the result of all
+operations of all verified frames. A writer never writes a delete of a key
+that does not exist or an insert of a key that does; a reader applies the
+operations as they are.
+
+### Worked example
+
+The 92-byte file produced by inserting `{ "_id": "a" }` and then deleting `a`
+(two frames of one operation each; the test `format_example` writes exactly
+these bytes):
+
+```
+0000  89 53 45 47 0d 0a 1a 00  01 00 00 00 00 00 00 00   header: signature, version 1, flags 0
+0010  00 00 00 00 00 00 00 00  00 00 00 00 ba d6 b1 70   reserved, header CRC 0x70b1d6ba
+0020  1c 00 00 00 01 00 00 00                            frame 0: payload 28 bytes, 1 operation
+0028  01 01 00 61 10 00 00 00  10 00 00 00 02 5f 69 64   put, key length 1, key "a", document length 16,
+0038  00 02 00 00 00 61 00 00  dc 7c b2 d0               BSON { _id: "a" }, operation CRC 0xd0b27cdc
+0044  8f 47 c3 12                                        frame CRC 0x12c3478f
+0048  08 00 00 00 01 00 00 00                            frame 1: payload 8 bytes, 1 operation
+0050  02 01 00 61 59 ea ec c1                            delete, key length 1, key "a", operation CRC
+0058  95 80 e2 c6                                        frame CRC
+```
+
+The overhead of a one-operation frame is 12 bytes (frame header and trailer)
+plus 11 bytes and the key for a put (kind, key length, document length,
+checksum) or 7 bytes and the key for a delete.
+
+## Writing
+
+- A frame is written with a single write call at the end of the file and, when
+  durability is on, followed by one fsync. The operations of a frame are
+  never split over several writes.
+- Frames are written one after another: a frame is only started after the
+  previous one was written completely. This ordering is what the recovery rule
+  below relies on.
+- If the write or the fsync fails, the writer cuts the file back to where the
+  frame started before it returns the error.
+- A new file is created by writing the header, syncing the file and syncing
+  its directory.
+- The writer holds an exclusive lock on the file while it is open.
+- One document can be read back without the rest of the file: the index
+  records where the operation starts, and the reader verifies that
+  operation's own CRC (and kind, key and lengths) before it decodes the BSON.
+
+## Opening a file and recovery
+
+1. A file of length 0 is a new database: write the header.
+2. A file shorter than 32 bytes is refused as not being a database, unless
+   its bytes are a prefix of the header this implementation writes. That is a
+   creation that was interrupted before the header was complete; it contains
+   no data and the header is written again.
+3. The header is checked, in this order, and the file is refused at the first
+   failure: the signature (not a Segmentum database, or one from version 0.1);
+   the version (unsupported version); the header CRC (corruption at offset 0);
+   the feature flags (unsupported features: any bit set that is not
+   implemented); the reserved bytes (corruption: must be zero).
+4. Frames are read from offset 32. Each frame that verifies is applied to the
+   in-memory index, as a whole, after all of it has been checked. Nothing of a
+   frame that does not verify is applied.
+5. The walk ends either exactly at the end of the file (a clean file) or at
+   the first byte `P` that does not begin a verifying frame. Then the rest of
+   the file is searched: **for every offset `q` greater than `P` such that the
+   file holds a complete frame at `q`, the frame at `q` is tested with the
+   verification above.**
+   - If some `q` verifies, valid data follows the damaged frame. Cutting the
+     file at `P` would silently drop committed data, and a crash cannot have
+     caused this (see below), so open fails with a corruption error that names
+     `P` and the first such `q`. The file is not modified.
+   - If no `q` verifies, nothing valid follows `P`: the bytes from `P` to the
+     end are a write that a crash cut short. They are discarded, the file is
+     truncated to `P` and synced, and the database opens with the frames before
+     `P`. This includes a zero-filled tail, which fails verification at its
+     first byte.
+
+### Why this rule
+
+A writer starts a frame only after the previous one is complete, and with
+fsync on only after it is durable. A crash therefore leaves at most one
+incomplete frame, and it is the last thing in the file: nothing valid can come
+after it. Conversely, a valid frame behind a bad one proves that the bad
+frame was complete once, so it is damage to committed data, not a torn write.
+The search covers every offset and not only the declared end of the bad
+frame, because the length field is part of what can be damaged.
+
+The search is cheap: a candidate offset needs a frame header within the
+limits and a known operation kind before anything else is read, so ordinary
+data is rejected after a few bytes, and it runs only when a frame has already
+failed.
+
+### What the rule cannot do
+
+- A damaged **last** frame looks exactly like a torn write and is cut off,
+  with everything in it. A single flipped bit in the last frame therefore costs
+  that frame (a batch is lost as a whole, never in part), and `open` does not
+  report it. Frames written by compaction hold at most 100 operations, to limit
+  what one damaged final frame can cost. Run verification (below) before
+  opening a file you suspect, as it reports such a tail without cutting it.
+- With fsync off, the operating system may write later pages of the file
+  before earlier ones. After a power failure an unsynced file can then hold a
+  valid frame behind a hole. The rule reports this as corruption (the safe
+  direction) and does not drop the later frame.
+- If the damaged final frame contains, inside a document, the bytes of a
+  complete valid frame (for example a document that stores a Segmentum file as
+  a binary value), the search finds that frame and the file is refused rather
+  than cut. This is also the safe direction.
+- Two faults in one file, a damaged frame followed by a torn write, leave
+  nothing valid behind the damage and lose the damaged frame.
+
+## Verification
+
+Verification walks the whole file with the rules above and changes nothing:
+it checks the header and every frame, counts frames and operations, and
+reports the first byte that does not verify. A problem is a **torn tail** if
+nothing valid follows it (open would cut the file there) and **corruption** if
+a valid frame follows it (open would refuse the file). A header that does not
+check is corruption at offset 0.
+
+## What an implementation must refuse
+
+A reader must refuse, and must not modify the file for, each of these:
+
+- a file whose signature is not the one above;
+- a version other than one it implements;
+- a feature flag it does not implement;
+- a header whose CRC does not match, or whose reserved bytes are not zero;
+- damage that is followed by a valid frame (the corruption rule above).
+
+A reader must never:
+
+- apply part of a frame;
+- apply a frame whose frame CRC or any operation CRC fails;
+- return a document whose operation CRC does not verify;
+- truncate the file at a failed frame while a valid frame follows it;
+- copy a record into a new file without verifying its CRC first (compaction).
+
+A writer must never write kinds other than 1 and 2, keys outside 1 to 256
+bytes, documents outside 5 bytes to 16 MiB, frames with a payload above 64 MiB
+or more than 1,048,576 operations, or an empty frame.
+
+## Compaction
+
+Compaction writes a new file next to the database, named after it with
+`.compact` appended: the header, then the live documents in the order they
+appear in the old file, in frames of at most 100 operations and 1 MiB of
+payload (a single larger document gets a frame of its own). Every document is
+verified as it is copied; if one fails, compaction stops and the database file
+is untouched. The new file is synced, locked, renamed over the old one, and
+the directory is synced where the platform supports it. A crash at any point
+leaves either the old file complete (with a stray `.compact` file that the next
+compaction overwrites) or the new file complete.

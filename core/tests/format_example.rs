@@ -1,0 +1,47 @@
+//! The worked example in FORMAT.md, byte for byte.
+
+use std::fs;
+
+use bson::doc;
+use segmentum_core::Database;
+use tempfile::tempdir;
+
+/// The 92 bytes listed in FORMAT.md: the header, an insert of `{ _id: "a" }`
+/// and a delete of `a`.
+const EXAMPLE: [u8; 92] = [
+    0x89, 0x53, 0x45, 0x47, 0x0d, 0x0a, 0x1a, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xba, 0xd6, 0xb1, 0x70,
+    0x1c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x61, 0x10, 0x00, 0x00, 0x00,
+    0x10, 0x00, 0x00, 0x00, 0x02, 0x5f, 0x69, 0x64, 0x00, 0x02, 0x00, 0x00, 0x00, 0x61, 0x00, 0x00,
+    0xdc, 0x7c, 0xb2, 0xd0, 0x8f, 0x47, 0xc3, 0x12, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x02, 0x01, 0x00, 0x61, 0x59, 0xea, 0xec, 0xc1, 0x95, 0x80, 0xe2, 0xc6,
+];
+
+#[test]
+fn library_writes_exactly_the_documented_bytes() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("example.sdb");
+    let mut db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a" }).unwrap();
+    assert!(db.delete("a").unwrap());
+    drop(db);
+    assert_eq!(fs::read(&path).unwrap(), EXAMPLE);
+}
+
+#[test]
+fn documented_bytes_open_and_verify() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("example.sdb");
+
+    // Only the first frame: the document is there.
+    fs::write(&path, &EXAMPLE[..72]).unwrap();
+    let mut db = Database::open(&path).unwrap();
+    assert_eq!(db.find("a").unwrap().unwrap(), doc! { "_id": "a" });
+    drop(db);
+
+    fs::write(&path, EXAMPLE).unwrap();
+    let report = Database::verify_file(&path).unwrap();
+    assert!(report.is_clean());
+    assert_eq!((report.frames, report.puts, report.deletes), (2, 1, 1));
+    assert_eq!(Database::open(&path).unwrap().count(), 0);
+}
