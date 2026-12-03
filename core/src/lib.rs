@@ -1,7 +1,9 @@
 //! Segmentum DB - A lightweight, embeddable document database
 //!
 //! This crate provides a simple log-structured document database with BSON storage,
-//! in-memory indexing, and manual compaction for garbage collection.
+//! in-memory indexing, and manual compaction for garbage collection. Every write is a
+//! checksummed commit frame, and a [`WriteBatch`] commits several operations atomically.
+//! The file format is specified in `FORMAT.md` in the repository.
 //!
 //! # Example
 //!

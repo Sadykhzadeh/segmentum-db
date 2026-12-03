@@ -518,6 +518,28 @@ impl Database {
     /// batch's own earlier operations. If any operation is invalid the error
     /// names it, nothing is written and the database is unchanged. An empty
     /// batch writes nothing.
+    ///
+    /// ```
+    /// use bson::doc;
+    /// use segmentum_core::{Database, WriteBatch};
+    ///
+    /// # fn main() -> segmentum_core::Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// let mut db = Database::open(dir.path().join("shop.sdb"))?;
+    ///
+    /// let mut batch = WriteBatch::new();
+    /// let bolt = batch.insert(doc! { "item": "bolt", "stock": 100 });
+    /// batch.insert(doc! { "_id": "nut", "stock": 40 });
+    /// db.commit(batch)?;
+    ///
+    /// // Both changes are written in one frame: after a crash, both or neither.
+    /// let mut batch = WriteBatch::new();
+    /// batch.update(doc! { "_id": &bolt, "item": "bolt", "stock": 90 }).delete("nut");
+    /// db.commit(batch)?;
+    /// assert_eq!(db.count(), 1);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn commit(&mut self, batch: WriteBatch) -> Result<()> {
         self.commit_ops(batch.ops).map_err(CommitError::into_batch)
     }
