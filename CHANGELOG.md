@@ -68,6 +68,8 @@ so and is left untouched.
 - Dependency: `crc32c` (CRC-32C with hardware acceleration where available).
 - Tests: every single-bit flip and every truncation point of a database file,
   a seeded model test, header, batch, verify and compaction tests.
+- `bench --recovery` measures the recovery search on a large file (the
+  measured bound is in FORMAT.md).
 - The benchmark in `core/examples/bench.rs` covers commit sizes, open time,
   reads, compaction and file size per document.
 

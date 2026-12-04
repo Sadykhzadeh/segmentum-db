@@ -2,19 +2,22 @@
 //! compaction. Every figure is the median of several runs, with the range.
 //!
 //! ```text
-//! cargo run --release -p segmentum-core --example bench -- [--quick] [--runs N] [--dir PATH]
+//! cargo run --release -p segmentum-core --example bench -- [--quick] [--recovery] [--runs N] [--dir PATH]
 //! ```
 //!
 //! `--dir` chooses where the scratch databases go (default: the system temp
 //! directory); fsync cost depends entirely on that disk. `--quick` uses
-//! smaller sizes for a smoke run. Open times are with a warm page cache.
+//! smaller sizes for a smoke run. `--recovery` runs only the recovery search
+//! on a 1 GB file instead of the other figures. Open times are with a warm
+//! page cache.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use bson::{Document, doc};
-use segmentum_core::{Database, WriteBatch};
+use segmentum_core::{Database, HEADER_SIZE, WriteBatch};
 use tempfile::TempDir;
 
 /// A document of about 130 bytes: an id, two numbers and a 64-byte payload.
@@ -72,6 +75,7 @@ fn time_line(label: &str, secs: &Stats) {
 struct Bench {
     runs: usize,
     quick: bool,
+    recovery: bool,
     dir: Option<PathBuf>,
 }
 
@@ -221,6 +225,95 @@ impl Bench {
         );
     }
 
+    /// Recovery on a large file: the search for a valid frame behind a bad one.
+    fn recovery_scan(&self) {
+        let target = self.size(1_000_000_000, 64_000_000) as u64;
+        println!(
+            "Recovery search on a file of about {} MB of frames",
+            target / 1_000_000
+        );
+        let dir = self.scratch();
+        let good = dir.path().join("good.sdb");
+        let mut db = Database::open(&good).unwrap();
+        db.set_sync_on_write(false);
+        let mut i = 0usize;
+        while fs::metadata(&good).unwrap().len() < target {
+            let mut batch = WriteBatch::new();
+            for _ in 0..1000 {
+                batch.insert(typical(i)).unwrap();
+                i += 1;
+            }
+            db.commit(batch).unwrap();
+        }
+        db.sync().unwrap();
+        drop(db);
+        let src = fs::read(&good).unwrap();
+        let first_end = HEADER_SIZE
+            + 8
+            + u32::from_le_bytes(src[HEADER_SIZE..HEADER_SIZE + 4].try_into().unwrap()) as usize
+            + 4;
+
+        let report = |label: &str, path: &Path, opens: bool| {
+            let verify = measure(self.runs, || {
+                let t = Instant::now();
+                Database::verify_file(path).unwrap();
+                t.elapsed().as_secs_f64()
+            });
+            time_line(&format!("{label}: verify_file"), &verify);
+            if opens {
+                // Open changes the file, so every run gets a fresh copy.
+                let copy = path.with_extension("copy");
+                let open = measure(self.runs, || {
+                    fs::copy(path, &copy).unwrap();
+                    let t = Instant::now();
+                    let _ = Database::open(&copy);
+                    t.elapsed().as_secs_f64()
+                });
+                time_line(&format!("{label}: open"), &open);
+            }
+        };
+
+        // A flipped bit near the start, valid frames behind it: found at once.
+        let near = dir.path().join("near.sdb");
+        let mut bytes = src.clone();
+        bytes[100] ^= 4;
+        fs::write(&near, &bytes).unwrap();
+        report("bit flip at offset 100, valid frames behind", &near, true);
+
+        // A bad frame near the start and nothing valid behind it: the whole
+        // rest of the file is searched, then (for open) saved and cut.
+        for (label, fill) in [("random bytes", 0u8), ("zero bytes", 1)] {
+            let tail = dir.path().join("tail.sdb");
+            let mut f = fs::File::create(&tail).unwrap();
+            f.write_all(&src[..first_end]).unwrap();
+            let mut x = 88_172_645_463_325_252u64;
+            let mut chunk = vec![0u8; 1 << 20];
+            for _ in 0..target / chunk.len() as u64 {
+                for b in chunk.iter_mut() {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    *b = if fill == 0 { x as u8 } else { 0 };
+                }
+                f.write_all(&chunk).unwrap();
+            }
+            drop(f);
+            report(&format!("one frame, then {label} to the end"), &tail, true);
+        }
+
+        // Every frame damaged, so no frame verifies anywhere.
+        let mut bytes = src.clone();
+        let mut pos = HEADER_SIZE;
+        while pos < bytes.len() {
+            let payload = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            bytes[pos + 20] ^= 4;
+            pos += 8 + payload + 4;
+        }
+        let all = dir.path().join("all.sdb");
+        fs::write(&all, &bytes).unwrap();
+        report("a bit flipped in every frame", &all, true);
+    }
+
     fn compaction(&self) {
         let n = self.size(100_000, 20_000);
         println!("Compaction");
@@ -305,12 +398,14 @@ fn main() {
     let mut bench = Bench {
         runs: 5,
         quick: false,
+        recovery: false,
         dir: None,
     };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--quick" => bench.quick = true,
+            "--recovery" => bench.recovery = true,
             "--runs" => bench.runs = it.next().and_then(|v| v.parse().ok()).expect("--runs N"),
             "--dir" => bench.dir = Some(PathBuf::from(it.next().expect("--dir PATH"))),
             other => panic!("unknown argument {other}"),
@@ -321,6 +416,11 @@ fn main() {
         "segmentum bench: {} runs per figure, median (range)\n",
         bench.runs
     );
+    if bench.recovery {
+        // Slow and disk-heavy, so it only runs when asked for.
+        bench.recovery_scan();
+        return;
+    }
     bench.single_inserts();
     println!();
     bench.commit_granularity();
