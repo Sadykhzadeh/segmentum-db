@@ -199,10 +199,26 @@ checksum) or 7 bytes and the key for a delete.
      caused this (see below), so open fails with a corruption error that names
      `P` and the first such `q`. The file is not modified.
    - If no `q` verifies, nothing valid follows `P`: the bytes from `P` to the
-     end are a write that a crash cut short. They are discarded, the file is
+     end are a write that a crash cut short. They are removed: the file is
      truncated to `P` and synced, and the database opens with the frames before
      `P`. This includes a zero-filled tail, which fails verification at its
-     first byte.
+     first byte. The removed bytes are not thrown away silently; see below.
+
+### The sidecar
+
+Before the file is truncated, an implementation that cuts a tail copies the
+bytes from `P` to the end into a file next to the database, named after it
+with `.torn` appended (`shop.sdb` gives `shop.sdb.torn`), and makes that copy
+durable. An older sidecar is replaced. The copy is skipped if the tail is all
+zero bytes, which carries no information. If the copy cannot be written, the
+open fails and the database file is left as it was, so a tail is never removed
+without having been saved. The implementation also reports the offset, the
+number of bytes and whether they were all zero to its caller (here:
+`Database::recovery`). The sidecar is not part of the format and is never read
+back; it is there so that a person can look at a tail that was cut and decide
+whether it was a torn write or a damaged commit. The one exception to saving is
+the interrupted creation of step 2, whose bytes are a prefix of the header and
+carry nothing.
 
 ### Why this rule
 
@@ -223,10 +239,11 @@ failed.
 
 - A damaged **last** frame looks exactly like a torn write and is cut off,
   with everything in it. A single flipped bit in the last frame therefore costs
-  that frame (a batch is lost as a whole, never in part), and `open` does not
-  report it. Frames written by compaction hold at most 100 operations, to limit
-  what one damaged final frame can cost. Run verification (below) before
-  opening a file you suspect, as it reports such a tail without cutting it.
+  that frame (a batch is lost as a whole, never in part), but the frame is kept
+  in the sidecar and the cut is reported. Frames written by compaction hold at
+  most 100 operations, to limit what one damaged final frame can cost. Run
+  verification (below) before opening a file you suspect, as it reports such a
+  tail without cutting it.
 - With fsync off, the operating system may write later pages of the file
   before earlier ones. After a power failure an unsynced file can then hold a
   valid frame behind a hole. The rule reports this as corruption (the safe

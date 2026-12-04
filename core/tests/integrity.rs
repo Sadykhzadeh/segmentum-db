@@ -191,6 +191,25 @@ fn check_damaged(
             );
             assert_eq!(state, history.states[frame], "{what}: wrong prefix");
             assert_eq!(db.get_all_documents().unwrap().len(), state.len());
+
+            // What was cut is reported and kept: the sidecar holds exactly the
+            // bytes that were removed (unless they were all zero).
+            let cut_from = history.ends[frame] as usize;
+            let recovery = db
+                .recovery()
+                .unwrap_or_else(|| panic!("{what}: cut not reported"));
+            assert_eq!(recovery.offset, history.ends[frame], "{what}");
+            assert_eq!(
+                recovery.bytes_cut as usize,
+                bytes.len() - cut_from,
+                "{what}"
+            );
+            let tail = &bytes[cut_from..];
+            assert_eq!(recovery.all_zero, tail.iter().all(|&b| b == 0), "{what}");
+            match &recovery.sidecar {
+                Some(sidecar) => assert_eq!(fs::read(sidecar).unwrap(), tail, "{what}"),
+                None => assert!(recovery.all_zero, "{what}"),
+            }
             drop(db);
 
             // The file was cut at the damaged frame, verifies, and stays appendable.
@@ -313,6 +332,21 @@ fn truncation_at_every_length_keeps_exactly_the_complete_frames() {
             let complete = history.ends.partition_point(|&end| end <= cut as u64);
             let complete = complete.saturating_sub(1);
             assert_eq!(state_of(&mut db), history.states[complete], "cut at {cut}");
+
+            // A cut that removed bytes reports them, and the sidecar has them.
+            let cut_from = history.ends[complete] as usize;
+            if cut > cut_from && cut >= HEADER_SIZE {
+                let recovery = db.recovery().expect("cut not reported");
+                assert_eq!(recovery.offset, cut_from as u64, "cut at {cut}");
+                assert_eq!(recovery.bytes_cut as usize, cut - cut_from, "cut at {cut}");
+                let tail = &history.bytes[cut_from..cut];
+                match &recovery.sidecar {
+                    Some(sidecar) => assert_eq!(fs::read(sidecar).unwrap(), tail),
+                    None => assert!(tail.iter().all(|&b| b == 0)),
+                }
+            } else {
+                assert!(db.recovery().is_none(), "cut at {cut}");
+            }
             drop(db);
 
             // The file is cut back to that frame, verifies, and stays appendable.

@@ -9,7 +9,7 @@ A lightweight embeddable document database written in Rust, demonstrating log-st
 - **Append-only architecture** - Every write is one commit frame, appended with a single write and (by default) one fsync
 - **Atomic batches** - `WriteBatch` commits any number of inserts, updates and deletes as one frame: after a crash all of it is there or none of it
 - **Checksums everywhere** - A CRC-32C on every operation and every frame; `find` never returns silently corrupted data, and `verify` checks the whole file
-- **Crash recovery** - A torn write at the end of the file is detected and discarded on the next open; damage in the middle of the file is reported, never dropped
+- **Crash recovery** - A torn write at the end of the file is detected on the next open and cut off, but never silently: the bytes are saved to a sidecar file and `Database::recovery()` reports the cut. Damage in the middle of the file is reported, never dropped
 - **Versioned file format** - A signature, a format version and feature flags in a header; specified byte by byte in [FORMAT.md](./FORMAT.md)
 - **In-memory indexing** - O(1) document lookup by ID
 - **Manual compaction** - Garbage collection to reclaim disk space, crash-safe (temp file, fsync, atomic rename)
@@ -238,10 +238,15 @@ What is guaranteed:
   document verifies its record, so `find` returns an error and never
   silently corrupted data. Open verifies every frame, and compaction verifies
   every document it copies instead of giving damaged data a fresh checksum.
-- **A torn tail is cut off.** If the last frame was cut short by a crash (a
-  cut header or body, a zero-filled tail, a frame that fails its checksums) and
-  nothing valid follows it, open discards it, truncates the file to the last
-  good frame and carries on with every earlier commit.
+- **A torn tail is cut off, and kept.** If the last frame was cut short by a
+  crash (a cut header or body, a zero-filled tail, a frame that fails its
+  checksums) and nothing valid follows it, open truncates the file to the last
+  good frame and carries on with every earlier commit. Before it cuts, it
+  writes the bytes it is about to remove to `<file name>.torn` next to the
+  database (replacing an older one; skipped if they are all zero), and if that
+  fails the open fails and the file is not touched. `Database::recovery()`
+  returns what happened: the offset, the number of bytes, whether they were all
+  zero and the sidecar's path.
 - **Damage in the middle is reported, not dropped.** If a valid frame follows
   a bad one, a crash cannot be the cause. Open fails with a `CorruptedData`
   error that names the offset and leaves the file alone.
@@ -257,8 +262,9 @@ What is guaranteed:
 What is not:
 
 - **A damaged last frame is indistinguishable from a torn write**, so a
-  flipped bit in the last frame costs that frame (a batch is lost as a
-  whole, never in part) and open does not report it. Compaction writes frames
+  flipped bit in the last frame costs that frame from the database (a batch is
+  lost as a whole, never in part). The frame is not lost from the disk: it is in
+  the `.torn` sidecar and `recovery()` reports the cut. Compaction writes frames
   of at most 100 operations to limit what that can cost. `verify_file` before
   `open` shows such a tail without cutting it.
 - **Unsynced writes.** With `set_sync_on_write(false)` the last commits can be

@@ -7,6 +7,7 @@ use bson::Document;
 
 use crate::batch::{BatchOp, WriteBatch};
 use crate::error::{DbError, Result};
+use crate::fileio::At;
 use crate::format::{
     FORMAT_VERSION, FRAME_HEADER_SIZE, FRAME_OVERHEAD, Frame, FrameBuilder, HEADER_SIZE,
     MIN_FRAME_SIZE, OpKind, check_header, check_put_op, declared_frame_len, encode_header,
@@ -147,6 +148,55 @@ fn find_frame_after(file: &File, from: u64, file_len: u64) -> std::io::Result<Op
     Ok(None)
 }
 
+/// What `open` did to the end of a file whose last bytes did not verify. See
+/// [`Database::recovery`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recovery {
+    /// Offset the file was cut at: the end of the last frame that verified.
+    pub offset: u64,
+    /// Number of bytes removed.
+    pub bytes_cut: u64,
+    /// True if every removed byte was zero. Nothing was saved in that case.
+    pub all_zero: bool,
+    /// The file the removed bytes were saved to, `None` if they were all zero.
+    pub sidecar: Option<PathBuf>,
+}
+
+/// The sidecar of a database file: its name with `.torn` appended.
+fn sidecar_path(db_path: &Path) -> PathBuf {
+    let mut name = db_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".torn");
+    db_path.with_file_name(name)
+}
+
+/// True if every byte of `from..to` is zero.
+fn range_is_zero(file: &File, from: u64, to: u64) -> std::io::Result<bool> {
+    let mut reader = At::new(file, from).take(to - from);
+    let mut buf = vec![0u8; SCAN_BUF];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        if buf[..n].iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+    }
+}
+
+/// Copies `from..to` of `file` to a new file at `target`, replacing an older
+/// one, and makes the copy durable.
+fn save_range(file: &File, from: u64, to: u64, target: &Path) -> std::io::Result<()> {
+    let mut reader = BufReader::with_capacity(SCAN_BUF, At::new(file, from)).take(to - from);
+    let mut out = File::create(target)?;
+    let copied = std::io::copy(&mut reader, &mut out)?;
+    if copied != to - from {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    out.sync_all()?;
+    sync_parent_dir(target)
+}
+
 /// Database statistics information.
 #[derive(Debug, Clone)]
 pub struct DbInfo {
@@ -260,6 +310,7 @@ pub struct Database {
     path: PathBuf,
     index: Index,
     sync_on_write: bool,
+    recovery: Option<Recovery>,
 }
 
 impl Database {
@@ -285,6 +336,7 @@ impl Database {
             path,
             index: Index::new(),
             sync_on_write: true,
+            recovery: None,
         };
 
         db.recover()?;
@@ -354,17 +406,49 @@ impl Database {
                 });
             }
             log::warn!(
-                "Discarding {} bytes of incomplete data at the end of the log (offset {}): {}.",
+                "Cutting {} bytes that do not verify off the end of the log (offset {}): {}.",
                 file_len - walk.valid_end,
                 walk.valid_end,
                 reason
             );
-            self.file.set_len(walk.valid_end)?;
-            self.file.sync_all()?;
+            self.recovery = Some(self.cut_tail(walk.valid_end, file_len)?);
         }
         log::info!("Index rebuild finished. {} entries loaded.", index.len());
         self.index = index;
         Ok(())
+    }
+
+    /// Removes the bytes from `offset` to the end of the file. They are saved
+    /// to the sidecar file first, unless they are all zero, and nothing is cut
+    /// if saving fails.
+    fn cut_tail(&self, offset: u64, file_len: u64) -> Result<Recovery> {
+        let all_zero = range_is_zero(&self.file, offset, file_len)?;
+        let sidecar = if all_zero {
+            None
+        } else {
+            let target = sidecar_path(&self.path);
+            save_range(&self.file, offset, file_len, &target)?;
+            Some(target)
+        };
+        self.file.set_len(offset)?;
+        self.file.sync_all()?;
+        Ok(Recovery {
+            offset,
+            bytes_cut: file_len - offset,
+            all_zero,
+            sidecar,
+        })
+    }
+
+    /// What `open` removed from the end of the file, if anything. It removes
+    /// the tail of a file whose last frame does not verify (what a crash
+    /// during a write leaves, which a flipped bit in the last frame cannot be
+    /// told from). The removed bytes are first written to `<file name>.torn`
+    /// next to the database, replacing an older one, unless they are all zero;
+    /// if that fails, `open` fails and the file is not touched. `None` for a
+    /// file that needed no cut.
+    pub fn recovery(&self) -> Option<&Recovery> {
+        self.recovery.as_ref()
     }
 
     /// Writes the header of a new database into an empty (or header-less) file.

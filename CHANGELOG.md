@@ -31,7 +31,17 @@ so and is left untouched.
 - The README no longer claims a minimum Rust version; it lists the toolchains
   the project was tested with.
 
+- `open` no longer cuts bytes off the end of a file silently: it first writes
+  them to `<file name>.torn` next to the database (skipped if they are all
+  zero; if the copy fails the open fails and the file is left alone). A damaged
+  last frame, which cannot be told from a torn write, is kept there instead of
+  being lost without a trace.
+
 ### Added
+
+- `Database::recovery()` and the `Recovery` type: the offset, the number of
+  bytes, whether they were all zero and the sidecar's path, when `open` had to
+  cut a tail.
 
 - `WriteBatch` and `Database::commit`: inserts, updates and deletes committed
   as one atomic frame, validated as a whole before anything is written.
