@@ -6,6 +6,7 @@ mod common;
 
 use std::collections::btree_map::Entry;
 use std::fs;
+use std::ops::Bound;
 use std::path::PathBuf;
 
 use bson::{Document, doc};
@@ -225,6 +226,93 @@ impl Harness {
         assert!(info.estimated_compacted_size <= info.file_size_bytes);
     }
 
+    /// The model's entries whose id passes `keep`, as the scans return them.
+    fn expected(&self, keep: impl Fn(&str) -> bool) -> Vec<(String, Vec<u8>)> {
+        self.model
+            .iter()
+            .filter(|(id, _)| keep(id))
+            .map(|(id, bytes)| (id.clone(), bytes.clone()))
+            .collect()
+    }
+
+    /// Prefix scans, ranges, id lists and counts against the model.
+    fn check_scans(&mut self, step: usize) {
+        fn read(scan: segmentum_core::Scan) -> Vec<(String, Vec<u8>)> {
+            scan.map(|item| {
+                let (id, doc) = item.unwrap();
+                (id, bytes_of(&doc))
+            })
+            .collect()
+        }
+
+        for prefix in [
+            "", "id-", "id-1", "id-2", "id-23", "id-9", "i", "x", "id-1x",
+        ] {
+            let want = self.expected(|id| id.starts_with(prefix));
+            let ids: Vec<String> = want.iter().map(|(id, _)| id.clone()).collect();
+            let db = self.db();
+            assert_eq!(
+                read(db.scan_prefix(prefix)),
+                want,
+                "scan {prefix:?}, step {step}"
+            );
+            assert_eq!(
+                db.ids_with_prefix(prefix),
+                ids,
+                "ids {prefix:?}, step {step}"
+            );
+            assert_eq!(
+                db.count_prefix(prefix),
+                ids.len(),
+                "count {prefix:?}, step {step}"
+            );
+        }
+
+        // Ends are ids, near ids, or beyond them; the pair may be backwards. A
+        // generator of its own keeps the operation sequence of each seed as it was.
+        let mut rng = Rng::new(step as u64 * 7919 + 13);
+        let ends = [
+            "", "id-", "id-0", "id-1", "id-12", "id-2", "id-5", "id-9", "id-99", "z",
+        ];
+        for _ in 0..4 {
+            let a = ends[rng.below(ends.len() as u64) as usize].to_string();
+            let b = ends[rng.below(ends.len() as u64) as usize].to_string();
+            let low = match rng.below(3) {
+                0 => Bound::Included(a.as_str()),
+                1 => Bound::Excluded(a.as_str()),
+                _ => Bound::Unbounded,
+            };
+            let high = match rng.below(3) {
+                0 => Bound::Included(b.as_str()),
+                1 => Bound::Excluded(b.as_str()),
+                _ => Bound::Unbounded,
+            };
+            let want = self.expected(|id| {
+                (match low {
+                    Bound::Included(l) => id >= l,
+                    Bound::Excluded(l) => id > l,
+                    Bound::Unbounded => true,
+                }) && (match high {
+                    Bound::Included(h) => id <= h,
+                    Bound::Excluded(h) => id < h,
+                    Bound::Unbounded => true,
+                })
+            });
+            let db = self.db();
+            assert_eq!(
+                read(db.range((low, high))),
+                want,
+                "range {low:?} {high:?}, step {step}"
+            );
+        }
+        let want = self.expected(|id| ("id-1".."id-2").contains(&id));
+        assert_eq!(read(self.db().range("id-1".."id-2")), want, "step {step}");
+        let want = self.expected(|id| ("id-1"..="id-2").contains(&id));
+        assert_eq!(read(self.db().range("id-1"..="id-2")), want, "step {step}");
+        let want = self.expected(|_| true);
+        assert_eq!(read(self.db().range(..)), want, "step {step}");
+    }
+
     fn check(&mut self, step: usize) {
         let state = state_of(self.db());
         assert_eq!(state, self.model, "state differs after step {step}");
@@ -233,6 +321,7 @@ impl Harness {
         assert_eq!(self.db().list(), expected);
         let all = self.db().get_all_documents().unwrap();
         assert_eq!(all.len(), self.model.len());
+        self.check_scans(step);
     }
 }
 
