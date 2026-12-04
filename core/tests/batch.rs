@@ -82,7 +82,7 @@ fn a_batch_is_one_frame_and_single_calls_are_one_frame_each() {
 
     let mut batch = WriteBatch::new();
     for i in 0..10 {
-        batch.insert(doc! { "_id": format!("d{i}") });
+        batch.insert(doc! { "_id": format!("d{i}") }).unwrap();
     }
     batch.update(doc! { "_id": "d0", "v": 5 });
     batch.delete("d1");
@@ -101,7 +101,7 @@ fn committed_batch_survives_reopen() {
     let (mut db, path) = db_with_two_docs(dir.path());
 
     let mut batch = WriteBatch::new();
-    batch.insert(doc! { "_id": "c", "v": 3 });
+    batch.insert(doc! { "_id": "c", "v": 3 }).unwrap();
     batch.update(doc! { "_id": "a", "v": 10 });
     batch.delete("b");
     db.commit(batch).unwrap();
@@ -121,13 +121,13 @@ fn operations_apply_in_order_inside_one_batch() {
     let mut db = Database::open(&path).unwrap();
 
     let mut batch = WriteBatch::new();
-    batch.insert(doc! { "_id": "x", "v": 1 });
+    batch.insert(doc! { "_id": "x", "v": 1 }).unwrap();
     batch.update(doc! { "_id": "x", "v": 2 });
     batch.update(doc! { "_id": "x", "v": 3 });
-    batch.insert(doc! { "_id": "y", "v": 1 });
+    batch.insert(doc! { "_id": "y", "v": 1 }).unwrap();
     batch.delete("y");
-    batch.insert(doc! { "_id": "y", "v": 9 });
-    batch.insert(doc! { "_id": "z", "v": 1 });
+    batch.insert(doc! { "_id": "y", "v": 9 }).unwrap();
+    batch.insert(doc! { "_id": "z", "v": 1 }).unwrap();
     batch.delete("z");
     db.commit(batch).unwrap();
 
@@ -151,7 +151,7 @@ fn insert_update_delete_of_one_id_in_one_batch_leaves_nothing() {
     let mut db = Database::open(&path).unwrap();
 
     let mut batch = WriteBatch::new();
-    batch.insert(doc! { "_id": "t", "v": 1 });
+    batch.insert(doc! { "_id": "t", "v": 1 }).unwrap();
     batch.update(doc! { "_id": "t", "v": 2 });
     batch.delete("t");
     db.commit(batch).unwrap();
@@ -183,9 +183,11 @@ fn generated_ids_are_returned_and_stored() {
     let mut db = Database::open(&path).unwrap();
 
     let mut batch = WriteBatch::new();
-    let id1 = batch.insert(doc! { "name": "one" });
-    let id2 = batch.insert(doc! { "name": "two" });
-    let id3 = batch.insert(doc! { "_id": "fixed", "name": "three" });
+    let id1 = batch.insert(doc! { "name": "one" }).unwrap();
+    let id2 = batch.insert(doc! { "name": "two" }).unwrap();
+    let id3 = batch
+        .insert(doc! { "_id": "fixed", "name": "three" })
+        .unwrap();
     assert_eq!(batch.len(), 3);
     assert_eq!(id3, "fixed");
     assert_ne!(id1, id2);
@@ -208,10 +210,10 @@ fn insert_of_an_existing_id_rejects_the_whole_batch() {
     let (mut db, path) = db_with_two_docs(dir.path());
 
     let mut batch = WriteBatch::new();
-    batch.insert(doc! { "_id": "n1" });
+    batch.insert(doc! { "_id": "n1" }).unwrap();
     batch.update(doc! { "_id": "a", "v": 100 });
-    batch.insert(doc! { "_id": "b", "v": 100 });
-    batch.insert(doc! { "_id": "n2" });
+    batch.insert(doc! { "_id": "b", "v": 100 }).unwrap();
+    batch.insert(doc! { "_id": "n2" }).unwrap();
     let err = assert_rejected(&mut db, &path, batch, 2, "insert");
     assert!(matches!(inner(&err), DbError::AlreadyExists(id) if id == "b"));
 }
@@ -234,7 +236,7 @@ fn delete_of_a_missing_id_rejects_the_whole_batch() {
     let (mut db, path) = db_with_two_docs(dir.path());
 
     let mut batch = WriteBatch::new();
-    batch.insert(doc! { "_id": "n" });
+    batch.insert(doc! { "_id": "n" }).unwrap();
     batch.update(doc! { "_id": "a", "v": 7 });
     batch.delete("nope");
     let err = assert_rejected(&mut db, &path, batch, 2, "delete");
@@ -248,8 +250,8 @@ fn ordering_errors_inside_a_batch_are_caught() {
 
     // Two inserts of the same new id.
     let mut batch = WriteBatch::new();
-    batch.insert(doc! { "_id": "n" });
-    batch.insert(doc! { "_id": "n" });
+    batch.insert(doc! { "_id": "n" }).unwrap();
+    batch.insert(doc! { "_id": "n" }).unwrap();
     let err = assert_rejected(&mut db, &path, batch, 1, "insert");
     assert!(matches!(inner(&err), DbError::AlreadyExists(_)));
 
@@ -271,8 +273,8 @@ fn ordering_errors_inside_a_batch_are_caught() {
     // is fine, and so is an update of one that it inserted.
     let mut batch = WriteBatch::new();
     batch.delete("a");
-    batch.insert(doc! { "_id": "a", "v": 99 });
-    batch.insert(doc! { "_id": "fresh" });
+    batch.insert(doc! { "_id": "a", "v": 99 }).unwrap();
+    batch.insert(doc! { "_id": "fresh" }).unwrap();
     batch.update(doc! { "_id": "fresh", "v": 1 });
     db.commit(batch).unwrap();
     assert_eq!(db.find("a").unwrap().unwrap().get_i32("v").unwrap(), 99);
@@ -285,8 +287,10 @@ fn invalid_documents_and_ids_reject_the_whole_batch() {
 
     // Document over the size limit.
     let mut batch = WriteBatch::new();
-    batch.insert(doc! { "_id": "ok" });
-    batch.insert(doc! { "_id": "huge", "data": "x".repeat(MAX_DOCUMENT_SIZE as usize + 1) });
+    batch.insert(doc! { "_id": "ok" }).unwrap();
+    batch
+        .insert(doc! { "_id": "huge", "data": "x".repeat(MAX_DOCUMENT_SIZE as usize + 1) })
+        .unwrap();
     let err = assert_rejected(&mut db, &path, batch, 1, "insert");
     assert!(matches!(inner(&err), DbError::DocumentTooLarge { .. }));
 
@@ -298,27 +302,27 @@ fn invalid_documents_and_ids_reject_the_whole_batch() {
 
     // Key over the length limit.
     let mut batch = WriteBatch::new();
-    batch.insert(doc! { "_id": "ok" });
-    batch.insert(doc! { "_id": "k".repeat(257) });
+    batch.insert(doc! { "_id": "ok" }).unwrap();
+    batch.insert(doc! { "_id": "k".repeat(257) }).unwrap();
     let err = assert_rejected(&mut db, &path, batch, 1, "insert");
     assert!(matches!(inner(&err), DbError::IdTooLong { .. }));
 
     // Empty key.
     let mut batch = WriteBatch::new();
-    batch.insert(doc! { "_id": "" });
+    batch.insert(doc! { "_id": "" }).unwrap();
     let err = assert_rejected(&mut db, &path, batch, 0, "insert");
     assert!(matches!(inner(&err), DbError::EmptyId));
 
     // Update without an _id.
     let mut batch = WriteBatch::new();
-    batch.insert(doc! { "_id": "ok" });
+    batch.insert(doc! { "_id": "ok" }).unwrap();
     batch.update(doc! { "v": 1 });
     let err = assert_rejected(&mut db, &path, batch, 1, "update");
     assert!(matches!(inner(&err), DbError::InvalidCommand));
 
     // A key of exactly the maximum length is fine.
     let mut batch = WriteBatch::new();
-    batch.insert(doc! { "_id": "k".repeat(256) });
+    batch.insert(doc! { "_id": "k".repeat(256) }).unwrap();
     db.commit(batch).unwrap();
 }
 
@@ -370,7 +374,7 @@ fn batch_exactly_at_the_size_limit_is_committed() {
 
     let mut batch = WriteBatch::new();
     for doc in four_documents_filling(MAX_BATCH_BYTES) {
-        batch.insert(doc);
+        batch.insert(doc).unwrap();
     }
     db.commit(batch).unwrap();
     // Header and trailer of the frame come on top of the payload.
@@ -396,7 +400,7 @@ fn batch_one_byte_over_the_size_limit_is_rejected() {
 
     let mut batch = WriteBatch::new();
     for doc in four_documents_filling(MAX_BATCH_BYTES + 1) {
-        batch.insert(doc);
+        batch.insert(doc).unwrap();
     }
     let err = assert_rejected(&mut db, &path, batch, 3, "insert");
     match inner(&err) {
@@ -418,7 +422,7 @@ fn batch_at_and_over_the_operation_limit() {
     let build = |n: usize| {
         let mut batch = WriteBatch::new();
         for i in 0..n {
-            batch.insert(doc! { "_id": format!("{i:07}") });
+            batch.insert(doc! { "_id": format!("{i:07}") }).unwrap();
         }
         batch
     };

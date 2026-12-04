@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use crate::error::{DbError, Result};
+
 /// In-memory index entry pointing to a record in the file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexEntry {
@@ -12,15 +14,18 @@ pub struct IndexEntry {
 /// In-memory index for fast document lookups.
 pub type Index = HashMap<String, IndexEntry>;
 
-/// Extracts `_id` as string. Supports ObjectId and string `_id`.
-pub fn extract_id_as_string(doc: &bson::Document) -> Option<String> {
-    if let Some(bson::Bson::ObjectId(oid)) = doc.get("_id") {
-        return Some(oid.to_hex());
+/// Reads the `_id` of a document as a key. A string is used as it is and an
+/// ObjectId as its 24 lowercase hexadecimal characters; no other type can be a
+/// key. `Ok(None)` means the document has no `_id` at all.
+pub fn document_id(doc: &bson::Document) -> Result<Option<String>> {
+    match doc.get("_id") {
+        None => Ok(None),
+        Some(bson::Bson::ObjectId(oid)) => Ok(Some(oid.to_hex())),
+        Some(bson::Bson::String(s)) => Ok(Some(s.clone())),
+        Some(other) => Err(DbError::UnsupportedIdType {
+            found: format!("{:?}", other.element_type()),
+        }),
     }
-    if let Some(bson::Bson::String(s)) = doc.get("_id") {
-        return Some(s.clone());
-    }
-    None
 }
 
 #[cfg(test)]
@@ -166,54 +171,49 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_id_as_string_objectid() {
+    fn test_document_id_objectid() {
         let oid = ObjectId::new();
         let doc = doc! { "_id": oid };
 
-        let result = extract_id_as_string(&doc);
-        assert_eq!(result, Some(oid.to_hex()));
+        assert_eq!(document_id(&doc).unwrap(), Some(oid.to_hex()));
     }
 
     #[test]
-    fn test_extract_id_as_string_string() {
+    fn test_document_id_string() {
         let doc = doc! { "_id": "custom-id-123" };
 
-        let result = extract_id_as_string(&doc);
-        assert_eq!(result, Some("custom-id-123".to_string()));
+        assert_eq!(
+            document_id(&doc).unwrap(),
+            Some("custom-id-123".to_string())
+        );
     }
 
     #[test]
-    fn test_extract_id_as_string_missing() {
+    fn test_document_id_missing() {
         let doc = doc! { "name": "test", "value": 42 };
 
-        let result = extract_id_as_string(&doc);
-        assert_eq!(result, None);
+        assert_eq!(document_id(&doc).unwrap(), None);
     }
 
     #[test]
-    fn test_extract_id_as_string_wrong_type() {
-        // Test with integer _id (not supported)
-        let doc = doc! { "_id": 12345 };
-        let result = extract_id_as_string(&doc);
-        assert_eq!(result, None);
-
-        // Test with boolean _id (not supported)
-        let doc = doc! { "_id": true };
-        let result = extract_id_as_string(&doc);
-        assert_eq!(result, None);
-
-        // Test with null _id
-        let doc = doc! { "_id": null };
-        let result = extract_id_as_string(&doc);
-        assert_eq!(result, None);
+    fn test_document_id_wrong_type() {
+        for (doc, name) in [
+            (doc! { "_id": 12345 }, "Int32"),
+            (doc! { "_id": true }, "Boolean"),
+            (doc! { "_id": null }, "Null"),
+        ] {
+            match document_id(&doc) {
+                Err(DbError::UnsupportedIdType { found }) => assert_eq!(found, name),
+                other => panic!("expected UnsupportedIdType, got {other:?}"),
+            }
+        }
     }
 
     #[test]
-    fn test_extract_id_as_string_empty_string() {
+    fn test_document_id_empty_string() {
         let doc = doc! { "_id": "" };
 
-        let result = extract_id_as_string(&doc);
-        assert_eq!(result, Some("".to_string()));
+        assert_eq!(document_id(&doc).unwrap(), Some("".to_string()));
     }
 
     #[test]

@@ -37,6 +37,16 @@ so and is left untouched.
   last frame, which cannot be told from a torn write, is kept there instead of
   being lost without a trace.
 
+- The `_id` of a document must be a string or an ObjectId. An insert with an
+  `_id` of any other type (an integer, say) used to be given a generated id
+  instead, silently losing the caller's key; it is now the new error
+  `UnsupportedIdType`, which names the type. `WriteBatch::insert` returns
+  `Result<String>` for the same reason, and an update with such an `_id` fails
+  with the same error.
+- The messages for an id that is too long count bytes, which is what the limit
+  is, and no longer panic when the shown part of a long id would end inside a
+  multi-byte character.
+
 ### Added
 
 - `Database::recovery()` and the `Recovery` type: the offset, the number of

@@ -13,7 +13,7 @@ use crate::format::{
     MIN_FRAME_SIZE, OpKind, check_header, check_put_op, declared_frame_len, encode_header,
     is_partial_header, put_op_len,
 };
-use crate::index::{Index, IndexEntry, extract_id_as_string};
+use crate::index::{Index, IndexEntry, document_id};
 use crate::{MAX_DOCUMENT_SIZE, MAX_ID_LENGTH};
 
 /// Buffer size for the sequential copy done by compaction.
@@ -528,7 +528,7 @@ impl Database {
                 });
             }
             BatchOp::Update(doc) => {
-                let id = extract_id_as_string(&doc).ok_or(DbError::InvalidCommand)?;
+                let id = document_id(&doc)?.ok_or(DbError::InvalidCommand)?;
                 self.validate_id(&id)?;
                 if !exists(&id, seen) {
                     return Err(DbError::NotFound(id));
@@ -612,8 +612,8 @@ impl Database {
     /// let mut db = Database::open(dir.path().join("shop.sdb"))?;
     ///
     /// let mut batch = WriteBatch::new();
-    /// let bolt = batch.insert(doc! { "item": "bolt", "stock": 100 });
-    /// batch.insert(doc! { "_id": "nut", "stock": 40 });
+    /// let bolt = batch.insert(doc! { "item": "bolt", "stock": 100 })?;
+    /// batch.insert(doc! { "_id": "nut", "stock": 40 })?;
     /// db.commit(batch)?;
     ///
     /// // Both changes are written in one frame: after a crash, both or neither.
@@ -631,7 +631,7 @@ impl Database {
     /// Inserts a new document. If `_id` is missing, generates an ObjectId and returns its hex string.
     pub fn insert(&mut self, doc: Document) -> Result<String> {
         let mut batch = WriteBatch::new();
-        let id = batch.insert(doc);
+        let id = batch.insert(doc)?;
         self.commit_ops(batch.ops)
             .map_err(CommitError::into_single)?;
         log::info!("Inserted doc with id {}", id);
@@ -879,7 +879,7 @@ impl Database {
         if id.len() > MAX_ID_LENGTH {
             return Err(DbError::IdTooLong {
                 id: if id.len() > 50 {
-                    format!("{}...", &id[..50])
+                    format!("{}...", &id[..id.floor_char_boundary(50)])
                 } else {
                     id.to_string()
                 },
@@ -1479,11 +1479,11 @@ mod tests {
         let id_255 = "x".repeat(255);
         let id_256 = "y".repeat(256);
 
-        // 255 chars should work
+        // 255 bytes should work
         db.insert(doc! { "_id": &id_255, "value": 1 })?;
         assert!(db.find(&id_255)?.is_some());
 
-        // 256 chars should work (exactly at limit)
+        // 256 bytes should work (exactly at limit)
         db.insert(doc! { "_id": &id_256, "value": 2 })?;
         assert!(db.find(&id_256)?.is_some());
 

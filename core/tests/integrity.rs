@@ -67,8 +67,10 @@ fn mixed_history(dir: &Path) -> History {
         mark(db);
 
         let mut batch = WriteBatch::new();
-        batch.insert(doc! { "_id": "c", "v": 3 });
-        batch.insert(doc! { "_id": "d", "v": 4, "pad": "y".repeat(25) });
+        batch.insert(doc! { "_id": "c", "v": 3 }).unwrap();
+        batch
+            .insert(doc! { "_id": "d", "v": 4, "pad": "y".repeat(25) })
+            .unwrap();
         batch.update(doc! { "_id": "a", "v": 10 });
         batch.delete("b");
         db.commit(batch).unwrap();
@@ -83,10 +85,14 @@ fn mixed_history(dir: &Path) -> History {
         mark(db);
 
         let mut batch = WriteBatch::new();
-        batch.insert(doc! { "_id": "b", "v": 200, "again": true });
+        batch
+            .insert(doc! { "_id": "b", "v": 200, "again": true })
+            .unwrap();
         batch.update(doc! { "_id": "e", "v": 50 });
         batch.delete("a");
-        batch.insert(doc! { "_id": "f", "blob": "z".repeat(150) });
+        batch
+            .insert(doc! { "_id": "f", "blob": "z".repeat(150) })
+            .unwrap();
         db.commit(batch).unwrap();
         mark(db);
 

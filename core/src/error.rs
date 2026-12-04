@@ -21,7 +21,7 @@ pub enum DbError {
     #[error("Document size {size} bytes exceeds maximum allowed size of {max} bytes")]
     DocumentTooLarge { size: usize, max: u32 },
 
-    #[error("Document ID '{id}' is too long ({length} chars). Maximum length is {max} chars")]
+    #[error("Document ID '{id}' is too long ({length} bytes). Maximum length is {max} bytes")]
     IdTooLong {
         id: String,
         length: usize,
@@ -30,6 +30,9 @@ pub enum DbError {
 
     #[error("Document ID cannot be empty")]
     EmptyId,
+
+    #[error("Document _id has unsupported type {found}; _id must be a String or an ObjectId")]
+    UnsupportedIdType { found: String },
 
     #[error("Corrupted data at offset {offset}: {reason}")]
     CorruptedData { offset: u64, reason: String },

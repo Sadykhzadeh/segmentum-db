@@ -1,6 +1,7 @@
 use bson::{Document, oid::ObjectId};
 
-use crate::index::extract_id_as_string;
+use crate::error::Result;
+use crate::index::document_id;
 
 /// One queued operation of a [`WriteBatch`].
 #[derive(Debug, Clone)]
@@ -42,11 +43,13 @@ impl WriteBatch {
     }
 
     /// Queues an insert and returns the document's id. If `_id` is missing a
-    /// new ObjectId is generated, exactly as [`Database::insert`] does.
+    /// new ObjectId is generated, exactly as [`Database::insert`] does. An
+    /// `_id` that is neither a string nor an ObjectId is an error that names
+    /// its type; the batch is left as it was.
     ///
     /// [`Database::insert`]: crate::Database::insert
-    pub fn insert(&mut self, mut doc: Document) -> String {
-        let id = match extract_id_as_string(&doc) {
+    pub fn insert(&mut self, mut doc: Document) -> Result<String> {
+        let id = match document_id(&doc)? {
             Some(id) => id,
             None => {
                 let oid = ObjectId::new();
@@ -58,10 +61,11 @@ impl WriteBatch {
             id: id.clone(),
             doc,
         });
-        id
+        Ok(id)
     }
 
-    /// Queues an update of an existing document. The document must carry the `_id`.
+    /// Queues an update of an existing document. The document must carry the
+    /// `_id`; `commit` fails if it is missing or of an unsupported type.
     pub fn update(&mut self, doc: Document) -> &mut Self {
         self.ops.push(BatchOp::Update(doc));
         self

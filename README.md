@@ -15,7 +15,7 @@ A lightweight embeddable document database written in Rust, demonstrating log-st
 - **Manual compaction** - Garbage collection to reclaim disk space, crash-safe (temp file, fsync, atomic rename)
 - **Single writer** - The file is locked while open; a second open fails instead of corrupting the log
 - **BSON storage** - Efficient binary serialization
-- **Data validation** - 16MB document limit, 256-byte ID limit
+- **Data validation** - 16MB document limit, 256-byte ID limit; `_id` must be a string or an ObjectId (any other type is an error that names it, the id is never replaced)
 - **Comprehensive error handling** - Detailed error messages with context
 
 ## Quick Start
@@ -80,8 +80,8 @@ fn main() -> Result<()> {
 
     // Two inserts that are written, and survive a crash, together.
     let mut batch = WriteBatch::new();
-    let bolts = batch.insert(doc! { "item": "bolt", "stock": 100 });
-    let nuts = batch.insert(doc! { "item": "nut", "stock": 40 });
+    let bolts = batch.insert(doc! { "item": "bolt", "stock": 100 })?;
+    let nuts = batch.insert(doc! { "item": "nut", "stock": 40 })?;
     db.commit(batch)?;
 
     // Move stock between the two: both updates happen or neither does.
@@ -115,6 +115,9 @@ suite.
 - Operations apply in the order they were added, so an insert, an update and a
   delete of the same id may share a batch.
 - An empty batch writes nothing.
+- `WriteBatch::insert` returns `Result<String>`: an `_id` that is neither a
+  string nor an ObjectId is refused on the spot, naming its type, and the batch
+  is left as it was. The same `_id` in an `update` fails the commit.
 - A batch is limited to 64 MiB of encoded operations (`MAX_BATCH_BYTES`) and
   1,048,576 operations (`MAX_BATCH_OPERATIONS`).
 - `WriteBatch` is a plain value that does not borrow the database, so you can

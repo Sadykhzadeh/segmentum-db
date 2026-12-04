@@ -151,7 +151,7 @@ impl Harness {
             match self.rng.below(3) {
                 0 => {
                     let doc = self.make_doc(&id);
-                    batch.insert(doc.clone());
+                    batch.insert(doc.clone()).unwrap();
                     if exists {
                         first_error.get_or_insert(index);
                     } else if first_error.is_none() {

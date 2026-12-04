@@ -22,8 +22,10 @@ fn build(dir: &Path) -> (PathBuf, Vec<u64>) {
     db.insert(doc! { "_id": "a", "v": 1 }).unwrap();
     mark();
     let mut batch = WriteBatch::new();
-    batch.insert(doc! { "_id": "b", "v": 2, "pad": "y".repeat(30) });
-    batch.insert(doc! { "_id": "c", "v": 3 });
+    batch
+        .insert(doc! { "_id": "b", "v": 2, "pad": "y".repeat(30) })
+        .unwrap();
+    batch.insert(doc! { "_id": "c", "v": 3 }).unwrap();
     batch.update(doc! { "_id": "a", "v": 10 });
     db.commit(batch).unwrap();
     mark();

@@ -138,7 +138,7 @@ impl Bench {
                     for chunk in (0..n).collect::<Vec<_>>().chunks(per_commit) {
                         let mut batch = WriteBatch::new();
                         for &i in chunk {
-                            batch.insert(typical(i));
+                            batch.insert(typical(i)).unwrap();
                         }
                         db.commit(batch).unwrap();
                     }
@@ -287,7 +287,7 @@ impl Bench {
         for chunk in (0..n).collect::<Vec<_>>().chunks(1000) {
             let mut batch = WriteBatch::new();
             for &i in chunk {
-                batch.insert(typical(i));
+                batch.insert(typical(i)).unwrap();
             }
             db.commit(batch).unwrap();
         }
