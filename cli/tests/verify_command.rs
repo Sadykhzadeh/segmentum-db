@@ -1,0 +1,158 @@
+//! `cli --file <path> --verify` checks a database file without opening it as a
+//! database, so it works on a file that `open` refuses and changes nothing.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use bson::doc;
+use segmentum_core::Database;
+use tempfile::tempdir;
+
+fn cli(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_cli"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn verify(path: &Path) -> Output {
+    cli(&["--file", path.to_str().unwrap(), "--verify"])
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// A database with three documents, one per frame.
+fn database(path: &Path) {
+    let mut db = Database::open(path).unwrap();
+    for id in ["first", "second", "third"] {
+        db.insert(doc! { "_id": id, "v": 1 }).unwrap();
+    }
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_clean_file_verifies() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    database(&path);
+    let before = fs::read(&path).unwrap();
+
+    let out = verify(&path);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("Frames: 3 (3 operations: 3 puts, 0 deletes)"),
+        "{text}"
+    );
+    assert!(text.contains("Every checksum verified"), "{text}");
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn a_file_that_open_refuses_can_still_be_verified() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    database(&path);
+
+    // Damage the first frame: later frames are valid, so open refuses.
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[40] ^= 0xFF;
+    fs::write(&path, &bytes).unwrap();
+    assert!(Database::open(&path).is_err());
+
+    let out = verify(&path);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("refuses"), "{err}");
+    assert!(err.contains("offset 32"), "{err}");
+    assert!(err.contains("valid frame follows"), "{err}");
+    // Nothing was repaired, cut or created.
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(names_in(dir.path()), vec!["db.sdb".to_string()]);
+}
+
+#[test]
+fn a_torn_tail_is_reported_and_not_cut() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    database(&path);
+    let mut bytes = fs::read(&path).unwrap();
+    let good = bytes.len() as u64;
+    bytes.extend_from_slice(&[9, 9, 9, 9, 9]);
+    fs::write(&path, &bytes).unwrap();
+
+    let out = verify(&path);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("torn tail"), "{err}");
+    assert!(err.contains(&format!("offset {good}")), "{err}");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        bytes,
+        "verify must not cut the tail"
+    );
+    assert_eq!(names_in(dir.path()), vec!["db.sdb".to_string()]);
+}
+
+#[test]
+fn a_file_that_is_not_a_database_is_reported() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("notes.txt");
+    fs::write(
+        &path,
+        b"this is not a database, but it is longer than a header",
+    )
+    .unwrap();
+
+    let out = verify(&path);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("Not a segmentum database"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(names_in(dir.path()), vec!["notes.txt".to_string()]);
+}
+
+#[test]
+fn a_missing_file_is_an_error_and_is_not_created() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("absent.sdb");
+
+    let out = verify(&path);
+    assert!(!out.status.success());
+    assert!(names_in(dir.path()).is_empty());
+}
+
+#[test]
+fn verify_cannot_be_combined_with_a_script() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    database(&path);
+    let script = dir.path().join("s.sdbl");
+    fs::write(&script, "info\n").unwrap();
+
+    let out = cli(&[
+        "--file",
+        path.to_str().unwrap(),
+        "--verify",
+        "--script",
+        script.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success());
+}

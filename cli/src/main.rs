@@ -2,6 +2,7 @@ mod commands;
 mod repl;
 
 use clap::Parser;
+use commands::verify_path;
 use segmentum_core::Database;
 use std::path::PathBuf;
 
@@ -18,11 +19,21 @@ struct Cli {
     /// Path to a script file to execute
     #[arg(short, long)]
     script: Option<PathBuf>,
+
+    /// Check the file's header and every checksum and exit, without opening it
+    /// as a database (works on a file that cannot be opened; changes nothing)
+    #[arg(long, conflicts_with = "script")]
+    verify: bool,
 }
 
 fn main() -> anyhow::Result<()> {
     env_logger::init();
     let cli = Cli::parse();
+
+    if cli.verify {
+        println!("{}", verify_path(&cli.file)?);
+        return Ok(());
+    }
 
     let mut db =
         Database::open(&cli.file).map_err(|e| anyhow::anyhow!("Failed to open database: {}", e))?;

@@ -1,5 +1,6 @@
-use segmentum_core::{Database, DbError};
+use segmentum_core::{Database, DbError, ProblemKind, VerifyReport};
 use std::collections::BTreeSet;
+use std::path::Path;
 use tabled::{Table, Tabled, settings::Style};
 
 /// Parses and executes a single command line.
@@ -233,18 +234,39 @@ fn handle_info(db: &mut Database) -> Result<String, DbError> {
 }
 
 fn handle_verify(db: &mut Database) -> Result<String, DbError> {
-    let report = db.verify()?;
+    describe_report(db.verify()?)
+}
+
+/// Checks the database file at `path` without opening it as a database, so it
+/// also works on a file that `open` refuses. Nothing is repaired or cut off.
+pub fn verify_path(path: &Path) -> Result<String, DbError> {
+    describe_report(Database::verify_file(path)?)
+}
+
+/// The report as text, or the first problem as an error.
+fn describe_report(report: VerifyReport) -> Result<String, DbError> {
     if let Some(problem) = report.problem {
+        let reason = match problem.kind {
+            ProblemKind::TornTail => {
+                format!("torn tail: {} (open cuts the file here)", problem.reason)
+            }
+            ProblemKind::Corruption => {
+                format!(
+                    "{} (open refuses a file with damage like this)",
+                    problem.reason
+                )
+            }
+        };
         return Err(DbError::CorruptedData {
             offset: problem.offset,
-            reason: problem.reason,
+            reason,
         });
     }
     Ok(format!(
-        "Verification:\n\
-         ├─ Format version: {}\n\
-         ├─ Frames: {} ({} operations: {} puts, {} deletes)\n\
-         ├─ Verified: {} of {} bytes\n\
+        "Verification:
+         ├─ Format version: {}
+         ├─ Frames: {} ({} operations: {} puts, {} deletes)
+         ├─ Verified: {} of {} bytes
          └─ ✓ Every checksum verified",
         report.format_version,
         report.frames,
@@ -279,6 +301,9 @@ fn handle_help() -> Result<String, DbError> {
 
   verify                 Check the header and every checksum in the file
                          Reports the first problem found; changes nothing
+                         (From the shell, `--file <path> --verify` does the
+                         same without opening the file, so it also works on
+                         a file that cannot be opened)
 
   help                   Show this help message
 

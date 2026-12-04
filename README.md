@@ -176,6 +176,11 @@ Compaction successful.
 - `delete <id>` - Delete a document
 - `info` - Show database statistics, format version and fragmentation
 - `verify` - Check the header and every checksum in the file (changes nothing)
+
+From the shell, `cli --file mydata.sdb --verify` runs the same check without
+opening the file as a database, so it works on a file that `open` refuses (a
+damaged middle, a wrong version) and never cuts a torn tail. It prints the
+report, or the first problem and a non-zero exit code.
 - `compact` - Run garbage collection
 - `help` - Show help message
 

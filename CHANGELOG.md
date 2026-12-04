@@ -28,6 +28,9 @@ so and is left untouched.
 - `DbInfo` has a new field, `format_version`. The size estimate after
   compaction now includes the header and the frame overhead.
 - The CLI `info` command shows the format version.
+- The CLI has `--verify` (`cli --file <path> --verify`), which checks a file
+  with `Database::verify_file` instead of opening it, so it works on a file
+  that `open` refuses. A problem is reported as a torn tail or as corruption.
 - The README no longer claims a minimum Rust version; it lists the toolchains
   the project was tested with.
 
