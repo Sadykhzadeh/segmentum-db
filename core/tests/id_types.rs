@@ -43,7 +43,7 @@ fn assert_unsupported(err: &DbError, name: &str) {
 fn insert_with_an_unsupported_id_type_is_an_error_that_names_the_type() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     let len = fs::metadata(&path).unwrap().len();
 
     for (id, name) in unsupported_ids() {
@@ -66,7 +66,7 @@ fn insert_with_an_unsupported_id_type_is_an_error_that_names_the_type() {
 #[test]
 fn update_with_an_unsupported_id_type_names_the_type() {
     let dir = tempdir().unwrap();
-    let mut db = Database::open(dir.path().join("db.sdb")).unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
     db.insert(doc! { "_id": "a", "v": 1 }).unwrap();
 
     let err = db.update(doc! { "_id": 5, "v": 2 }).unwrap_err();
@@ -97,7 +97,7 @@ fn batch_insert_with_an_unsupported_id_type_is_refused_and_queues_nothing() {
 #[test]
 fn batch_update_with_an_unsupported_id_type_names_the_operation_and_the_type() {
     let dir = tempdir().unwrap();
-    let mut db = Database::open(dir.path().join("db.sdb")).unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
     db.insert(doc! { "_id": "a", "v": 1 }).unwrap();
 
     let mut batch = WriteBatch::new();
@@ -120,7 +120,7 @@ fn batch_update_with_an_unsupported_id_type_names_the_operation_and_the_type() {
 #[test]
 fn string_and_objectid_ids_are_stored_as_they_are() {
     let dir = tempdir().unwrap();
-    let mut db = Database::open(dir.path().join("db.sdb")).unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
 
     let oid = ObjectId::new();
     assert_eq!(
@@ -152,7 +152,7 @@ fn string_and_objectid_ids_are_stored_as_they_are() {
 #[test]
 fn id_limit_messages_count_bytes_and_say_so() {
     let dir = tempdir().unwrap();
-    let mut db = Database::open(dir.path().join("db.sdb")).unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
 
     let err = db
         .insert(doc! { "_id": "x".repeat(MAX_ID_LENGTH + 1) })

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use crate::error::{DbError, Result};
 
 /// In-memory index entry pointing to a record in the file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexEntry {
     /// Offset of the document bytes (after the length header).
     pub offset: u64,
@@ -41,7 +41,7 @@ mod tests {
             size: 256,
         };
 
-        index.insert("test-id".to_string(), entry.clone());
+        index.insert("test-id".to_string(), entry);
 
         assert_eq!(index.get("test-id"), Some(&entry));
         assert_eq!(index.len(), 1);
@@ -73,7 +73,7 @@ mod tests {
             size: 256,
         };
 
-        index.insert("test-id".to_string(), entry.clone());
+        index.insert("test-id".to_string(), entry);
         assert_eq!(index.len(), 1);
 
         let removed = index.remove("test-id");
@@ -164,7 +164,7 @@ mod tests {
         };
 
         index.insert("same-id".to_string(), entry1);
-        index.insert("same-id".to_string(), entry2.clone());
+        index.insert("same-id".to_string(), entry2);
 
         assert_eq!(index.len(), 1);
         assert_eq!(index.get("same-id"), Some(&entry2));
@@ -223,7 +223,7 @@ mod tests {
             size: 500,
         };
 
-        let cloned = entry.clone();
+        let cloned = entry;
         assert_eq!(entry, cloned);
         assert_eq!(entry.offset, cloned.offset);
         assert_eq!(entry.size, cloned.size);
@@ -273,8 +273,8 @@ mod tests {
             size: 75,
         };
 
-        index.insert("id1".to_string(), entry1.clone());
-        index.insert("id2".to_string(), entry2.clone());
+        index.insert("id1".to_string(), entry1);
+        index.insert("id2".to_string(), entry2);
 
         let values: Vec<&IndexEntry> = index.values().collect();
         assert_eq!(values.len(), 2);

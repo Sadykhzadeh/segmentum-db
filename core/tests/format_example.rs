@@ -21,7 +21,7 @@ const EXAMPLE: [u8; 92] = [
 fn library_writes_exactly_the_documented_bytes() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("example.sdb");
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     db.insert(doc! { "_id": "a" }).unwrap();
     assert!(db.delete("a").unwrap());
     drop(db);
@@ -35,7 +35,7 @@ fn documented_bytes_open_and_verify() {
 
     // Only the first frame: the document is there.
     fs::write(&path, &EXAMPLE[..72]).unwrap();
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     assert_eq!(db.find("a").unwrap().unwrap(), doc! { "_id": "a" });
     drop(db);
 

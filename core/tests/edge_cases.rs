@@ -8,7 +8,7 @@ use tempfile::tempdir;
 fn test_database_with_mixed_id_types() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("mixed_ids.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // String IDs
     db.insert(doc! { "_id": "string-id", "type": "string" })
@@ -34,7 +34,7 @@ fn test_database_with_mixed_id_types() {
 fn test_special_characters_in_id() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("special.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     let special_ids = vec![
         "id-with-dashes",
@@ -61,7 +61,7 @@ fn test_special_characters_in_id() {
 fn test_large_document_insert() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("large.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // Create a large document with 1000 fields
     let mut large_doc = doc! { "_id": "large-doc" };
@@ -80,7 +80,7 @@ fn test_large_document_insert() {
 fn test_document_with_nested_structures() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("nested.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // Insert document with nested objects and arrays
     let complex_doc = doc! {
@@ -120,7 +120,7 @@ fn test_document_with_nested_structures() {
 fn test_large_batch_operations() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("batch.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // Insert 500 documents
     let mut inserted_ids = Vec::new();

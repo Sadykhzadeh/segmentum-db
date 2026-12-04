@@ -102,7 +102,7 @@ impl Bench {
         ] {
             let secs = measure(self.runs, || {
                 let dir = self.scratch();
-                let mut db = Database::open(dir.path().join("b.sdb")).unwrap();
+                let db = Database::open(dir.path().join("b.sdb")).unwrap();
                 db.set_sync_on_write(sync);
                 let t = Instant::now();
                 for i in 0..n {
@@ -132,7 +132,7 @@ impl Bench {
         ] {
             let secs = measure(self.runs, || {
                 let dir = self.scratch();
-                let mut db = Database::open(dir.path().join("b.sdb")).unwrap();
+                let db = Database::open(dir.path().join("b.sdb")).unwrap();
                 let t = Instant::now();
                 if per_commit == 1 {
                     for i in 0..n {
@@ -156,7 +156,7 @@ impl Bench {
     /// Builds a file of `n` small documents committed one by one.
     fn build_small(&self, dir: &Path, n: usize) -> PathBuf {
         let path = dir.join("big.sdb");
-        let mut db = Database::open(&path).unwrap();
+        let db = Database::open(&path).unwrap();
         db.set_sync_on_write(false);
         for i in 0..n {
             db.insert(small(i)).unwrap();
@@ -203,7 +203,7 @@ impl Bench {
         let n = self.size(100_000, 20_000);
         let lookups = n * 2;
         let dir = self.scratch();
-        let mut db = Database::open(dir.path().join("b.sdb")).unwrap();
+        let db = Database::open(dir.path().join("b.sdb")).unwrap();
         db.set_sync_on_write(false);
         for i in 0..n {
             db.insert(typical(i)).unwrap();
@@ -234,7 +234,7 @@ impl Bench {
         );
         let dir = self.scratch();
         let good = dir.path().join("good.sdb");
-        let mut db = Database::open(&good).unwrap();
+        let db = Database::open(&good).unwrap();
         db.set_sync_on_write(false);
         let mut i = 0usize;
         while fs::metadata(&good).unwrap().len() < target {
@@ -320,7 +320,7 @@ impl Bench {
         let mut sizes = (0, 0);
         let secs = measure(self.runs, || {
             let dir = self.scratch();
-            let mut db = Database::open(dir.path().join("b.sdb")).unwrap();
+            let db = Database::open(dir.path().join("b.sdb")).unwrap();
             db.set_sync_on_write(false);
             for i in 0..n {
                 db.insert(typical(i)).unwrap();
@@ -356,7 +356,7 @@ impl Bench {
         );
 
         let dir = self.scratch();
-        let mut db = Database::open(dir.path().join("singles.sdb")).unwrap();
+        let db = Database::open(dir.path().join("singles.sdb")).unwrap();
         db.set_sync_on_write(false);
         for i in 0..n {
             db.insert(typical(i)).unwrap();
@@ -375,7 +375,7 @@ impl Bench {
             compacted as f64 / n as f64
         );
 
-        let mut db = Database::open(dir.path().join("batched.sdb")).unwrap();
+        let db = Database::open(dir.path().join("batched.sdb")).unwrap();
         db.set_sync_on_write(false);
         for chunk in (0..n).collect::<Vec<_>>().chunks(1000) {
             let mut batch = WriteBatch::new();

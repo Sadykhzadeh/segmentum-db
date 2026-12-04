@@ -8,7 +8,7 @@ use tempfile::tempdir;
 fn test_duplicate_id_error() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("dup.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     db.insert(doc! { "_id": "same", "value": 1 }).unwrap();
     let result = db.insert(doc! { "_id": "same", "value": 2 });
@@ -24,7 +24,7 @@ fn test_duplicate_id_error() {
 fn test_not_found_errors() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("notfound.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // Find non-existent returns None (not an error)
     let result = db.find("nonexistent").unwrap();
@@ -47,7 +47,7 @@ fn test_not_found_errors() {
 fn test_update_without_id() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("no_id.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // Update requires _id field
     let result = db.update(doc! { "value": 42 });
@@ -62,7 +62,7 @@ fn test_update_without_id() {
 fn test_error_messages_are_descriptive() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("messages.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // AlreadyExists error message
     db.insert(doc! { "_id": "test-id", "value": 1 }).unwrap();
@@ -86,7 +86,7 @@ fn test_error_messages_are_descriptive() {
 fn test_operations_after_error() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("after_error.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // Insert valid document
     db.insert(doc! { "_id": "doc1", "value": 1 }).unwrap();

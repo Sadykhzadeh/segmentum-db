@@ -29,7 +29,7 @@ impl Harness {
     fn new(seed: u64, sync: bool) -> Self {
         let dir = tempdir().unwrap();
         let path = dir.path().join("model.sdb");
-        let mut db = Database::open(&path).unwrap();
+        let db = Database::open(&path).unwrap();
         db.set_sync_on_write(sync);
         Harness {
             _dir: dir,
@@ -206,7 +206,7 @@ impl Harness {
 
     fn reopen(&mut self) {
         self.db = None;
-        let mut db = Database::open(&self.path).unwrap();
+        let db = Database::open(&self.path).unwrap();
         // Alternate the durability mode now and then; the format is the same.
         if self.rng.below(4) == 0 {
             self.sync = !self.sync;

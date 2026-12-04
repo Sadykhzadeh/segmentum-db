@@ -15,7 +15,7 @@ use tempfile::tempdir;
 /// entry is the end of the header).
 fn build(dir: &Path) -> (PathBuf, Vec<u64>) {
     let path = dir.join("db.sdb");
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     let mut ends = vec![HEADER_SIZE as u64];
     let mut mark = || ends.push(fs::metadata(&path).unwrap().len());
 
@@ -42,7 +42,7 @@ fn clean_file_reports_what_it_contains() {
     let (path, ends) = build(dir.path());
     let len = *ends.last().unwrap();
 
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     let report = db.verify().unwrap();
     assert!(report.is_clean());
     assert_eq!(report.format_version, 1);
@@ -61,7 +61,7 @@ fn clean_file_reports_what_it_contains() {
 fn empty_database_verifies() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     let report = db.verify().unwrap();
     assert!(report.is_clean());
     assert_eq!(report.frames, 0);
@@ -74,7 +74,7 @@ fn verify_does_not_change_the_file() {
     let (path, _) = build(dir.path());
     let before = fs::read(&path).unwrap();
 
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     db.verify().unwrap();
     db.verify().unwrap();
     drop(db);
@@ -85,7 +85,7 @@ fn verify_does_not_change_the_file() {
 fn verify_stays_clean_through_writes_and_compaction() {
     let dir = tempdir().unwrap();
     let (path, _) = build(dir.path());
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     db.insert(doc! { "_id": "z" }).unwrap();
     assert!(db.verify().unwrap().is_clean());
     db.compact().unwrap();

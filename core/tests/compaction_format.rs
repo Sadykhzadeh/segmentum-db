@@ -19,7 +19,7 @@ fn compact_path(path: &Path) -> PathBuf {
 /// Inserts `n` documents one by one, then updates every third and deletes
 /// every fifth, so there is garbage to remove.
 fn churned(path: &Path, n: usize) -> Database {
-    let mut db = Database::open(path).unwrap();
+    let db = Database::open(path).unwrap();
     db.set_sync_on_write(false);
     for i in 0..n {
         db.insert(doc! { "_id": format!("doc-{i:05}"), "n": i as i64, "pad": "p".repeat(20) })
@@ -79,7 +79,7 @@ fn frame_size_follows_the_batching_rule() {
     for (live, frames) in [(0u64, 0u64), (1, 1), (99, 1), (100, 1), (101, 2), (300, 3)] {
         let dir = tempdir().unwrap();
         let path = dir.path().join("db.sdb");
-        let mut db = Database::open(&path).unwrap();
+        let db = Database::open(&path).unwrap();
         db.set_sync_on_write(false);
         for i in 0..live {
             db.insert(doc! { "_id": format!("d{i}") }).unwrap();
@@ -100,7 +100,7 @@ fn frame_size_follows_the_batching_rule() {
 fn large_documents_close_a_frame_early() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     db.set_sync_on_write(false);
     for i in 0..3 {
         db.insert(doc! { "_id": format!("big-{i}"), "data": "x".repeat(3 * 1024 * 1024) })
@@ -130,7 +130,7 @@ fn stray_partial_temp_file_is_ignored_and_replaced() {
 
     // A crash while the temp file was being written leaves any prefix of it.
     let tmp = compact_path(&path);
-    let mut full = Database::open(&path).unwrap();
+    let full = Database::open(&path).unwrap();
     full.compact().unwrap();
     drop(full);
     let compacted = fs::read(&path).unwrap();
@@ -162,7 +162,7 @@ fn complete_temp_file_next_to_the_old_file_does_not_change_what_open_sees() {
     drop(db);
     let original = fs::read(&path).unwrap();
 
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     db.compact().unwrap();
     drop(db);
     let compacted = fs::read(&path).unwrap();
@@ -205,7 +205,7 @@ fn failed_compaction_leaves_the_old_file_and_the_index_alone() {
     // Still writable, and the write is durable.
     db.insert(doc! { "_id": "after-failure" }).unwrap();
     drop(db);
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     assert!(db.find("after-failure").unwrap().is_some());
 
     fs::remove_dir(&tmp).unwrap();
@@ -235,7 +235,7 @@ fn compaction_refuses_a_record_that_no_longer_verifies() {
 
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     db.insert(doc! { "_id": "a", "v": 1 }).unwrap();
     db.insert(doc! { "_id": "b", "v": 2 }).unwrap();
     let len = fs::metadata(&path).unwrap().len();

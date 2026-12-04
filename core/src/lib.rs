@@ -12,7 +12,7 @@
 //! use bson::doc;
 //!
 //! fn main() -> Result<()> {
-//!     let mut db = Database::open("mydata.sdb")?;
+//!     let db = Database::open("mydata.sdb")?;
 //!
 //!     // Insert a document
 //!     let id = db.insert(doc! { "name": "Alice", "age": 30 })?;

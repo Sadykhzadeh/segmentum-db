@@ -8,7 +8,7 @@ use tempfile::tempdir;
 fn test_info_on_empty_database() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("empty_info.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     let info = db.info().unwrap();
     assert_eq!(info.document_count, 0);
@@ -22,7 +22,7 @@ fn test_info_on_empty_database() {
 fn test_info_after_inserts() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("info_inserts.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     db.insert(doc! { "value": 1 }).unwrap();
     db.insert(doc! { "value": 2 }).unwrap();
@@ -38,7 +38,7 @@ fn test_info_after_inserts() {
 fn test_info_shows_fragmentation() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("info_frag.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // Insert and update to create fragmentation
     db.insert(doc! { "_id": "doc1", "value": 1 }).unwrap();
@@ -57,7 +57,7 @@ fn test_info_shows_fragmentation() {
 fn test_info_after_compaction() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("info_compact.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // Create fragmentation
     for i in 0..5 {
@@ -94,7 +94,7 @@ fn test_list_empty_database() {
 fn test_list_returns_sorted_ids() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("list_sorted.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     db.insert(doc! { "_id": "zebra", "value": 1 }).unwrap();
     db.insert(doc! { "_id": "alpha", "value": 2 }).unwrap();
@@ -109,7 +109,7 @@ fn test_list_returns_sorted_ids() {
 fn test_list_after_delete() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("list_delete.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     db.insert(doc! { "_id": "doc1", "value": 1 }).unwrap();
     db.insert(doc! { "_id": "doc2", "value": 2 }).unwrap();
@@ -131,7 +131,7 @@ fn test_list_after_delete() {
 fn test_count_accuracy() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("count.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     assert_eq!(db.count(), 0);
 
@@ -155,7 +155,7 @@ fn test_count_accuracy() {
 fn test_info_estimated_size_calculation() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("estimated.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // Insert 3 documents
     db.insert(doc! { "_id": "doc1", "data": "test1" }).unwrap();

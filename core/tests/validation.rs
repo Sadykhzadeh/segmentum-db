@@ -8,7 +8,7 @@ use tempfile::tempdir;
 fn test_empty_id_rejected() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("empty_id.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // Insert with empty ID should fail
     let result = db.insert(doc! { "_id": "", "value": 42 });
@@ -26,7 +26,7 @@ fn test_empty_id_rejected() {
 fn test_id_length_limits() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("id_length.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // ID at exactly the limit should work
     let id_at_limit = "a".repeat(MAX_ID_LENGTH);
@@ -50,7 +50,7 @@ fn test_id_length_limits() {
 fn test_very_long_id_error_message_truncated() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("long_id_msg.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // Create a very long ID (1000 chars)
     let very_long_id = "x".repeat(1000);
@@ -69,7 +69,7 @@ fn test_very_long_id_error_message_truncated() {
 fn test_document_size_limits() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("doc_size.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // Small document should work
     let small_doc = doc! { "_id": "small", "data": "x".repeat(1000) };
@@ -98,7 +98,7 @@ fn test_document_size_limits() {
 fn test_update_validates_document_size() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("update_size.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // Insert small document
     db.insert(doc! { "_id": "doc", "data": "small" }).unwrap();
@@ -122,7 +122,7 @@ fn test_update_validates_document_size() {
 fn test_validation_error_messages_are_helpful() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("helpful_errors.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // Empty ID error
     let err = db.insert(doc! { "_id": "", "value": 1 }).unwrap_err();
@@ -148,7 +148,7 @@ fn test_validation_error_messages_are_helpful() {
 fn test_multiple_validation_errors_in_sequence() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("multi_errors.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // First: empty ID
     let result1 = db.insert(doc! { "_id": "", "value": 1 });
@@ -176,7 +176,7 @@ fn test_multiple_validation_errors_in_sequence() {
 fn test_valid_ids_at_boundary() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boundary.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // Test IDs at and near the boundary
     for len in [1usize, 100, 255, 256] {
@@ -196,7 +196,7 @@ fn test_valid_ids_at_boundary() {
 fn test_valid_document_sizes_at_boundary() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("doc_boundary.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // Test documents at various sizes
     let sizes = [
@@ -219,13 +219,13 @@ fn test_validation_persists_across_reopens() {
 
     // First session: insert valid document
     {
-        let mut db = Database::open(&db_path).unwrap();
+        let db = Database::open(&db_path).unwrap();
         db.insert(doc! { "_id": "valid", "value": 42 }).unwrap();
     }
 
     // Second session: validation should still work
     {
-        let mut db = Database::open(&db_path).unwrap();
+        let db = Database::open(&db_path).unwrap();
 
         // Empty ID should fail
         let result = db.insert(doc! { "_id": "", "value": 1 });

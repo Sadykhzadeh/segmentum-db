@@ -8,7 +8,7 @@ use tempfile::tempdir;
 fn test_compaction_reclaims_space() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("compact.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // Create fragmentation
     let id1 = db.insert(doc! { "data": "x".repeat(100) }).unwrap();
@@ -33,7 +33,7 @@ fn test_compaction_reclaims_space() {
 fn test_compact_empty_database() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("compact_empty.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     db.compact().unwrap();
     assert_eq!(db.count(), 0);
@@ -47,7 +47,7 @@ fn test_compact_empty_database() {
 fn test_compact_all_deleted() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("compact_all_del.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     let id1 = db.insert(doc! { "value": 1 }).unwrap();
     let id2 = db.insert(doc! { "value": 2 }).unwrap();
@@ -73,7 +73,7 @@ fn test_compact_all_deleted() {
 fn test_fragmentation_scenarios() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("fragmentation.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // Scenario 1: Fresh inserts (no fragmentation)
     for i in 0..10 {
@@ -120,7 +120,7 @@ fn test_fragmentation_scenarios() {
 fn test_concurrent_updates_on_same_document() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("concurrent.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // Simulate concurrent updates (sequential in this test)
     db.insert(doc! { "_id": "counter", "value": 0 }).unwrap();

@@ -225,10 +225,10 @@ fn check_damaged(
                 "{what}"
             );
             assert!(Database::verify_file(&path).unwrap().is_clean(), "{what}");
-            let mut db = Database::open(&path).unwrap();
+            let db = Database::open(&path).unwrap();
             db.insert(doc! { "_id": "after-recovery" }).unwrap();
             drop(db);
-            let mut db = Database::open(&path).unwrap();
+            let db = Database::open(&path).unwrap();
             assert!(db.find("after-recovery").unwrap().is_some(), "{what}");
             tally.recovered_prefix += 1;
         }
@@ -366,7 +366,7 @@ fn truncation_at_every_length_keeps_exactly_the_complete_frames() {
                 Database::verify_file(&path).unwrap().is_clean(),
                 "cut at {cut}"
             );
-            let mut db = Database::open(&path).unwrap();
+            let db = Database::open(&path).unwrap();
             db.insert(doc! { "_id": "after-crash" }).unwrap();
             drop(db);
             let mut db = Database::open(&path).unwrap();

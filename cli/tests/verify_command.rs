@@ -30,7 +30,7 @@ fn stderr(out: &Output) -> String {
 
 /// A database with three documents, one per frame.
 fn database(path: &Path) {
-    let mut db = Database::open(path).unwrap();
+    let db = Database::open(path).unwrap();
     for id in ["first", "second", "third"] {
         db.insert(doc! { "_id": id, "v": 1 }).unwrap();
     }

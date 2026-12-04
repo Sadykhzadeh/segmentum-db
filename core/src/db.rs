@@ -1,13 +1,15 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions, TryLockError, remove_file, rename};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use bson::Document;
 
 use crate::batch::{BatchOp, WriteBatch};
 use crate::error::{DbError, Result};
-use crate::fileio::At;
+use crate::fileio::{At, read_exact_at, write_all_at};
 use crate::format::{
     FORMAT_VERSION, FRAME_HEADER_SIZE, FRAME_OVERHEAD, Frame, FrameBuilder, HEADER_SIZE,
     MIN_FRAME_SIZE, OpKind, check_header, check_put_op, declared_frame_len, encode_header,
@@ -65,8 +67,7 @@ fn walk_frames(
     file_len: u64,
     mut visit: impl FnMut(u64, &Frame),
 ) -> std::io::Result<Walk> {
-    let mut reader = BufReader::with_capacity(SCAN_BUF, file);
-    reader.seek(SeekFrom::Start(HEADER_SIZE as u64))?;
+    let mut reader = BufReader::with_capacity(SCAN_BUF, At::new(file, HEADER_SIZE as u64));
     let mut pos = HEADER_SIZE as u64;
     let mut buf = Vec::new();
     loop {
@@ -112,14 +113,12 @@ fn find_frame_after(file: &File, from: u64, file_len: u64) -> std::io::Result<Op
     // candidate header needs beyond its last position.
     const WINDOW: usize = 1 << 20;
     const LOOKAHEAD: usize = FRAME_HEADER_SIZE + 1;
-    let mut file = file;
     let mut window = vec![0u8; WINDOW + LOOKAHEAD];
     let mut candidate = Vec::new();
     let mut base = from;
     while base + MIN_FRAME_SIZE as u64 <= file_len {
         let want = (window.len() as u64).min(file_len - base) as usize;
-        file.seek(SeekFrom::Start(base))?;
-        file.read_exact(&mut window[..want])?;
+        read_exact_at(file, &mut window[..want], base)?;
         let positions = (want + 1).saturating_sub(LOOKAHEAD).min(WINDOW);
         for i in 0..positions {
             // Cheap screen: a plausible header followed by a known operation kind.
@@ -134,8 +133,7 @@ fn find_frame_after(file: &File, from: u64, file_len: u64) -> std::io::Result<Op
                 continue;
             }
             candidate.resize(total, 0);
-            file.seek(SeekFrom::Start(at))?;
-            file.read_exact(&mut candidate)?;
+            read_exact_at(file, &mut candidate, at)?;
             if Frame::parse(&candidate).is_ok() {
                 return Ok(Some(at));
             }
@@ -304,140 +302,174 @@ impl CommitError {
     }
 }
 
-/// A simple append-only log-structured document database.
-pub struct Database {
-    file: File,
-    path: PathBuf,
+/// The two handles of one database file.
+///
+/// `data` holds the exclusive lock and does every read and every write, always
+/// at an explicit offset, never through the cursor. `flush` is a second handle
+/// that is only ever used to flush. On Windows a synchronous handle serves one
+/// request at a time, so a read through a handle that is busy flushing waits
+/// for the flush (measured: reads that take 3 microseconds took up to half a
+/// second while another thread flushed); the flush has to go through a handle
+/// no reader uses. Reads and writes cannot go through an unlocked second
+/// handle instead, because Windows enforces the lock against every other
+/// handle, including ones of the same process. Flushing writes the file's
+/// cached data whichever handle did the writing.
+struct Files {
+    data: File,
+    flush: File,
+}
+
+/// What only the one writer touches, behind the writer mutex.
+struct Writer {
+    files: Arc<Files>,
+    /// Where the next frame goes: the end of the last durable frame.
+    end: u64,
+}
+
+/// What readers look at, behind the read-state lock.
+struct State {
     index: Index,
-    sync_on_write: bool,
+    /// The file `index` points into. A reader that has cloned this keeps the
+    /// file it saw readable even if compaction replaces it.
+    files: Arc<Files>,
+    /// Length of the committed part of the file.
+    len: u64,
+    /// Encoded size of the live puts, kept up to date so that `info` does not
+    /// have to walk the index while holding the lock.
+    live_bytes: u64,
+}
+
+impl State {
+    fn new(index: Index, files: Arc<Files>, len: u64) -> Self {
+        let live_bytes = index
+            .iter()
+            .map(|(id, entry)| put_op_len(id.len(), entry.size as usize) as u64)
+            .sum();
+        State {
+            index,
+            files,
+            len,
+            live_bytes,
+        }
+    }
+
+    fn put(&mut self, key: String, entry: IndexEntry) {
+        let key_len = key.len();
+        self.live_bytes += put_op_len(key_len, entry.size as usize) as u64;
+        if let Some(old) = self.index.insert(key, entry) {
+            self.live_bytes -= put_op_len(key_len, old.size as usize) as u64;
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some(old) = self.index.remove(key) {
+            self.live_bytes -= put_op_len(key.len(), old.size as usize) as u64;
+        }
+    }
+}
+
+/// Cuts the file back to `to` when dropped while armed, so that a frame whose
+/// write or sync failed, or that was interrupted by a panic, never stays in
+/// the file.
+struct CutBack<'a> {
+    file: &'a File,
+    to: u64,
+    armed: bool,
+}
+
+impl Drop for CutBack<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.file.set_len(self.to);
+        }
+    }
+}
+
+/// Hooks that let the tests stop a writer at a chosen point.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Hooks {
+    /// Called with the writer mutex held, after a frame is written and before
+    /// it is synced.
+    pub(crate) before_sync: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+/// A log-structured document database that can be shared between threads.
+///
+/// Every method takes `&self`, and `Database` is `Send + Sync`, so an
+/// `Arc<Database>` can be used from many threads: any number of them read
+/// while one writes. See the README for exactly what is guaranteed.
+///
+/// Inside there are two locks. A mutex lets one writer at a time append: it
+/// covers validation, the write, the fsync and (for compaction) the whole
+/// rebuild. A reader-writer lock guards the in-memory index and the file it
+/// points into; a commit takes it for writing only for the short moment in
+/// which it applies an already durable frame to the index, and readers take
+/// it for reading only to look an entry up (or to copy a set of entries), then
+/// read the document's bytes with positional reads outside the lock.
+///
+/// A panic in one thread never makes later calls panic: both locks are
+/// recovered when they are poisoned. That is sound here because every change
+/// made while holding either lock is all-or-nothing. Under the writer mutex
+/// the end of the file moves only after a frame is durable, and a frame that
+/// was written but not completed is cut back (also while unwinding); under the
+/// read-state lock a commit's changes are plain inserts and removals that do
+/// not panic.
+pub struct Database {
+    path: PathBuf,
+    sync_on_write: AtomicBool,
+    writer: Mutex<Writer>,
+    state: RwLock<State>,
     recovery: Option<Recovery>,
+    #[cfg(test)]
+    pub(crate) hooks: Hooks,
 }
 
 impl Database {
     /// Opens or creates a database file at the given path and rebuilds the in-memory index.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let file = OpenOptions::new()
+        let data = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(&path)?;
-        file.try_lock().map_err(|e| match e {
+        data.try_lock().map_err(|e| match e {
             TryLockError::WouldBlock => std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "database file is already open in another process or handle",
             ),
             TryLockError::Error(e) => e,
         })?;
+        let flush = OpenOptions::new().write(true).open(&path)?;
 
-        let mut db = Database {
-            file,
+        let (index, len, recovery) = recover(&data, &path)?;
+        let files = Arc::new(Files { data, flush });
+        Ok(Database {
             path,
-            index: Index::new(),
-            sync_on_write: true,
-            recovery: None,
-        };
-
-        db.recover()?;
-        Ok(db)
-    }
-
-    /// Checks the header and rebuilds the in-memory index by walking the
-    /// frames. An empty file becomes a new database.
-    ///
-    /// A frame is applied only if its trailer checksum and every operation
-    /// checksum verify. At the first frame that does not, the rest of the file
-    /// is searched for a valid frame. If there is one, committed data would be
-    /// lost by cutting the file, so open fails with a corruption error that
-    /// names the offset. Otherwise nothing valid follows: the bad frame is a
-    /// write a crash cut short, and the file is truncated to the last good
-    /// frame so new frames never land behind garbage.
-    fn recover(&mut self) -> Result<()> {
-        let file_len = self.file.metadata()?.len();
-        if file_len == 0 {
-            return self.write_header();
-        }
-
-        let mut header = [0u8; HEADER_SIZE];
-        if file_len < HEADER_SIZE as u64 {
-            let short = &mut header[..file_len as usize];
-            self.file.seek(SeekFrom::Start(0))?;
-            self.file.read_exact(short)?;
-            if is_partial_header(short) {
-                // Creation was interrupted before the header was complete; no
-                // frame can have been written yet.
-                log::warn!("Rewriting an incomplete header ({file_len} bytes).");
-                return self.write_header();
-            }
-            return Err(DbError::NotADatabase);
-        }
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.read_exact(&mut header)?;
-        check_header(&header)?;
-
-        let mut index = Index::new();
-        let walk = walk_frames(&self.file, file_len, |pos, frame| {
-            for op in frame.ops() {
-                match op.kind {
-                    OpKind::Put => {
-                        index.insert(
-                            op.key.to_string(),
-                            IndexEntry {
-                                offset: pos + op.offset as u64,
-                                size: op.value.len() as u32,
-                            },
-                        );
-                    }
-                    OpKind::Delete => {
-                        index.remove(op.key);
-                    }
-                }
-            }
-        })?;
-
-        if let Some(reason) = walk.failure {
-            if let Some(next) = find_frame_after(&self.file, walk.valid_end + 1, file_len)? {
-                return Err(DbError::CorruptedData {
-                    offset: walk.valid_end,
-                    reason: format!(
-                        "{reason}; a valid frame follows at offset {next}, so this is damage in the middle of the file and not a torn write"
-                    ),
-                });
-            }
-            log::warn!(
-                "Cutting {} bytes that do not verify off the end of the log (offset {}): {}.",
-                file_len - walk.valid_end,
-                walk.valid_end,
-                reason
-            );
-            self.recovery = Some(self.cut_tail(walk.valid_end, file_len)?);
-        }
-        log::info!("Index rebuild finished. {} entries loaded.", index.len());
-        self.index = index;
-        Ok(())
-    }
-
-    /// Removes the bytes from `offset` to the end of the file. They are saved
-    /// to the sidecar file first, unless they are all zero, and nothing is cut
-    /// if saving fails.
-    fn cut_tail(&self, offset: u64, file_len: u64) -> Result<Recovery> {
-        let all_zero = range_is_zero(&self.file, offset, file_len)?;
-        let sidecar = if all_zero {
-            None
-        } else {
-            let target = sidecar_path(&self.path);
-            save_range(&self.file, offset, file_len, &target)?;
-            Some(target)
-        };
-        self.file.set_len(offset)?;
-        self.file.sync_all()?;
-        Ok(Recovery {
-            offset,
-            bytes_cut: file_len - offset,
-            all_zero,
-            sidecar,
+            sync_on_write: AtomicBool::new(true),
+            writer: Mutex::new(Writer {
+                files: Arc::clone(&files),
+                end: len,
+            }),
+            state: RwLock::new(State::new(index, files, len)),
+            recovery,
+            #[cfg(test)]
+            hooks: Hooks::default(),
         })
+    }
+
+    fn lock_writer(&self) -> MutexGuard<'_, Writer> {
+        self.writer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn read_state(&self) -> RwLockReadGuard<'_, State> {
+        self.state.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_state(&self) -> RwLockWriteGuard<'_, State> {
+        self.state.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// What `open` removed from the end of the file, if anything. It removes
@@ -451,47 +483,56 @@ impl Database {
         self.recovery.as_ref()
     }
 
-    /// Writes the header of a new database into an empty (or header-less) file.
-    fn write_header(&mut self) -> Result<()> {
-        self.file.set_len(0)?;
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(&encode_header())?;
-        self.file.sync_all()?;
-        sync_parent_dir(&self.path)?;
-        Ok(())
-    }
-
     /// Chooses whether every write is flushed to stable storage before it
     /// returns (the default). Turning it off makes bulk loads much faster, but
     /// writes that the OS has not flushed yet are lost on power failure; call
-    /// [`Database::sync`] to flush them explicitly.
-    pub fn set_sync_on_write(&mut self, enabled: bool) {
-        self.sync_on_write = enabled;
+    /// [`Database::sync`] to flush them explicitly. Takes effect for the
+    /// commits that start after it.
+    pub fn set_sync_on_write(&self, enabled: bool) {
+        self.sync_on_write.store(enabled, Ordering::Relaxed);
     }
 
     /// Flushes all written data to stable storage.
     pub fn sync(&self) -> Result<()> {
-        self.file.sync_data()?;
+        let files = Arc::clone(&self.read_state().files);
+        files.flush.sync_data()?;
         Ok(())
     }
 
-    /// Appends one frame with a single write, makes it durable, and returns
-    /// the file offset it starts at. If the write fails the file is cut back
-    /// so a half-written frame never sits in the middle of the log.
-    fn append(&mut self, frame: &[u8]) -> Result<u64> {
-        let start = self.file.seek(SeekFrom::End(0))?;
-        let written = self.file.write_all(frame).and_then(|()| {
-            if self.sync_on_write {
-                self.file.sync_data()
-            } else {
-                Ok(())
-            }
-        });
-        if let Err(e) = written {
-            let _ = self.file.set_len(start);
-            return Err(e.into());
+    /// Appends one frame with a single write at the end of the file, makes it
+    /// durable, and returns the offset it starts at. The write is positional
+    /// and never depends on the cursor. If it fails, or this thread panics
+    /// before it is finished, the file is cut back so a half-written frame
+    /// never sits in the middle of the log.
+    fn append(&self, writer: &mut Writer, frame: &[u8]) -> Result<u64> {
+        let start = writer.end;
+        let mut cut = CutBack {
+            file: &writer.files.data,
+            to: start,
+            armed: true,
+        };
+        write_all_at(&writer.files.data, frame, start)?;
+        #[cfg(test)]
+        self.run_before_sync_hook();
+        if self.sync_on_write.load(Ordering::Relaxed) {
+            writer.files.flush.sync_data()?;
         }
+        cut.armed = false;
+        writer.end = start + frame.len() as u64;
         Ok(start)
+    }
+
+    #[cfg(test)]
+    fn run_before_sync_hook(&self) {
+        let hook = self
+            .hooks
+            .before_sync
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// Validates one operation against the database and the operations before
@@ -500,6 +541,7 @@ impl Database {
     /// is only kept up to date when the batch has more than one operation.
     fn stage(
         &self,
+        state: &State,
         op: BatchOp,
         frame: &mut FrameBuilder,
         changes: &mut Vec<Change>,
@@ -508,7 +550,7 @@ impl Database {
     ) -> Result<()> {
         let exists = |id: &str, seen: &HashMap<String, bool>| match seen.get(id) {
             Some(&exists) => exists,
-            None => self.index.contains_key(id),
+            None => state.index.contains_key(id),
         };
         match op {
             BatchOp::Insert { id, doc } => {
@@ -555,48 +597,68 @@ impl Database {
         Ok(())
     }
 
-    /// The one write path. Validates every operation first, writes them as a
-    /// single frame, and only then changes the index.
-    fn commit_ops(&mut self, ops: Vec<BatchOp>) -> std::result::Result<(), CommitError> {
+    /// The one write path. Takes the writer mutex, validates every operation,
+    /// writes them as a single frame, and only after the frame is durable
+    /// changes the index, all of it under one hold of the write lock.
+    fn commit_ops(&self, ops: Vec<BatchOp>) -> std::result::Result<(), CommitError> {
         if ops.is_empty() {
             return Ok(());
         }
+        let mut writer = self.lock_writer();
+        self.commit_locked(&mut writer, ops)
+    }
+
+    /// `commit_ops` for a caller that already holds the writer mutex.
+    fn commit_locked(
+        &self,
+        writer: &mut Writer,
+        ops: Vec<BatchOp>,
+    ) -> std::result::Result<(), CommitError> {
         let track = ops.len() > 1;
         let mut seen = HashMap::new();
         let mut frame = FrameBuilder::new();
         let mut changes = Vec::with_capacity(ops.len());
-        for (index, op) in ops.into_iter().enumerate() {
-            let operation = op.name();
-            self.stage(op, &mut frame, &mut changes, &mut seen, track)
-                .map_err(|source| CommitError::Operation {
-                    index,
-                    operation,
-                    source,
-                })?;
-        }
-
-        let start = self.append(&frame.finish()).map_err(CommitError::Write)?;
-        for change in changes {
-            match change.put {
-                Some((offset, size)) => {
-                    self.index.insert(
-                        change.key,
-                        IndexEntry {
-                            offset: start + offset as u64,
-                            size,
-                        },
-                    );
-                }
-                None => {
-                    self.index.remove(&change.key);
-                }
+        {
+            // Nobody else can change the index while this thread holds the
+            // writer mutex, so a shared lock is all validation needs, and it
+            // never makes a reader wait.
+            let state = self.read_state();
+            for (index, op) in ops.into_iter().enumerate() {
+                let operation = op.name();
+                self.stage(&state, op, &mut frame, &mut changes, &mut seen, track)
+                    .map_err(|source| CommitError::Operation {
+                        index,
+                        operation,
+                        source,
+                    })?;
             }
         }
+
+        let start = self
+            .append(writer, &frame.finish())
+            .map_err(CommitError::Write)?;
+
+        // The frame is durable; make it visible, all of it at once.
+        let mut state = self.write_state();
+        for change in changes {
+            match change.put {
+                Some((offset, size)) => state.put(
+                    change.key,
+                    IndexEntry {
+                        offset: start + offset as u64,
+                        size,
+                    },
+                ),
+                None => state.remove(&change.key),
+            }
+        }
+        state.len = writer.end;
         Ok(())
     }
 
     /// Commits a batch of inserts, updates and deletes as one frame: after a
-    /// crash either all of its operations are in the database or none.
+    /// crash either all of its operations are in the database or none, and a
+    /// concurrent reader sees either all of them or none.
     ///
     /// The whole batch is validated first, against the database and the
     /// batch's own earlier operations. If any operation is invalid the error
@@ -609,7 +671,7 @@ impl Database {
     ///
     /// # fn main() -> segmentum_core::Result<()> {
     /// # let dir = tempfile::tempdir().unwrap();
-    /// let mut db = Database::open(dir.path().join("shop.sdb"))?;
+    /// let db = Database::open(dir.path().join("shop.sdb"))?;
     ///
     /// let mut batch = WriteBatch::new();
     /// let bolt = batch.insert(doc! { "item": "bolt", "stock": 100 })?;
@@ -624,12 +686,12 @@ impl Database {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn commit(&mut self, batch: WriteBatch) -> Result<()> {
+    pub fn commit(&self, batch: WriteBatch) -> Result<()> {
         self.commit_ops(batch.ops).map_err(CommitError::into_batch)
     }
 
     /// Inserts a new document. If `_id` is missing, generates an ObjectId and returns its hex string.
-    pub fn insert(&mut self, doc: Document) -> Result<String> {
+    pub fn insert(&self, doc: Document) -> Result<String> {
         let mut batch = WriteBatch::new();
         let id = batch.insert(doc)?;
         self.commit_ops(batch.ops)
@@ -639,7 +701,7 @@ impl Database {
     }
 
     /// Updates an existing document (append-only). The provided document must have the same `_id`.
-    pub fn update(&mut self, doc: Document) -> Result<()> {
+    pub fn update(&self, doc: Document) -> Result<()> {
         let mut batch = WriteBatch::new();
         batch.update(doc);
         self.commit_ops(batch.ops).map_err(CommitError::into_single)
@@ -647,28 +709,27 @@ impl Database {
 
     /// Finds a document by `_id`. The record's checksum is verified on every
     /// read, so damaged data is reported instead of returned.
-    pub fn find(&mut self, id: &str) -> Result<Option<Document>> {
-        let Some(entry) = self.index.get(id) else {
-            return Ok(None);
-        };
-        let mut buf = vec![0u8; put_op_len(id.len(), entry.size as usize)];
-        self.file.seek(SeekFrom::Start(entry.offset))?;
-        self.file.read_exact(&mut buf)?;
-        let doc = check_put_op(&buf, id, entry.size as usize).map_err(|reason| {
-            DbError::CorruptedData {
-                offset: entry.offset,
-                reason: format!("{reason} (document '{id}')"),
+    ///
+    /// The index is consulted under the read lock and the bytes are read after
+    /// it is released, so a lookup never waits for a commit's fsync.
+    pub fn find(&self, id: &str) -> Result<Option<Document>> {
+        let (files, entry) = {
+            let state = self.read_state();
+            match state.index.get(id) {
+                Some(entry) => (Arc::clone(&state.files), *entry),
+                None => return Ok(None),
             }
-        })?;
-        Ok(Some(Document::from_reader(doc)?))
+        };
+        read_document(&files.data, id, entry).map(Some)
     }
 
     /// Deletes a document by `_id`. Physical bytes remain until compaction.
-    pub fn delete(&mut self, id: &str) -> Result<bool> {
-        if !self.index.contains_key(id) {
+    pub fn delete(&self, id: &str) -> Result<bool> {
+        let mut writer = self.lock_writer();
+        if !self.read_state().index.contains_key(id) {
             return Ok(false);
         }
-        self.commit_ops(vec![BatchOp::Delete(id.to_string())])
+        self.commit_locked(&mut writer, vec![BatchOp::Delete(id.to_string())])
             .map_err(CommitError::into_single)?;
         log::info!("Deleted doc with id {}", id);
         Ok(true)
@@ -676,13 +737,15 @@ impl Database {
 
     /// Returns the total count of documents in the database.
     pub fn count(&self) -> usize {
-        self.index.len()
+        self.read_state().index.len()
     }
 
     /// Returns database statistics including fragmentation info.
-    pub fn info(&mut self) -> Result<DbInfo> {
-        let file_size = self.file.metadata()?.len();
-        let doc_count = self.index.len();
+    pub fn info(&self) -> Result<DbInfo> {
+        let (file_size, doc_count, live_bytes) = {
+            let state = self.read_state();
+            (state.len, state.index.len(), state.live_bytes)
+        };
 
         // Estimated size after compaction: the header, the live documents
         // (key, length, checksum and BSON each) and the framing of the
@@ -690,13 +753,8 @@ impl Database {
         // because of the byte limit (large documents) adds FRAME_OVERHEAD
         // bytes that this estimate leaves out.
         let frames = doc_count.div_ceil(COMPACT_BATCH_OPS);
-        let estimated_size: u64 = HEADER_SIZE as u64
-            + (frames * FRAME_OVERHEAD) as u64
-            + self
-                .index
-                .iter()
-                .map(|(id, entry)| put_op_len(id.len(), entry.size as usize) as u64)
-                .sum::<u64>();
+        let estimated_size: u64 =
+            HEADER_SIZE as u64 + (frames * FRAME_OVERHEAD) as u64 + live_bytes;
 
         // Calculate fragmentation percentage
         let fragmentation = if file_size > 0 {
@@ -714,15 +772,15 @@ impl Database {
         })
     }
 
-    /// Lists all document IDs in the database.
+    /// Lists all document IDs in the database, sorted.
     pub fn list(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.index.keys().cloned().collect();
+        let mut ids: Vec<String> = self.read_state().index.keys().cloned().collect();
         ids.sort();
         ids
     }
 
     /// Returns all documents in the database.
-    pub fn get_all_documents(&mut self) -> Result<Vec<Document>> {
+    pub fn get_all_documents(&self) -> Result<Vec<Document>> {
         let mut docs = Vec::new();
         let ids = self.list();
 
@@ -735,15 +793,21 @@ impl Database {
         Ok(docs)
     }
 
-    /// Walks the whole file and checks the header and every checksum, without
-    /// changing anything. A problem is reported in the result, not as an
-    /// error; `Err` means the file could not be read.
+    /// Walks the committed part of the file and checks the header and every
+    /// checksum, without changing anything. A problem is reported in the
+    /// result, not as an error; `Err` means the file could not be read.
     ///
     /// Damage is classified by the rule `open` applies: bad data with nothing
     /// valid behind it is a torn tail, bad data followed by a valid frame is
-    /// corruption of committed data. Checking stops at the first problem.
-    pub fn verify(&mut self) -> Result<VerifyReport> {
-        verify_handle(&self.file)
+    /// corruption of committed data. Checking stops at the first problem. It
+    /// does not block readers or writers: commits that finish while it runs
+    /// are not part of what it checks.
+    pub fn verify(&self) -> Result<VerifyReport> {
+        let (files, len) = {
+            let state = self.read_state();
+            (Arc::clone(&state.files), state.len)
+        };
+        verify_handle(&files.data, len)
     }
 
     /// Verifies the database file at `path` the way [`Database::verify`]
@@ -760,114 +824,58 @@ impl Database {
             ),
             TryLockError::Error(e) => e,
         })?;
-        verify_handle(&file)
+        let len = file.metadata()?.len();
+        verify_handle(&file, len)
     }
 
     /// Runs compaction: copies only live records into a new file and atomically replaces the old one.
-    pub fn compact(&mut self) -> Result<()> {
+    ///
+    /// Takes the writer mutex, so writes wait for it, but readers do not: the
+    /// new file is built while they read the old one, and they only wait for
+    /// the pointer swap at the end. Readers that already hold a snapshot (a
+    /// scan, say) keep reading the old file through their own handle.
+    pub fn compact(&self) -> Result<()> {
         log::info!("Starting compaction...");
+        let mut writer = self.lock_writer();
         // Create temp file path next to the database file
         let mut compact_path = self.path.clone();
-        let compact_name = format!(
-            "{}.compact",
-            self.path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("database.sdb")
-        );
+        let mut compact_name = self.path.file_name().unwrap_or_default().to_os_string();
+        compact_name.push(".compact");
         compact_path.set_file_name(compact_name);
 
-        let swapped = self.write_compacted(&compact_path).and_then(|built| {
-            rename(&compact_path, &self.path)?;
-            sync_parent_dir(&self.path)?;
-            Ok(built)
-        });
-        let (new_file, new_index) = match swapped {
+        let built = {
+            // The writer mutex keeps the index from changing, so a shared
+            // lock for the whole build is enough.
+            let state = self.read_state();
+            write_compacted(&state, &compact_path)
+        };
+        let (new_files, new_index, new_len) = match built {
             Ok(built) => built,
             Err(e) => {
                 let _ = remove_file(&compact_path);
                 return Err(e);
             }
         };
+        if let Err(e) = rename(&compact_path, &self.path) {
+            let _ = remove_file(&compact_path);
+            return Err(e.into());
+        }
 
-        self.file = new_file;
-        self.index = new_index;
+        // The new file is the database from here on. Swap the pointers in one
+        // short hold of the write lock; what is slow (the copy, the renames
+        // and the directory fsync) happens outside it.
+        {
+            let mut state = self.write_state();
+            *state = State::new(new_index, Arc::clone(&new_files), new_len);
+        }
+        writer.files = new_files;
+        writer.end = new_len;
+        // The rename has to survive a crash too. If this fails the swap has
+        // already happened, so the database is consistent; only the
+        // durability of the rename is in doubt, and the caller is told.
+        sync_parent_dir(&self.path)?;
         log::info!("Compaction finished.");
         Ok(())
-    }
-
-    /// Writes a complete, synced and locked copy of the live documents to
-    /// `compact_path` and returns it with its index. The database file itself
-    /// is not touched, so a failure or a crash at any point leaves it intact.
-    fn write_compacted(&self, compact_path: &Path) -> Result<(File, Index)> {
-        let new_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .read(true)
-            .truncate(true)
-            .open(compact_path)?;
-
-        // Copy live records in file order so the source is read sequentially.
-        let mut live: Vec<(&String, &IndexEntry)> = self.index.iter().collect();
-        live.sort_unstable_by_key(|(_, entry)| entry.offset);
-
-        let mut src = BufReader::with_capacity(COMPACT_BUF, &self.file);
-        src.seek(SeekFrom::Start(0))?;
-        let mut src_pos = 0u64;
-        let mut out = BufWriter::with_capacity(COMPACT_BUF, &new_file);
-        out.write_all(&encode_header())?;
-        let mut out_pos = HEADER_SIZE as u64;
-        let mut new_index: Index = Index::new();
-
-        let mut op = Vec::new();
-        let mut frame = FrameBuilder::new();
-        // Documents of the frame being built: key, offset in the frame, size.
-        let mut pending: Vec<(&String, usize, u32)> = Vec::new();
-        for (id, entry) in live {
-            let op_len = put_op_len(id.len(), entry.size as usize);
-            src.seek_relative(entry.offset as i64 - src_pos as i64)?;
-            op.resize(op_len, 0);
-            src.read_exact(&mut op)?;
-            src_pos = entry.offset + op_len as u64;
-            // Never copy a record that does not verify: re-framing it would
-            // give damaged data a fresh, valid checksum.
-            check_put_op(&op, id, entry.size as usize).map_err(|reason| {
-                DbError::CorruptedData {
-                    offset: entry.offset,
-                    reason: format!(
-                        "{reason} (document '{id}'); compaction stopped and the database file was not changed"
-                    ),
-                }
-            })?;
-
-            let full = frame.operation_count() >= COMPACT_BATCH_OPS
-                || (frame.operation_count() > 0
-                    && frame.payload_len() + op_len > COMPACT_BATCH_BYTES);
-            if full {
-                let full_frame = std::mem::replace(&mut frame, FrameBuilder::new());
-                write_frame(
-                    full_frame,
-                    &mut pending,
-                    &mut out,
-                    &mut new_index,
-                    &mut out_pos,
-                )?;
-            }
-            let offset = frame.push_encoded(&op)?;
-            pending.push((id, offset, entry.size));
-        }
-        if frame.operation_count() > 0 {
-            write_frame(frame, &mut pending, &mut out, &mut new_index, &mut out_pos)?;
-        }
-        out.flush()?;
-        drop(out);
-        drop(src);
-
-        // The new file's contents must be on disk before the rename makes it
-        // the database, and the rename itself must survive a crash.
-        new_file.sync_all()?;
-        new_file.lock()?;
-        Ok((new_file, new_index))
     }
 
     /// Validates document ID against constraints.
@@ -904,10 +912,210 @@ impl Database {
     }
 }
 
-/// Walks the file behind `file` and builds a [`VerifyReport`].
-fn verify_handle(file: &File) -> Result<VerifyReport> {
-    let mut file = file;
+/// Reads and verifies the document `entry` points to.
+fn read_document(file: &File, id: &str, entry: IndexEntry) -> Result<Document> {
+    let mut buf = vec![0u8; put_op_len(id.len(), entry.size as usize)];
+    read_exact_at(file, &mut buf, entry.offset)?;
+    let doc =
+        check_put_op(&buf, id, entry.size as usize).map_err(|reason| DbError::CorruptedData {
+            offset: entry.offset,
+            reason: format!("{reason} (document '{id}')"),
+        })?;
+    Ok(Document::from_reader(doc)?)
+}
+
+/// Checks the header and rebuilds the index by walking the frames, and returns
+/// it with the length of the file. An empty file becomes a new database.
+///
+/// A frame is applied only if its trailer checksum and every operation
+/// checksum verify. At the first frame that does not, the rest of the file
+/// is searched for a valid frame. If there is one, committed data would be
+/// lost by cutting the file, so open fails with a corruption error that
+/// names the offset. Otherwise nothing valid follows: the bad frame is a
+/// write a crash cut short, and the file is truncated to the last good
+/// frame so new frames never land behind garbage, after the bytes have been
+/// saved to the sidecar.
+fn recover(file: &File, path: &Path) -> Result<(Index, u64, Option<Recovery>)> {
     let file_len = file.metadata()?.len();
+    if file_len == 0 {
+        write_header(file, path)?;
+        return Ok((Index::new(), HEADER_SIZE as u64, None));
+    }
+
+    let mut header = [0u8; HEADER_SIZE];
+    if file_len < HEADER_SIZE as u64 {
+        let short = &mut header[..file_len as usize];
+        read_exact_at(file, short, 0)?;
+        if is_partial_header(short) {
+            // Creation was interrupted before the header was complete; no
+            // frame can have been written yet.
+            log::warn!("Rewriting an incomplete header ({file_len} bytes).");
+            write_header(file, path)?;
+            return Ok((Index::new(), HEADER_SIZE as u64, None));
+        }
+        return Err(DbError::NotADatabase);
+    }
+    read_exact_at(file, &mut header, 0)?;
+    check_header(&header)?;
+
+    let mut index = Index::new();
+    let walk = walk_frames(file, file_len, |pos, frame| {
+        for op in frame.ops() {
+            match op.kind {
+                OpKind::Put => {
+                    index.insert(
+                        op.key.to_string(),
+                        IndexEntry {
+                            offset: pos + op.offset as u64,
+                            size: op.value.len() as u32,
+                        },
+                    );
+                }
+                OpKind::Delete => {
+                    index.remove(op.key);
+                }
+            }
+        }
+    })?;
+
+    let mut recovery = None;
+    let mut len = file_len;
+    if let Some(reason) = walk.failure {
+        if let Some(next) = find_frame_after(file, walk.valid_end + 1, file_len)? {
+            return Err(DbError::CorruptedData {
+                offset: walk.valid_end,
+                reason: format!(
+                    "{reason}; a valid frame follows at offset {next}, so this is damage in the middle of the file and not a torn write"
+                ),
+            });
+        }
+        log::warn!(
+            "Cutting {} bytes that do not verify off the end of the log (offset {}): {}.",
+            file_len - walk.valid_end,
+            walk.valid_end,
+            reason
+        );
+        recovery = Some(cut_tail(file, path, walk.valid_end, file_len)?);
+        len = walk.valid_end;
+    }
+    log::info!("Index rebuild finished. {} entries loaded.", index.len());
+    Ok((index, len, recovery))
+}
+
+/// Removes the bytes from `offset` to the end of the file. They are saved to
+/// the sidecar file first, unless they are all zero, and nothing is cut if
+/// saving fails.
+fn cut_tail(file: &File, path: &Path, offset: u64, file_len: u64) -> Result<Recovery> {
+    let all_zero = range_is_zero(file, offset, file_len)?;
+    let sidecar = if all_zero {
+        None
+    } else {
+        let target = sidecar_path(path);
+        save_range(file, offset, file_len, &target)?;
+        Some(target)
+    };
+    file.set_len(offset)?;
+    file.sync_all()?;
+    Ok(Recovery {
+        offset,
+        bytes_cut: file_len - offset,
+        all_zero,
+        sidecar,
+    })
+}
+
+/// Writes the header of a new database into an empty (or header-less) file.
+fn write_header(file: &File, path: &Path) -> Result<()> {
+    file.set_len(0)?;
+    write_all_at(file, &encode_header(), 0)?;
+    file.sync_all()?;
+    sync_parent_dir(path)?;
+    Ok(())
+}
+
+/// Writes a complete, synced and locked copy of the live documents to
+/// `compact_path` and returns it with its index and length. The database file
+/// itself is not touched, so a failure or a crash at any point leaves it
+/// intact.
+fn write_compacted(state: &State, compact_path: &Path) -> Result<(Arc<Files>, Index, u64)> {
+    let new_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .read(true)
+        .truncate(true)
+        .open(compact_path)?;
+
+    // Copy live records in file order so the source is read sequentially.
+    let mut live: Vec<(&String, &IndexEntry)> = state.index.iter().collect();
+    live.sort_unstable_by_key(|(_, entry)| entry.offset);
+
+    let mut src = BufReader::with_capacity(COMPACT_BUF, At::new(&state.files.data, 0));
+    let mut src_pos = 0u64;
+    let mut out = BufWriter::with_capacity(COMPACT_BUF, &new_file);
+    out.write_all(&encode_header())?;
+    let mut out_pos = HEADER_SIZE as u64;
+    let mut new_index: Index = Index::new();
+
+    let mut op = Vec::new();
+    let mut frame = FrameBuilder::new();
+    // Documents of the frame being built: key, offset in the frame, size.
+    let mut pending: Vec<(&String, usize, u32)> = Vec::new();
+    for (id, entry) in live {
+        let op_len = put_op_len(id.len(), entry.size as usize);
+        src.seek_relative(entry.offset as i64 - src_pos as i64)?;
+        op.resize(op_len, 0);
+        src.read_exact(&mut op)?;
+        src_pos = entry.offset + op_len as u64;
+        // Never copy a record that does not verify: re-framing it would
+        // give damaged data a fresh, valid checksum.
+        check_put_op(&op, id, entry.size as usize).map_err(|reason| {
+            DbError::CorruptedData {
+                offset: entry.offset,
+                reason: format!(
+                    "{reason} (document '{id}'); compaction stopped and the database file was not changed"
+                ),
+            }
+        })?;
+
+        let full = frame.operation_count() >= COMPACT_BATCH_OPS
+            || (frame.operation_count() > 0 && frame.payload_len() + op_len > COMPACT_BATCH_BYTES);
+        if full {
+            let full_frame = std::mem::replace(&mut frame, FrameBuilder::new());
+            write_frame(
+                full_frame,
+                &mut pending,
+                &mut out,
+                &mut new_index,
+                &mut out_pos,
+            )?;
+        }
+        let offset = frame.push_encoded(&op)?;
+        pending.push((id, offset, entry.size));
+    }
+    if frame.operation_count() > 0 {
+        write_frame(frame, &mut pending, &mut out, &mut new_index, &mut out_pos)?;
+    }
+    out.flush()?;
+    drop(out);
+    drop(src);
+
+    // The new file's contents must be on disk before the rename makes it
+    // the database.
+    new_file.sync_all()?;
+    new_file.lock()?;
+    let flush = OpenOptions::new().write(true).open(compact_path)?;
+    Ok((
+        Arc::new(Files {
+            data: new_file,
+            flush,
+        }),
+        new_index,
+        out_pos,
+    ))
+}
+
+/// Walks the file behind `file`, up to `file_len`, and builds a [`VerifyReport`].
+fn verify_handle(file: &File, file_len: u64) -> Result<VerifyReport> {
     let mut report = VerifyReport {
         format_version: 0,
         file_size_bytes: file_len,
@@ -929,8 +1137,7 @@ fn verify_handle(file: &File) -> Result<VerifyReport> {
         return Ok(report);
     }
     let mut header = [0u8; HEADER_SIZE];
-    file.seek(SeekFrom::Start(0))?;
-    file.read_exact(&mut header)?;
+    read_exact_at(file, &mut header, 0)?;
     if let Err(e) = check_header(&header) {
         report.problem = Some(header_problem(e.to_string()));
         return Ok(report);
@@ -1001,6 +1208,9 @@ fn serialize(doc: &Document) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
+mod concurrency_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use bson::doc;
@@ -1013,7 +1223,7 @@ mod tests {
         let db_path = dir.path().join("testdb.sdb");
 
         // Create and insert documents
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
         let id1 = db.insert(doc! { "name": "Alice" })?;
         let id2 = db.insert(doc! { "_id": "custom-2", "name": "Bob" })?;
 
@@ -1038,7 +1248,7 @@ mod tests {
 
         // Reopen and ensure index rebuild works
         drop(db);
-        let mut db2 = Database::open(&db_path)?;
+        let db2 = Database::open(&db_path)?;
         assert!(db2.find(&id1)?.is_some());
         assert!(db2.find(&id2)?.is_none());
 
@@ -1049,7 +1259,7 @@ mod tests {
     fn test_insert_duplicate_id_fails() -> Result<()> {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test_dup.sdb");
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
 
         db.insert(doc! { "_id": "duplicate", "value": 1 })?;
         let result = db.insert(doc! { "_id": "duplicate", "value": 2 });
@@ -1067,7 +1277,7 @@ mod tests {
     fn test_find_nonexistent_returns_none() -> Result<()> {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test_find.sdb");
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
 
         let result = db.find("nonexistent-id")?;
         assert_eq!(result, None);
@@ -1079,7 +1289,7 @@ mod tests {
     fn test_update_nonexistent_fails() -> Result<()> {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test_update.sdb");
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
 
         let result = db.update(doc! { "_id": "does-not-exist", "value": 42 });
 
@@ -1096,7 +1306,7 @@ mod tests {
     fn test_delete_nonexistent_returns_false() -> Result<()> {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test_delete.sdb");
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
 
         let result = db.delete("nonexistent")?;
         assert!(!result);
@@ -1108,7 +1318,7 @@ mod tests {
     fn test_compact_empty_database() -> Result<()> {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test_compact_empty.sdb");
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
 
         db.compact()?;
         assert_eq!(db.count(), 0);
@@ -1124,7 +1334,7 @@ mod tests {
     fn test_compact_all_deleted() -> Result<()> {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test_compact_all_del.sdb");
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
 
         let id1 = db.insert(doc! { "value": 1 })?;
         let id2 = db.insert(doc! { "value": 2 })?;
@@ -1152,7 +1362,7 @@ mod tests {
     fn test_large_document_insert() -> Result<()> {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test_large.sdb");
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
 
         // Create a large document with 1000 fields
         let mut large_doc = doc! { "_id": "large-doc" };
@@ -1173,7 +1383,7 @@ mod tests {
     fn test_many_documents_performance() -> Result<()> {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test_many.sdb");
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
 
         // Insert 100 documents
         let mut ids = Vec::new();
@@ -1213,7 +1423,7 @@ mod tests {
     fn test_info_fragmentation_calculation() -> Result<()> {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test_frag.sdb");
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
 
         // Fresh database should have 0% fragmentation
         let info = db.info()?;
@@ -1248,7 +1458,7 @@ mod tests {
     fn test_list_documents() -> Result<()> {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test_list.sdb");
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
 
         // Empty database
         let list = db.list();
@@ -1271,7 +1481,7 @@ mod tests {
     fn test_update_changes_document() -> Result<()> {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test_update_doc.sdb");
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
 
         let id = db.insert(doc! { "_id": "test", "name": "Alice", "age": 30 })?;
 
@@ -1296,7 +1506,7 @@ mod tests {
 
         let mut ids = Vec::new();
         {
-            let mut db = Database::open(&db_path)?;
+            let db = Database::open(&db_path)?;
             for i in 0..10 {
                 let id = db.insert(doc! { "value": i })?;
                 ids.push(id);
@@ -1306,7 +1516,7 @@ mod tests {
 
         // Reopen and verify index is rebuilt correctly
         {
-            let mut db = Database::open(&db_path)?;
+            let db = Database::open(&db_path)?;
             assert_eq!(db.count(), 10);
 
             for id in &ids {
@@ -1321,7 +1531,7 @@ mod tests {
     fn test_multiple_updates_same_document() -> Result<()> {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test_multi_update.sdb");
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
 
         db.insert(doc! { "_id": "doc", "counter": 0 })?;
 
@@ -1343,7 +1553,7 @@ mod tests {
     fn test_insert_without_id_generates_objectid() -> Result<()> {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test_gen_id.sdb");
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
 
         let id = db.insert(doc! { "name": "test" })?;
 
@@ -1360,7 +1570,7 @@ mod tests {
     fn test_count_accuracy() -> Result<()> {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test_count.sdb");
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
 
         assert_eq!(db.count(), 0);
 
@@ -1386,7 +1596,7 @@ mod tests {
     fn test_special_characters_in_id() -> Result<()> {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test_special.sdb");
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
 
         let special_ids = vec![
             "id-with-dashes",
@@ -1414,7 +1624,7 @@ mod tests {
     fn test_empty_id_validation() -> Result<()> {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test_empty_id.sdb");
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
 
         let result = db.insert(doc! { "_id": "", "value": 1 });
         assert!(result.is_err());
@@ -1430,7 +1640,7 @@ mod tests {
     fn test_id_too_long_validation() -> Result<()> {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test_long_id.sdb");
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
 
         let long_id = "x".repeat(300);
         let result = db.insert(doc! { "_id": &long_id, "value": 1 });
@@ -1451,7 +1661,7 @@ mod tests {
     fn test_document_size_validation() -> Result<()> {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test_size.sdb");
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
 
         // Create a document that's too large (> 16MB)
         let huge_string = "x".repeat(17 * 1024 * 1024); // 17MB
@@ -1473,7 +1683,7 @@ mod tests {
     fn test_valid_id_lengths() -> Result<()> {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test_valid_ids.sdb");
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
 
         // Test boundary cases
         let id_255 = "x".repeat(255);
@@ -1494,7 +1704,7 @@ mod tests {
     fn test_update_validates_id() -> Result<()> {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test_update_val.sdb");
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
 
         db.insert(doc! { "_id": "valid", "value": 1 })?;
 
@@ -1510,7 +1720,7 @@ mod tests {
     fn test_update_validates_document_size() -> Result<()> {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("test_update_size.sdb");
-        let mut db = Database::open(&db_path)?;
+        let db = Database::open(&db_path)?;
 
         db.insert(doc! { "_id": "doc", "value": 1 })?;
 

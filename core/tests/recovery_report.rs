@@ -16,7 +16,7 @@ fn sidecar_of(path: &Path) -> PathBuf {
 
 /// A database with two committed documents; returns the file length.
 fn committed(path: &Path) -> u64 {
-    let mut db = Database::open(path).unwrap();
+    let db = Database::open(path).unwrap();
     db.insert(doc! { "_id": "a", "v": 1 }).unwrap();
     db.insert(doc! { "_id": "b", "v": 2 }).unwrap();
     drop(db);

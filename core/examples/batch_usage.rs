@@ -2,7 +2,7 @@ use bson::doc;
 use segmentum_core::{Database, Result, WriteBatch};
 
 fn main() -> Result<()> {
-    let mut db = Database::open("mydata.sdb")?;
+    let db = Database::open("mydata.sdb")?;
 
     // Two inserts that are written, and survive a crash, together.
     let mut batch = WriteBatch::new();

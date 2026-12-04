@@ -21,12 +21,12 @@ fn delete_survives_reopen_without_compaction() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
     {
-        let mut db = Database::open(&path).unwrap();
+        let db = Database::open(&path).unwrap();
         db.insert(doc! { "_id": "gone", "v": 1 }).unwrap();
         db.insert(doc! { "_id": "stays", "v": 2 }).unwrap();
         assert!(db.delete("gone").unwrap());
     }
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     assert!(db.find("gone").unwrap().is_none());
     assert_eq!(db.list(), vec!["stays".to_string()]);
 }
@@ -36,12 +36,12 @@ fn delete_then_reinsert_survives_reopen() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
     {
-        let mut db = Database::open(&path).unwrap();
+        let db = Database::open(&path).unwrap();
         db.insert(doc! { "_id": "x", "v": 1 }).unwrap();
         db.delete("x").unwrap();
         db.insert(doc! { "_id": "x", "v": 2 }).unwrap();
     }
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     assert_eq!(db.find("x").unwrap().unwrap().get_i32("v").unwrap(), 2);
 }
 
@@ -95,7 +95,7 @@ fn stale_compact_file_from_a_crashed_compaction_is_harmless() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
     {
-        let mut db = Database::open(&path).unwrap();
+        let db = Database::open(&path).unwrap();
         db.insert(doc! { "_id": "a", "v": 1 }).unwrap();
         db.insert(doc! { "_id": "b", "v": 2 }).unwrap();
         db.delete("b").unwrap();
@@ -103,7 +103,7 @@ fn stale_compact_file_from_a_crashed_compaction_is_harmless() {
     // Leftover from a compaction that died before the rename.
     fs::write(dir.path().join("db.sdb.compact"), b"\x05\x00\x00\x00junk").unwrap();
 
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     assert_eq!(db.list(), vec!["a".to_string()]);
     db.compact().unwrap();
     drop(db);

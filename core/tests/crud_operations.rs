@@ -8,7 +8,7 @@ use tempfile::tempdir;
 fn test_create_and_read() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("crud.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // Create with custom ID
     let id = db
@@ -26,7 +26,7 @@ fn test_create_and_read() {
 fn test_update_document() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("update.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     let id = db
         .insert(doc! { "_id": "test", "name": "Alice", "age": 30 })
@@ -49,7 +49,7 @@ fn test_update_document() {
 fn test_delete_document() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("delete.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     let id = db.insert(doc! { "value": 42 }).unwrap();
     assert!(db.find(&id).unwrap().is_some());
@@ -63,7 +63,7 @@ fn test_delete_document() {
 fn test_multiple_updates_same_document() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("multi_update.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     db.insert(doc! { "_id": "doc", "counter": 0 }).unwrap();
 
@@ -83,7 +83,7 @@ fn test_multiple_updates_same_document() {
 fn test_insert_without_id_generates_objectid() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("gen_id.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     let id = db.insert(doc! { "name": "test" }).unwrap();
 

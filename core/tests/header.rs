@@ -55,7 +55,7 @@ fn zero_length_file_becomes_a_database() {
     let path = dir.path().join("db.sdb");
     fs::write(&path, b"").unwrap();
 
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     db.insert(doc! { "_id": "a", "v": 1 }).unwrap();
     drop(db);
 

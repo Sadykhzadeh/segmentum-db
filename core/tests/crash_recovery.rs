@@ -80,7 +80,7 @@ fn bad_frame_header_at_tail_is_discarded() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
     {
-        let mut db = Database::open(&path).unwrap();
+        let db = Database::open(&path).unwrap();
         db.insert(doc! { "_id": "keep", "v": 1 }).unwrap();
     }
     let good_len = fs::metadata(&path).unwrap().len();
@@ -92,7 +92,7 @@ fn bad_frame_header_at_tail_is_discarded() {
     bytes.extend_from_slice(&[1, 2, 3]);
     fs::write(&path, bytes).unwrap();
 
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     assert_eq!(db.list(), vec!["keep".to_string()]);
     assert_eq!(fs::metadata(&path).unwrap().len(), good_len);
     db.insert(doc! { "_id": "next" }).unwrap();
@@ -105,7 +105,7 @@ fn garbage_in_final_complete_frame_is_discarded() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
     {
-        let mut db = Database::open(&path).unwrap();
+        let db = Database::open(&path).unwrap();
         db.insert(doc! { "_id": "keep", "v": 1 }).unwrap();
     }
     let good_len = fs::metadata(&path).unwrap().len();
@@ -118,7 +118,7 @@ fn garbage_in_final_complete_frame_is_discarded() {
     bytes.extend_from_slice(&[0u8; 40 + 4]);
     fs::write(&path, bytes).unwrap();
 
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     assert_eq!(db.list(), vec!["keep".to_string()]);
     assert_eq!(fs::metadata(&path).unwrap().len(), good_len);
     db.insert(doc! { "_id": "next" }).unwrap();
@@ -131,7 +131,7 @@ fn corruption_in_the_middle_is_reported_not_dropped() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
     {
-        let mut db = Database::open(&path).unwrap();
+        let db = Database::open(&path).unwrap();
         db.insert(doc! { "_id": "first", "v": 1 }).unwrap();
         db.insert(doc! { "_id": "second", "v": 2 }).unwrap();
         db.insert(doc! { "_id": "third", "v": 3 }).unwrap();
@@ -160,7 +160,7 @@ fn zero_filled_tail_is_discarded() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
     {
-        let mut db = Database::open(&path).unwrap();
+        let db = Database::open(&path).unwrap();
         db.insert(doc! { "_id": "keep", "v": 1 }).unwrap();
     }
     let good_len = fs::metadata(&path).unwrap().len();
@@ -170,7 +170,7 @@ fn zero_filled_tail_is_discarded() {
     bytes.extend_from_slice(&[0u8; 4096]);
     fs::write(&path, bytes).unwrap();
 
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     assert_eq!(db.list(), vec!["keep".to_string()]);
     assert_eq!(fs::metadata(&path).unwrap().len(), good_len);
     db.insert(doc! { "_id": "next" }).unwrap();
@@ -183,7 +183,7 @@ fn unsynced_mode_still_persists_and_can_be_flushed_explicitly() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
     {
-        let mut db = Database::open(&path).unwrap();
+        let db = Database::open(&path).unwrap();
         db.set_sync_on_write(false);
         for i in 0..100 {
             db.insert(doc! { "_id": format!("d{i}"), "v": i }).unwrap();
@@ -197,7 +197,7 @@ fn unsynced_mode_still_persists_and_can_be_flushed_explicitly() {
 fn second_open_of_the_same_file_is_refused_while_the_first_is_alive() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
-    let mut first = Database::open(&path).unwrap();
+    let first = Database::open(&path).unwrap();
     first.insert(doc! { "_id": "a" }).unwrap();
 
     match Database::open(&path) {
@@ -214,7 +214,7 @@ fn second_open_of_the_same_file_is_refused_while_the_first_is_alive() {
 fn compaction_keeps_the_file_locked() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     db.insert(doc! { "_id": "a" }).unwrap();
     db.compact().unwrap();
     assert!(Database::open(&path).is_err());

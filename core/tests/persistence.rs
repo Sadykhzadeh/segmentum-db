@@ -11,7 +11,7 @@ fn test_database_lifecycle() {
 
     // Create database and insert documents
     {
-        let mut db = Database::open(&db_path).unwrap();
+        let db = Database::open(&db_path).unwrap();
 
         let id1 = db.insert(doc! { "name": "Alice", "age": 30 }).unwrap();
         let id2 = db.insert(doc! { "name": "Bob", "age": 25 }).unwrap();
@@ -43,14 +43,14 @@ fn test_reopen_database_multiple_times() {
 
     // First session: insert data
     {
-        let mut db = Database::open(&db_path).unwrap();
+        let db = Database::open(&db_path).unwrap();
         db.insert(doc! { "_id": "doc1", "session": 1 }).unwrap();
         db.insert(doc! { "_id": "doc2", "session": 1 }).unwrap();
     }
 
     // Second session: update and add more
     {
-        let mut db = Database::open(&db_path).unwrap();
+        let db = Database::open(&db_path).unwrap();
         assert_eq!(db.count(), 2);
         db.update(doc! { "_id": "doc1", "session": 2 }).unwrap();
         db.insert(doc! { "_id": "doc3", "session": 2 }).unwrap();
@@ -58,7 +58,7 @@ fn test_reopen_database_multiple_times() {
 
     // Third session: delete and compact
     {
-        let mut db = Database::open(&db_path).unwrap();
+        let db = Database::open(&db_path).unwrap();
         assert_eq!(db.count(), 3);
         db.delete("doc2").unwrap();
         assert_eq!(db.count(), 2);
@@ -68,7 +68,7 @@ fn test_reopen_database_multiple_times() {
 
     // Fourth session: verify final state persisted
     {
-        let mut db = Database::open(&db_path).unwrap();
+        let db = Database::open(&db_path).unwrap();
         assert_eq!(db.count(), 2);
 
         let doc1 = db.find("doc1").unwrap().unwrap();
@@ -86,7 +86,7 @@ fn test_rebuild_index_after_reopen() {
 
     let mut ids = Vec::new();
     {
-        let mut db = Database::open(&db_path).unwrap();
+        let db = Database::open(&db_path).unwrap();
         for i in 0..10 {
             let id = db.insert(doc! { "value": i }).unwrap();
             ids.push(id);
@@ -96,7 +96,7 @@ fn test_rebuild_index_after_reopen() {
 
     // Reopen and verify index is rebuilt correctly
     {
-        let mut db = Database::open(&db_path).unwrap();
+        let db = Database::open(&db_path).unwrap();
         assert_eq!(db.count(), 10);
 
         for id in &ids {
@@ -109,7 +109,7 @@ fn test_rebuild_index_after_reopen() {
 fn test_empty_database_operations() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("empty.sdb");
-    let mut db = Database::open(&db_path).unwrap();
+    let db = Database::open(&db_path).unwrap();
 
     // All operations on empty database should work correctly
     assert_eq!(db.count(), 0);

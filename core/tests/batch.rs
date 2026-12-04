@@ -62,7 +62,7 @@ fn inner(err: &DbError) -> &DbError {
 
 fn db_with_two_docs(dir: &Path) -> (Database, std::path::PathBuf) {
     let path = dir.join("db.sdb");
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     db.insert(doc! { "_id": "a", "v": 1 }).unwrap();
     db.insert(doc! { "_id": "b", "v": 2 }).unwrap();
     (db, path)
@@ -72,7 +72,7 @@ fn db_with_two_docs(dir: &Path) -> (Database, std::path::PathBuf) {
 fn a_batch_is_one_frame_and_single_calls_are_one_frame_each() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
 
     db.insert(doc! { "_id": "a" }).unwrap();
     db.update(doc! { "_id": "a", "v": 1 }).unwrap();
@@ -148,7 +148,7 @@ fn operations_apply_in_order_inside_one_batch() {
 fn insert_update_delete_of_one_id_in_one_batch_leaves_nothing() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
 
     let mut batch = WriteBatch::new();
     batch.insert(doc! { "_id": "t", "v": 1 }).unwrap();
@@ -163,7 +163,7 @@ fn insert_update_delete_of_one_id_in_one_batch_leaves_nothing() {
 #[test]
 fn empty_batch_writes_nothing() {
     let dir = tempdir().unwrap();
-    let (mut db, path) = db_with_two_docs(dir.path());
+    let (db, path) = db_with_two_docs(dir.path());
     let len = file_len(&path);
     let frames = db.verify().unwrap().frames;
 
@@ -180,7 +180,7 @@ fn empty_batch_writes_nothing() {
 fn generated_ids_are_returned_and_stored() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
 
     let mut batch = WriteBatch::new();
     let id1 = batch.insert(doc! { "name": "one" }).unwrap();
@@ -329,7 +329,7 @@ fn invalid_documents_and_ids_reject_the_whole_batch() {
 #[test]
 fn single_operation_errors_are_not_wrapped() {
     let dir = tempdir().unwrap();
-    let (mut db, _path) = db_with_two_docs(dir.path());
+    let (db, _path) = db_with_two_docs(dir.path());
     assert!(matches!(
         db.insert(doc! { "_id": "a" }),
         Err(DbError::AlreadyExists(_))
@@ -368,7 +368,7 @@ fn four_documents_filling(payload: usize) -> Vec<Document> {
 fn batch_exactly_at_the_size_limit_is_committed() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     db.set_sync_on_write(false);
     let before = file_len(&path);
 
@@ -386,7 +386,7 @@ fn batch_exactly_at_the_size_limit_is_committed() {
     );
     drop(db);
 
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     assert_eq!(db.count(), 4);
     let report = db.verify().unwrap();
     assert!(report.is_clean());
@@ -442,7 +442,7 @@ fn batch_at_and_over_the_operation_limit() {
     db.commit(build(MAX_BATCH_OPERATIONS)).unwrap();
     assert_eq!(db.count(), MAX_BATCH_OPERATIONS);
     drop(db);
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     assert_eq!(db.count(), MAX_BATCH_OPERATIONS);
     assert_eq!(db.verify().unwrap().frames, 1);
 }
