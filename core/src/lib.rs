@@ -42,7 +42,7 @@ mod format;
 mod index;
 
 pub use batch::WriteBatch;
-pub use db::{Database, DbInfo, ProblemKind, Recovery, VerifyProblem, VerifyReport};
+pub use db::{Database, DbInfo, ProblemKind, Recovery, Scan, VerifyProblem, VerifyReport};
 pub use error::{DbError, Result};
 pub use format::{
     FORMAT_VERSION, HEADER_SIZE, MAX_FRAME_OPERATIONS as MAX_BATCH_OPERATIONS,

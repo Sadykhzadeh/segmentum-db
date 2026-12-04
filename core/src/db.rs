@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions, TryLockError, remove_file, rename};
 use std::io::{BufReader, BufWriter, Read, Write};
+use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -772,25 +773,132 @@ impl Database {
         })
     }
 
-    /// Lists all document IDs in the database, sorted.
+    /// Lists all document IDs in the database, in key order (bytewise).
+    /// Reads no documents. Same as [`Database::ids`].
     pub fn list(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.read_state().index.keys().cloned().collect();
-        ids.sort();
-        ids
+        self.ids()
     }
 
-    /// Returns all documents in the database.
+    /// Returns all documents in the database, in key order of their ids: the
+    /// documents of one consistent snapshot (see [`Database::scan_prefix`]).
     pub fn get_all_documents(&self) -> Result<Vec<Document>> {
-        let mut docs = Vec::new();
-        let ids = self.list();
+        self.scan_prefix("")
+            .map(|item| item.map(|(_, doc)| doc))
+            .collect()
+    }
 
-        for id in ids {
-            if let Some(doc) = self.find(&id)? {
-                docs.push(doc);
-            }
-        }
+    /// The ids of all documents, in key order (bytewise). No document is read
+    /// from disk. The ids are copied under one hold of the read lock, so they
+    /// are one consistent snapshot: a batch committed meanwhile is in all of
+    /// it or none.
+    pub fn ids(&self) -> Vec<String> {
+        self.read_state().index.keys().cloned().collect()
+    }
 
-        Ok(docs)
+    /// The ids that start with `prefix`, in key order. No document is read from
+    /// disk. An empty prefix gives every id; a prefix that nothing starts with
+    /// gives an empty vector.
+    pub fn ids_with_prefix(&self, prefix: &str) -> Vec<String> {
+        let state = self.read_state();
+        prefix_entries(&state.index, prefix)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// The number of documents whose id starts with `prefix`. Counts index
+    /// entries, reads nothing from disk, and takes time proportional to the
+    /// count, not to the size of the database.
+    pub fn count_prefix(&self, prefix: &str) -> usize {
+        let state = self.read_state();
+        prefix_entries(&state.index, prefix).count()
+    }
+
+    /// Reads the documents whose id starts with `prefix`, in key order of the
+    /// ids. An empty prefix scans everything; a prefix that nothing starts
+    /// with gives an empty iterator.
+    ///
+    /// The set of entries is copied under one hold of the read lock, so it is
+    /// a consistent snapshot: a batch committed meanwhile is wholly in it or
+    /// wholly out, and the snapshot holds exactly what was committed at that
+    /// moment. The documents are read lazily as the iterator advances, each
+    /// with its checksum verified, from the file the snapshot was taken from,
+    /// so later commits, deletions and even a compaction do not disturb it.
+    /// The snapshot is a set of entries, not a transaction across calls: a
+    /// second scan, or a `find`, sees whatever has been committed by then.
+    ///
+    /// Each item is `Ok((id, document))` or the error for that one document
+    /// (for example `CorruptedData`); the iterator goes on after an error, and
+    /// collecting into a `Result` stops at the first one. A scan that is kept
+    /// alive keeps the database file it reads open, and locked, even after the
+    /// `Database` is dropped.
+    ///
+    /// ```
+    /// use bson::doc;
+    /// use segmentum_core::{Database, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// let db = Database::open(dir.path().join("work.sdb"))?;
+    /// db.insert(doc! { "_id": "ws/alpha/2", "state": "queued" })?;
+    /// db.insert(doc! { "_id": "ws/alpha/1", "state": "running" })?;
+    /// db.insert(doc! { "_id": "ws/beta/1", "state": "done" })?;
+    ///
+    /// // Everything under one prefix, in key order.
+    /// let mut seen = Vec::new();
+    /// for item in db.scan_prefix("ws/alpha/") {
+    ///     let (id, document) = item?;
+    ///     seen.push((id, document.get_str("state").unwrap().to_string()));
+    /// }
+    /// assert_eq!(
+    ///     seen,
+    ///     [
+    ///         ("ws/alpha/1".to_string(), "running".to_string()),
+    ///         ("ws/alpha/2".to_string(), "queued".to_string()),
+    ///     ]
+    /// );
+    ///
+    /// // Ids and counts without reading any document.
+    /// assert_eq!(db.count_prefix("ws/"), 3);
+    /// assert_eq!(db.ids_with_prefix("ws/beta/"), ["ws/beta/1"]);
+    ///
+    /// // A range of ids, with the usual range syntax.
+    /// let ids: Vec<String> = db
+    ///     .range("ws/alpha/2".."ws/beta/2")
+    ///     .map(|item| item.map(|(id, _)| id))
+    ///     .collect::<Result<_>>()?;
+    /// assert_eq!(ids, ["ws/alpha/2", "ws/beta/1"]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn scan_prefix(&self, prefix: &str) -> Scan {
+        let state = self.read_state();
+        let entries = prefix_entries(&state.index, prefix)
+            .map(|(id, entry)| (id.clone(), *entry))
+            .collect();
+        Scan::new(&state, entries)
+    }
+
+    /// Reads the documents whose id lies in `bounds`, in key order, as one
+    /// snapshot exactly like [`Database::scan_prefix`]. Every standard range
+    /// form of `&str` works: `"a".."c"`, `"a"..="c"`, `"a"..`, `.."c"`,
+    /// `..="c"`, `..`, or a pair of [`Bound`]s. Ids compare bytewise. A range that is empty or backwards (`"c".."a"`)
+    /// gives an empty iterator rather than the panic of `BTreeMap::range`.
+    pub fn range<'a, R: RangeBounds<&'a str>>(&self, bounds: R) -> Scan {
+        let bounds = (
+            copied_bound(bounds.start_bound()),
+            copied_bound(bounds.end_bound()),
+        );
+        let state = self.read_state();
+        let entries = if range_is_empty(bounds) {
+            Vec::new()
+        } else {
+            state
+                .index
+                .range::<str, _>(bounds)
+                .map(|(id, entry)| (id.clone(), *entry))
+                .collect()
+        };
+        Scan::new(&state, entries)
     }
 
     /// Walks the committed part of the file and checks the header and every
@@ -911,6 +1019,72 @@ impl Database {
         Ok(())
     }
 }
+
+/// The entries whose key starts with `prefix`, in key order.
+fn prefix_entries<'a>(
+    index: &'a Index,
+    prefix: &'a str,
+) -> impl Iterator<Item = (&'a String, &'a IndexEntry)> {
+    index
+        .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+        .take_while(move |(id, _)| id.starts_with(prefix))
+}
+
+fn copied_bound<'a>(bound: Bound<&&'a str>) -> Bound<&'a str> {
+    match bound {
+        Bound::Included(s) => Bound::Included(*s),
+        Bound::Excluded(s) => Bound::Excluded(*s),
+        Bound::Unbounded => Bound::Unbounded,
+    }
+}
+
+/// True for bounds that `BTreeMap::range` would panic on (start after end, or
+/// both ends excluded at the same key) and for nothing else.
+fn range_is_empty(bounds: (Bound<&str>, Bound<&str>)) -> bool {
+    use Bound::{Excluded, Included};
+    match bounds {
+        (Included(start), Included(end))
+        | (Included(start), Excluded(end))
+        | (Excluded(start), Included(end)) => start > end,
+        (Excluded(start), Excluded(end)) => start >= end,
+        _ => false,
+    }
+}
+
+/// The documents of one snapshot, read lazily. Returned by
+/// [`Database::scan_prefix`] and [`Database::range`].
+///
+/// An item is `Ok((id, document))`, or the error for that one document. It
+/// owns everything it needs (the entries and the file they point into), so it
+/// can be moved to another thread and outlives later commits and compactions.
+pub struct Scan {
+    files: Arc<Files>,
+    entries: std::vec::IntoIter<(String, IndexEntry)>,
+}
+
+impl Scan {
+    fn new(state: &State, entries: Vec<(String, IndexEntry)>) -> Self {
+        Scan {
+            files: Arc::clone(&state.files),
+            entries: entries.into_iter(),
+        }
+    }
+}
+
+impl Iterator for Scan {
+    type Item = Result<(String, Document)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (id, entry) = self.entries.next()?;
+        Some(read_document(&self.files.data, &id, entry).map(|doc| (id, doc)))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.entries.size_hint()
+    }
+}
+
+impl ExactSizeIterator for Scan {}
 
 /// Reads and verifies the document `entry` points to.
 fn read_document(file: &File, id: &str, entry: IndexEntry) -> Result<Document> {

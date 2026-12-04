@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::error::{DbError, Result};
 
@@ -11,8 +11,10 @@ pub struct IndexEntry {
     pub size: u32,
 }
 
-/// In-memory index for fast document lookups.
-pub type Index = HashMap<String, IndexEntry>;
+/// In-memory index for document lookups, ordered by key (bytewise, which for
+/// UTF-8 is also code point order), so that a prefix or a range of ids is a
+/// contiguous run of entries.
+pub type Index = BTreeMap<String, IndexEntry>;
 
 /// Reads the `_id` of a document as a key. A string is used as it is and an
 /// ObjectId as its 24 lowercase hexadecimal characters; no other type can be a

@@ -35,6 +35,98 @@ fn small(i: usize) -> Document {
     doc! { "_id": format!("doc-{i}"), "n": i as i64 }
 }
 
+// ---- shared by the before/after comparison ----
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+
+/// Counts the live heap bytes while `COUNTING` is set, so memory per key can
+/// be measured exactly instead of through the operating system's page counts.
+struct Counting;
+static COUNTING: AtomicBool = AtomicBool::new(false);
+static LIVE: AtomicIsize = AtomicIsize::new(0);
+
+// SAFETY: every method forwards to `System` unchanged and only adds to or
+// subtracts from an atomic counter; it never touches the memory it returns.
+// This lives in the benchmark only and exists because the standard library has
+// no other way to ask how many heap bytes are live.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() && COUNTING.load(Ordering::Relaxed) {
+            LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+        }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(p, layout) };
+        if COUNTING.load(Ordering::Relaxed) {
+            LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+        }
+    }
+    unsafe fn realloc(&self, p: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let q = unsafe { System.realloc(p, layout, new_size) };
+        if !q.is_null() && COUNTING.load(Ordering::Relaxed) {
+            LIVE.fetch_add(
+                new_size as isize - layout.size() as isize,
+                Ordering::Relaxed,
+            );
+        }
+        q
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// A key shaped like the ones a daemon would use: `ws/<16 hex>/<26 characters>`.
+fn ws_key(repo: u64, n: u64) -> String {
+    const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut s = repo;
+    let hex = splitmix(&mut s);
+    let mut s = repo << 32 | n;
+    let mut id = String::with_capacity(26);
+    while id.len() < 26 {
+        let r = splitmix(&mut s);
+        for shift in (0..60).step_by(5) {
+            if id.len() < 26 {
+                id.push(ALPHABET[(r >> shift) as usize & 31] as char);
+            }
+        }
+    }
+    format!("ws/{hex:016x}/{id}")
+}
+
+/// The (repo, number) pairs of a database of `total` documents in which repo 0
+/// has `big` documents, repo 1 has `mid`, repo 2 has 10 and the rest are spread
+/// over 1000 other repos, in random order.
+fn ws_layout(total: usize, big: usize, mid: usize) -> Vec<(u64, u64)> {
+    let mut pairs = Vec::with_capacity(total);
+    for (repo, count) in [(0u64, big), (1, mid), (2, 10)] {
+        pairs.extend((0..count as u64).map(|n| (repo, n)));
+    }
+    let rest = total - pairs.len();
+    pairs.extend((0..rest as u64).map(|i| (3 + i % 1000, i / 1000)));
+    let mut state = 12345u64;
+    for i in (1..pairs.len()).rev() {
+        let j = (splitmix(&mut state) % (i as u64 + 1)) as usize;
+        pairs.swap(i, j);
+    }
+    pairs
+}
+
+fn ws_doc(repo: u64, n: u64) -> Document {
+    doc! { "_id": ws_key(repo, n), "n": n as i64, "repo": repo as i64 }
+}
+
 struct Stats {
     median: f64,
     min: f64,
@@ -76,6 +168,7 @@ struct Bench {
     runs: usize,
     quick: bool,
     recovery: bool,
+    keys: bool,
     dir: Option<PathBuf>,
 }
 
@@ -314,6 +407,77 @@ impl Bench {
         report("a bit flipped in every frame", &all, true);
     }
 
+    /// Open time, memory per key and single-thread point lookups on a
+    /// database of documents under `ws/<16 hex>/<26 characters>` keys.
+    fn keys(&self) {
+        let total = self.size(1_000_000, 100_000);
+        let (big, mid) = if self.quick {
+            (10_000, 100)
+        } else {
+            (100_000, 1_000)
+        };
+        println!("Keys shaped ws/<16 hex>/<26 chars>, {total} documents");
+        let dir = self.scratch();
+        let path = dir.path().join("keys.sdb");
+        let pairs = ws_layout(total, big, mid);
+        {
+            let db = Database::open(&path).unwrap();
+            db.set_sync_on_write(false);
+            for chunk in pairs.chunks(1000) {
+                let mut batch = WriteBatch::new();
+                for &(repo, n) in chunk {
+                    batch.insert(ws_doc(repo, n)).unwrap();
+                }
+                db.commit(batch).unwrap();
+            }
+            db.sync().unwrap();
+        }
+        let size = fs::metadata(&path).unwrap().len();
+
+        let secs = measure(self.runs, || {
+            let t = Instant::now();
+            let db = Database::open(&path).unwrap();
+            let secs = t.elapsed().as_secs_f64();
+            assert_eq!(db.count(), total);
+            secs
+        });
+        time_line(
+            &format!("open {total} documents ({} MB)", size / 1_000_000),
+            &secs,
+        );
+
+        // Heap bytes the open database keeps alive, per key.
+        LIVE.store(0, Ordering::SeqCst);
+        COUNTING.store(true, Ordering::SeqCst);
+        let db = Database::open(&path).unwrap();
+        COUNTING.store(false, Ordering::SeqCst);
+        let held = LIVE.load(Ordering::SeqCst);
+        println!(
+            "  {:<46} {:>10.1} bytes per key",
+            "heap held by the open database",
+            held as f64 / total as f64
+        );
+
+        let lookups = total;
+        let mut order: Vec<usize> = (0..lookups).collect();
+        let mut state = 99u64;
+        for i in (1..order.len()).rev() {
+            order.swap(i, (splitmix(&mut state) % (i as u64 + 1)) as usize);
+        }
+        let keys: Vec<String> = order
+            .iter()
+            .map(|&i| ws_key(pairs[i].0, pairs[i].1))
+            .collect();
+        let secs = measure(self.runs, || {
+            let t = Instant::now();
+            for key in &keys {
+                assert!(db.find(key).unwrap().is_some());
+            }
+            t.elapsed().as_secs_f64()
+        });
+        rate_line(&format!("find, {lookups} random keys"), lookups, &secs);
+    }
+
     fn compaction(&self) {
         let n = self.size(100_000, 20_000);
         println!("Compaction");
@@ -399,6 +563,7 @@ fn main() {
         runs: 5,
         quick: false,
         recovery: false,
+        keys: false,
         dir: None,
     };
     let mut it = args.iter();
@@ -406,6 +571,7 @@ fn main() {
         match arg.as_str() {
             "--quick" => bench.quick = true,
             "--recovery" => bench.recovery = true,
+            "--keys" => bench.keys = true,
             "--runs" => bench.runs = it.next().and_then(|v| v.parse().ok()).expect("--runs N"),
             "--dir" => bench.dir = Some(PathBuf::from(it.next().expect("--dir PATH"))),
             other => panic!("unknown argument {other}"),
@@ -416,6 +582,10 @@ fn main() {
         "segmentum bench: {} runs per figure, median (range)\n",
         bench.runs
     );
+    if bench.keys {
+        bench.keys();
+        return;
+    }
     if bench.recovery {
         // Slow and disk-heavy, so it only runs when asked for.
         bench.recovery_scan();
