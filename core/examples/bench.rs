@@ -2,19 +2,24 @@
 //! compaction. Every figure is the median of several runs, with the range.
 //!
 //! ```text
-//! cargo run --release -p segmentum-core --example bench -- [--quick] [--recovery] [--runs N] [--dir PATH]
+//! cargo run --release -p segmentum-core --example bench -- [--quick] [--runs N] [--dir PATH]
+//!     [--keys | --concurrent | --scans | --recovery]
 //! ```
 //!
 //! `--dir` chooses where the scratch databases go (default: the system temp
 //! directory); fsync cost depends entirely on that disk. `--quick` uses
-//! smaller sizes for a smoke run. `--recovery` runs only the recovery search
-//! on a 1 GB file instead of the other figures. Open times are with a warm
-//! page cache.
+//! smaller sizes for a smoke run. `--keys` (open time, memory per key and
+//! lookups with `ws/...` keys), `--concurrent` (reader threads with and
+//! without a committing writer), `--scans` (prefix scans) and `--recovery`
+//! (the recovery search on a 1 GB file) run one section only; without a flag
+//! everything but `--recovery` runs. Open times are with a warm page cache.
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use bson::{Document, doc};
 use segmentum_core::{Database, HEADER_SIZE, WriteBatch};
@@ -168,7 +173,7 @@ struct Bench {
     runs: usize,
     quick: bool,
     recovery: bool,
-    keys: bool,
+    only: Option<String>,
     dir: Option<PathBuf>,
 }
 
@@ -478,6 +483,199 @@ impl Bench {
         rate_line(&format!("find, {lookups} random keys"), lookups, &secs);
     }
 
+    /// `find` from several threads on an idle database and while one thread
+    /// commits single inserts with fsync on, with the latency of every lookup.
+    fn concurrent_reads(&self) {
+        let n = self.size(100_000, 20_000);
+        let window = Duration::from_millis(if self.quick { 400 } else { 2_000 });
+        println!(
+            "Concurrent reads, {n} typical documents, {} ms per run",
+            window.as_millis()
+        );
+        let dir = self.scratch();
+        let db = Arc::new(Database::open(dir.path().join("b.sdb")).unwrap());
+        db.set_sync_on_write(false);
+        for chunk in (0..n).collect::<Vec<_>>().chunks(1000) {
+            let mut batch = WriteBatch::new();
+            for &i in chunk {
+                batch.insert(typical(i)).unwrap();
+            }
+            db.commit(batch).unwrap();
+        }
+        db.set_sync_on_write(true);
+
+        struct Outcome {
+            reads_per_sec: f64,
+            commits_per_sec: f64,
+            latencies: Vec<u32>,
+        }
+        let run_once = |readers: usize, writer: bool, next_id: &mut usize| -> Outcome {
+            let stop = Arc::new(AtomicBool::new(false));
+            let ready = Arc::new(Barrier::new(readers + 1 + usize::from(writer)));
+            let mut handles = Vec::new();
+            for r in 0..readers {
+                let (db, stop, ready) = (Arc::clone(&db), Arc::clone(&stop), Arc::clone(&ready));
+                handles.push(thread::spawn(move || {
+                    let mut state = 17 + r as u64;
+                    let mut latencies = Vec::new();
+                    ready.wait();
+                    while !stop.load(Ordering::Relaxed) {
+                        let id = format!("doc-{}", splitmix(&mut state) as usize % n);
+                        let t = Instant::now();
+                        assert!(db.find(&id).unwrap().is_some());
+                        latencies.push(t.elapsed().as_nanos().min(u32::MAX as u128) as u32);
+                    }
+                    latencies
+                }));
+            }
+            let committer = writer.then(|| {
+                let (db, stop, ready) = (Arc::clone(&db), Arc::clone(&stop), Arc::clone(&ready));
+                let first = *next_id;
+                thread::spawn(move || {
+                    let mut i = first;
+                    ready.wait();
+                    while !stop.load(Ordering::Relaxed) {
+                        db.insert(typical(i)).unwrap();
+                        i += 1;
+                    }
+                    i - first
+                })
+            });
+            ready.wait();
+            let start = Instant::now();
+            thread::sleep(window);
+            stop.store(true, Ordering::Relaxed);
+            let secs = start.elapsed().as_secs_f64();
+            let mut latencies = Vec::new();
+            for h in handles {
+                latencies.extend(h.join().unwrap());
+            }
+            let commits = committer.map_or(0, |c| c.join().unwrap());
+            *next_id += commits;
+            Outcome {
+                reads_per_sec: latencies.len() as f64 / secs,
+                commits_per_sec: commits as f64 / secs,
+                latencies,
+            }
+        };
+
+        let mut next_id = n;
+        for writer in [false, true] {
+            for readers in [1usize, 4, 8] {
+                let mut outcomes: Vec<Outcome> = (0..self.runs)
+                    .map(|_| run_once(readers, writer, &mut next_id))
+                    .collect();
+                outcomes.sort_by(|a, b| a.reads_per_sec.total_cmp(&b.reads_per_sec));
+                let median = &outcomes[outcomes.len() / 2];
+                let mut all: Vec<u32> = outcomes.iter().flat_map(|o| o.latencies.clone()).collect();
+                all.sort_unstable();
+                let pick = |q: f64| all[((all.len() - 1) as f64 * q) as usize] as f64 / 1e3;
+                println!(
+                    "  {readers} reader{} {:<18} {:>11.0} reads/s  (range {:.0} - {:.0})  latency us: median {:.1}, p99 {:.1}, p99.9 {:.1}, worst {:.0}{}",
+                    if readers == 1 { " " } else { "s" },
+                    if writer { "+ writer, fsync on" } else { "idle" },
+                    median.reads_per_sec,
+                    outcomes[0].reads_per_sec,
+                    outcomes[outcomes.len() - 1].reads_per_sec,
+                    pick(0.5),
+                    pick(0.99),
+                    pick(0.999),
+                    pick(1.0),
+                    if writer {
+                        format!("   writer {:.0} commits/s", median.commits_per_sec)
+                    } else {
+                        String::new()
+                    }
+                );
+            }
+        }
+
+        // The writer alone, for comparison with the writer under read load.
+        let secs = measure(self.runs, || {
+            let t = Instant::now();
+            let mut count = 0usize;
+            while t.elapsed() < window {
+                db.insert(typical(next_id)).unwrap();
+                next_id += 1;
+                count += 1;
+            }
+            t.elapsed().as_secs_f64() / count as f64
+        });
+        println!(
+            "  {:<46} {:>11.0} commits/s",
+            "writer alone, fsync on",
+            1.0 / secs.median
+        );
+    }
+
+    /// Prefix scans over a database of `ws/<16 hex>/<26 chars>` keys in which
+    /// three prefixes match 10, 1,000 and 100,000 documents.
+    fn scans(&self) {
+        let total = self.size(1_000_000, 100_000);
+        let (big, mid) = if self.quick {
+            (10_000, 100)
+        } else {
+            (100_000, 1_000)
+        };
+        println!("Prefix scans over {total} documents");
+        let dir = self.scratch();
+        let path = dir.path().join("scans.sdb");
+        let db = Database::open(&path).unwrap();
+        db.set_sync_on_write(false);
+        for chunk in ws_layout(total, big, mid).chunks(1000) {
+            let mut batch = WriteBatch::new();
+            for &(repo, n) in chunk {
+                batch.insert(ws_doc(repo, n)).unwrap();
+            }
+            db.commit(batch).unwrap();
+        }
+        db.sync().unwrap();
+        for (repo, expected) in [(2u64, 10usize), (1, mid), (0, big)] {
+            let key = ws_key(repo, 0);
+            let prefix = &key[..key.rfind('/').unwrap() + 1];
+            assert_eq!(db.count_prefix(prefix), expected);
+            let repeats = (200_000 / expected).clamp(1, 20_000);
+            let secs = measure(self.runs, || {
+                let t = Instant::now();
+                for _ in 0..repeats {
+                    let mut seen = 0;
+                    for item in db.scan_prefix(prefix) {
+                        item.unwrap();
+                        seen += 1;
+                    }
+                    assert_eq!(seen, expected);
+                }
+                t.elapsed().as_secs_f64() / repeats as f64
+            });
+            println!(
+                "  scan_prefix, {expected:>7} documents {:>10.3} ms per scan  {:>10.0} documents/s   (range {:.3} - {:.3} ms)",
+                secs.median * 1e3,
+                expected as f64 / secs.median,
+                secs.min * 1e3,
+                secs.max * 1e3
+            );
+            let ids = measure(self.runs, || {
+                let t = Instant::now();
+                for _ in 0..repeats {
+                    assert_eq!(db.ids_with_prefix(prefix).len(), expected);
+                }
+                t.elapsed().as_secs_f64() / repeats as f64
+            });
+            let count = measure(self.runs, || {
+                let t = Instant::now();
+                for _ in 0..repeats {
+                    assert_eq!(db.count_prefix(prefix), expected);
+                }
+                t.elapsed().as_secs_f64() / repeats as f64
+            });
+            println!(
+                "  ids_with_prefix / count_prefix, same {:>10.3} ms / {:.3} ms per call",
+                ids.median * 1e3,
+                count.median * 1e3
+            );
+        }
+    }
+
     fn compaction(&self) {
         let n = self.size(100_000, 20_000);
         println!("Compaction");
@@ -563,7 +761,7 @@ fn main() {
         runs: 5,
         quick: false,
         recovery: false,
-        keys: false,
+        only: None,
         dir: None,
     };
     let mut it = args.iter();
@@ -571,7 +769,7 @@ fn main() {
         match arg.as_str() {
             "--quick" => bench.quick = true,
             "--recovery" => bench.recovery = true,
-            "--keys" => bench.keys = true,
+            "--keys" | "--concurrent" | "--scans" => bench.only = Some(arg.clone()),
             "--runs" => bench.runs = it.next().and_then(|v| v.parse().ok()).expect("--runs N"),
             "--dir" => bench.dir = Some(PathBuf::from(it.next().expect("--dir PATH"))),
             other => panic!("unknown argument {other}"),
@@ -582,14 +780,15 @@ fn main() {
         "segmentum bench: {} runs per figure, median (range)\n",
         bench.runs
     );
-    if bench.keys {
-        bench.keys();
-        return;
+    match bench.only.as_deref() {
+        Some("--keys") => return bench.keys(),
+        Some("--concurrent") => return bench.concurrent_reads(),
+        Some("--scans") => return bench.scans(),
+        _ => {}
     }
     if bench.recovery {
         // Slow and disk-heavy, so it only runs when asked for.
-        bench.recovery_scan();
-        return;
+        return bench.recovery_scan();
     }
     bench.single_inserts();
     println!();
@@ -602,4 +801,10 @@ fn main() {
     bench.compaction();
     println!();
     bench.file_size();
+    println!();
+    bench.keys();
+    println!();
+    bench.concurrent_reads();
+    println!();
+    bench.scans();
 }
