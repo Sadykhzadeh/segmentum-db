@@ -6,7 +6,7 @@ use crate::commands::execute_command;
 
 /// Runs commands from a script file.
 /// Stops execution on the first error.
-pub fn run_script(db: &mut Database, path: &PathBuf) -> anyhow::Result<()> {
+pub fn run_script(db: &Database, path: &PathBuf) -> anyhow::Result<()> {
     let script_content = fs::read_to_string(path)?;
     for line in script_content.lines() {
         let trimmed = line.trim();
@@ -31,7 +31,7 @@ pub fn run_script(db: &mut Database, path: &PathBuf) -> anyhow::Result<()> {
 }
 
 /// Runs the interactive REPL mode.
-pub fn run_repl(db: &mut Database) -> anyhow::Result<()> {
+pub fn run_repl(db: &Database) -> anyhow::Result<()> {
     let mut rl = rustyline::DefaultEditor::new()?;
     println!("Segmentum DB REPL. Type 'exit' to quit.");
 

@@ -35,13 +35,13 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let mut db =
+    let db =
         Database::open(&cli.file).map_err(|e| anyhow::anyhow!("Failed to open database: {}", e))?;
 
     if let Some(script_path) = cli.script {
-        run_script(&mut db, &script_path)?;
+        run_script(&db, &script_path)?;
     } else {
-        run_repl(&mut db)?;
+        run_repl(&db)?;
     }
 
     Ok(())

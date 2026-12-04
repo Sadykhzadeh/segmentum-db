@@ -21,8 +21,8 @@ select
 
     fs::write(&script_path, script_content).unwrap();
 
-    let mut db = Database::open(&db_path).unwrap();
-    let result = run_script(&mut db, &script_path);
+    let db = Database::open(&db_path).unwrap();
+    let result = run_script(&db, &script_path);
 
     // Script should fail
     assert!(result.is_err());
@@ -56,8 +56,8 @@ insert {"_id": "user3", "name": "Charlie"}
 
     fs::write(&script_path, script_content).unwrap();
 
-    let mut db = Database::open(&db_path).unwrap();
-    let result = run_script(&mut db, &script_path);
+    let db = Database::open(&db_path).unwrap();
+    let result = run_script(&db, &script_path);
 
     // Script should succeed
     assert!(result.is_ok());
@@ -88,8 +88,8 @@ insert {"_id": "test2", "data": "value2"}
 
     fs::write(&script_path, script_content).unwrap();
 
-    let mut db = Database::open(&db_path).unwrap();
-    let result = run_script(&mut db, &script_path);
+    let db = Database::open(&db_path).unwrap();
+    let result = run_script(&db, &script_path);
 
     // Script should succeed
     assert!(result.is_ok());
@@ -113,8 +113,8 @@ insert {"_id": "valid2", "value": 3}
 
     fs::write(&script_path, script_content).unwrap();
 
-    let mut db = Database::open(&db_path).unwrap();
-    let result = run_script(&mut db, &script_path);
+    let db = Database::open(&db_path).unwrap();
+    let result = run_script(&db, &script_path);
 
     // Script should fail
     assert!(result.is_err());
@@ -140,8 +140,8 @@ insert {"_id": "should-not-insert", "value": 2}
 
     fs::write(&script_path, script_content).unwrap();
 
-    let mut db = Database::open(&db_path).unwrap();
-    let result = run_script(&mut db, &script_path);
+    let db = Database::open(&db_path).unwrap();
+    let result = run_script(&db, &script_path);
 
     // Script should fail
     assert!(result.is_err());

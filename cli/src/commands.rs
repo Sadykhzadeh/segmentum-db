@@ -4,7 +4,7 @@ use std::path::Path;
 use tabled::{Table, Tabled, settings::Style};
 
 /// Parses and executes a single command line.
-pub fn execute_command(db: &mut Database, line: &str) -> Result<String, DbError> {
+pub fn execute_command(db: &Database, line: &str) -> Result<String, DbError> {
     let line = line.trim();
     if line.is_empty() {
         return Err(DbError::InvalidCommand);
@@ -21,6 +21,8 @@ pub fn execute_command(db: &mut Database, line: &str) -> Result<String, DbError>
         "delete" => handle_delete(db, rest),
         "compact" => handle_compact(db),
         "select" => handle_select(db, rest),
+        "scan" => handle_scan(db, rest),
+        "count" => handle_count(db, rest),
         "info" => handle_info(db),
         "verify" => handle_verify(db),
         "help" => handle_help(),
@@ -28,7 +30,7 @@ pub fn execute_command(db: &mut Database, line: &str) -> Result<String, DbError>
     }
 }
 
-fn handle_insert(db: &mut Database, args: &str) -> Result<String, DbError> {
+fn handle_insert(db: &Database, args: &str) -> Result<String, DbError> {
     if args.is_empty() {
         return Err(DbError::InvalidCommand);
     }
@@ -39,7 +41,7 @@ fn handle_insert(db: &mut Database, args: &str) -> Result<String, DbError> {
     Ok(format!("Inserted with id: {}", id))
 }
 
-fn handle_update(db: &mut Database, args: &str) -> Result<String, DbError> {
+fn handle_update(db: &Database, args: &str) -> Result<String, DbError> {
     let (id, json) = args
         .split_once(char::is_whitespace)
         .ok_or(DbError::InvalidCommand)?;
@@ -53,7 +55,7 @@ fn handle_update(db: &mut Database, args: &str) -> Result<String, DbError> {
     Ok(format!("Updated doc {}", id))
 }
 
-fn handle_delete(db: &mut Database, args: &str) -> Result<String, DbError> {
+fn handle_delete(db: &Database, args: &str) -> Result<String, DbError> {
     if args.is_empty() {
         return Err(DbError::InvalidCommand);
     }
@@ -65,12 +67,12 @@ fn handle_delete(db: &mut Database, args: &str) -> Result<String, DbError> {
     }
 }
 
-fn handle_compact(db: &mut Database) -> Result<String, DbError> {
+fn handle_compact(db: &Database) -> Result<String, DbError> {
     db.compact()?;
     Ok("Compaction successful.".to_string())
 }
 
-fn handle_select(db: &mut Database, args: &str) -> Result<String, DbError> {
+fn handle_select(db: &Database, args: &str) -> Result<String, DbError> {
     const DEFAULT_LIMIT: usize = 50;
 
     let args = args.trim();
@@ -99,6 +101,77 @@ fn handle_select(db: &mut Database, args: &str) -> Result<String, DbError> {
         &docs[..]
     };
 
+    let table = render_table(docs_to_show);
+    let mut output = format!("{}\n\n", table);
+
+    if limited {
+        output.push_str(&format!(
+            "Showing {} of {} documents. Use 'select *' to show all.\n",
+            DEFAULT_LIMIT, total_docs
+        ));
+    } else {
+        output.push_str(&format!("Documents: {}", total_docs));
+    }
+
+    Ok(output)
+}
+
+/// `scan <prefix>`: the documents whose id starts with the prefix, in key
+/// order, as a table of the first 50. A trailing ` *` shows all of them. Only
+/// the documents that are shown are read.
+fn handle_scan(db: &Database, args: &str) -> Result<String, DbError> {
+    const DEFAULT_LIMIT: usize = 50;
+
+    let args = args.trim();
+    let (prefix, show_all) = match args.strip_suffix('*') {
+        Some(rest) if rest.ends_with(char::is_whitespace) => (rest.trim_end(), true),
+        _ => (args, false),
+    };
+    if prefix.is_empty() {
+        return Err(DbError::InvalidCommand);
+    }
+
+    let total = db.count_prefix(prefix);
+    if total == 0 {
+        return Ok(format!("No documents with prefix '{prefix}'."));
+    }
+    let limit = if show_all { total } else { DEFAULT_LIMIT };
+    let docs = db
+        .scan_prefix(prefix)
+        .take(limit)
+        .map(|item| item.map(|(_, doc)| doc))
+        .collect::<Result<Vec<_>, DbError>>()?;
+
+    let mut output = format!("{}\n\n", render_table(&docs));
+    if docs.len() < total {
+        output.push_str(&format!(
+            "Showing {} of {} documents with prefix '{}'. Use 'scan {} *' to show all.\n",
+            docs.len(),
+            total,
+            prefix,
+            prefix
+        ));
+    } else {
+        output.push_str(&format!("Documents: {total}"));
+    }
+    Ok(output)
+}
+
+/// `count <prefix>`: how many documents have an id that starts with the prefix.
+fn handle_count(db: &Database, args: &str) -> Result<String, DbError> {
+    let prefix = args.trim();
+    if prefix.is_empty() {
+        return Err(DbError::InvalidCommand);
+    }
+    let count = db.count_prefix(prefix);
+    Ok(format!(
+        "{count} {} with prefix '{prefix}'",
+        if count == 1 { "document" } else { "documents" }
+    ))
+}
+
+/// Renders documents as the table `select` and `scan` print.
+fn render_table(docs_to_show: &[bson::Document]) -> Table {
     // Collect all unique field names across documents to show
     let mut all_fields = BTreeSet::new();
     all_fields.insert("_id".to_string()); // Always show _id first
@@ -150,19 +223,7 @@ fn handle_select(db: &mut Database, args: &str) -> Result<String, DbError> {
 
     let mut table = Table::new(rows);
     table.with(Style::rounded());
-
-    let mut output = format!("{}\n\n", table);
-
-    if limited {
-        output.push_str(&format!(
-            "Showing {} of {} documents. Use 'select *' to show all.\n",
-            DEFAULT_LIMIT, total_docs
-        ));
-    } else {
-        output.push_str(&format!("Documents: {}", total_docs));
-    }
-
-    Ok(output)
+    table
 }
 
 fn format_bson_value(value: &bson::Bson) -> String {
@@ -198,7 +259,7 @@ fn format_bson_value(value: &bson::Bson) -> String {
     }
 }
 
-fn handle_info(db: &mut Database) -> Result<String, DbError> {
+fn handle_info(db: &Database) -> Result<String, DbError> {
     let info = db.info()?;
     let size_kb = info.file_size_bytes as f64 / 1024.0;
     let compacted_kb = info.estimated_compacted_size as f64 / 1024.0;
@@ -233,7 +294,7 @@ fn handle_info(db: &mut Database) -> Result<String, DbError> {
     Ok(output)
 }
 
-fn handle_verify(db: &mut Database) -> Result<String, DbError> {
+fn handle_verify(db: &Database) -> Result<String, DbError> {
     describe_report(db.verify()?)
 }
 
@@ -294,6 +355,13 @@ fn handle_help() -> Result<String, DbError> {
                          select user-123 - show specific document by ID
                          select *        - show all documents without limit
 
+  scan <prefix> [*]      Show the documents whose id starts with <prefix>, in key order
+                         scan ws/alpha/   - the first 50 of them
+                         scan ws/alpha/ * - all of them
+
+  count <prefix>         Count the documents whose id starts with <prefix>
+                         Example: count ws/alpha/
+
   info                   Show database statistics and fragmentation
                          Displays live documents, file size, and compaction recommendations
 
@@ -327,27 +395,27 @@ mod tests {
 
     #[test]
     fn test_insert_command() {
-        let (mut db, _dir) = create_test_db();
-        let result = execute_command(&mut db, r#"insert {"name": "Alice", "age": 30}"#);
+        let (db, _dir) = create_test_db();
+        let result = execute_command(&db, r#"insert {"name": "Alice", "age": 30}"#);
         assert!(result.is_ok());
         assert!(result.unwrap().contains("Inserted with id:"));
     }
 
     #[test]
     fn test_insert_invalid_json() {
-        let (mut db, _dir) = create_test_db();
-        let result = execute_command(&mut db, "insert {invalid json}");
+        let (db, _dir) = create_test_db();
+        let result = execute_command(&db, "insert {invalid json}");
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), DbError::InvalidCommand));
     }
 
     #[test]
     fn test_select_specific_id() {
-        let (mut db, _dir) = create_test_db();
-        execute_command(&mut db, r#"insert {"_id": "find-me", "data": "test"}"#).unwrap();
-        execute_command(&mut db, r#"insert {"_id": "other-doc", "data": "other"}"#).unwrap();
+        let (db, _dir) = create_test_db();
+        execute_command(&db, r#"insert {"_id": "find-me", "data": "test"}"#).unwrap();
+        execute_command(&db, r#"insert {"_id": "other-doc", "data": "other"}"#).unwrap();
 
-        let result = execute_command(&mut db, "select find-me").unwrap();
+        let result = execute_command(&db, "select find-me").unwrap();
 
         // Should return single document, not a table
         assert!(result.contains("find-me"));
@@ -359,80 +427,80 @@ mod tests {
 
     #[test]
     fn test_update_command() {
-        let (mut db, _dir) = create_test_db();
-        execute_command(&mut db, r#"insert {"_id": "update-me", "value": 1}"#).unwrap();
-        let result = execute_command(&mut db, r#"update update-me {"value": 2}"#);
+        let (db, _dir) = create_test_db();
+        execute_command(&db, r#"insert {"_id": "update-me", "value": 1}"#).unwrap();
+        let result = execute_command(&db, r#"update update-me {"value": 2}"#);
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_delete_command() {
-        let (mut db, _dir) = create_test_db();
-        execute_command(&mut db, r#"insert {"_id": "delete-me", "value": 1}"#).unwrap();
-        let result = execute_command(&mut db, "delete delete-me");
+        let (db, _dir) = create_test_db();
+        execute_command(&db, r#"insert {"_id": "delete-me", "value": 1}"#).unwrap();
+        let result = execute_command(&db, "delete delete-me");
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_select_all_command() {
-        let (mut db, _dir) = create_test_db();
-        execute_command(&mut db, r#"insert {"_id": "id1", "name": "test"}"#).unwrap();
-        let result = execute_command(&mut db, "select");
+        let (db, _dir) = create_test_db();
+        execute_command(&db, r#"insert {"_id": "id1", "name": "test"}"#).unwrap();
+        let result = execute_command(&db, "select");
         assert!(result.is_ok());
         assert!(result.unwrap().contains("id1"));
     }
 
     #[test]
     fn test_select_with_limit() {
-        let (mut db, _dir) = create_test_db();
+        let (db, _dir) = create_test_db();
         // Insert more than 50 documents
         for i in 1..=60 {
             execute_command(
-                &mut db,
+                &db,
                 &format!(r#"insert {{"_id": "doc-{}", "value": {}}}"#, i, i),
             )
             .unwrap();
         }
-        let result = execute_command(&mut db, "select").unwrap();
+        let result = execute_command(&db, "select").unwrap();
         assert!(result.contains("Showing 50 of 60 documents"));
         assert!(result.contains("select *"));
     }
 
     #[test]
     fn test_select_star_shows_all() {
-        let (mut db, _dir) = create_test_db();
+        let (db, _dir) = create_test_db();
         // Insert more than 50 documents
         for i in 1..=60 {
             execute_command(
-                &mut db,
+                &db,
                 &format!(r#"insert {{"_id": "doc-{}", "value": {}}}"#, i, i),
             )
             .unwrap();
         }
-        let result = execute_command(&mut db, "select *").unwrap();
+        let result = execute_command(&db, "select *").unwrap();
         assert!(result.contains("Documents: 60"));
         assert!(!result.contains("Showing"));
     }
 
     #[test]
     fn test_select_nonexistent_returns_error() {
-        let (mut db, _dir) = create_test_db();
-        let result = execute_command(&mut db, "select nonexistent-id");
+        let (db, _dir) = create_test_db();
+        let result = execute_command(&db, "select nonexistent-id");
         assert!(result.is_err());
     }
 
     #[test]
     fn test_select_small_dataset_no_limit_message() {
-        let (mut db, _dir) = create_test_db();
+        let (db, _dir) = create_test_db();
         // Insert exactly 50 documents (at the limit)
         for i in 1..=50 {
             execute_command(
-                &mut db,
+                &db,
                 &format!(r#"insert {{"_id": "doc-{}", "value": {}}}"#, i, i),
             )
             .unwrap();
         }
-        let result = execute_command(&mut db, "select").unwrap();
+        let result = execute_command(&db, "select").unwrap();
         // Should show all without limit message
         assert!(result.contains("Documents: 50"));
         assert!(!result.contains("Showing"));
@@ -441,47 +509,47 @@ mod tests {
 
     #[test]
     fn test_select_empty_database() {
-        let (mut db, _dir) = create_test_db();
-        let result = execute_command(&mut db, "select").unwrap();
+        let (db, _dir) = create_test_db();
+        let result = execute_command(&db, "select").unwrap();
         assert_eq!(result, "No documents in database.");
     }
 
     #[test]
     fn test_info_command() {
-        let (mut db, _dir) = create_test_db();
-        let result = execute_command(&mut db, "info");
+        let (db, _dir) = create_test_db();
+        let result = execute_command(&db, "info");
         assert!(result.is_ok());
         assert!(result.unwrap().contains("Database Statistics"));
     }
 
     #[test]
     fn test_info_shows_format_version() {
-        let (mut db, _dir) = create_test_db();
-        let result = execute_command(&mut db, "info").unwrap();
+        let (db, _dir) = create_test_db();
+        let result = execute_command(&db, "info").unwrap();
         assert!(result.contains("Format version: 1"));
     }
 
     #[test]
     fn test_verify_command() {
-        let (mut db, _dir) = create_test_db();
-        execute_command(&mut db, r#"insert {"_id": "a", "value": 1}"#).unwrap();
-        execute_command(&mut db, "delete a").unwrap();
-        let result = execute_command(&mut db, "verify").unwrap();
+        let (db, _dir) = create_test_db();
+        execute_command(&db, r#"insert {"_id": "a", "value": 1}"#).unwrap();
+        execute_command(&db, "delete a").unwrap();
+        let result = execute_command(&db, "verify").unwrap();
         assert!(result.contains("Frames: 2 (2 operations: 1 puts, 1 deletes)"));
         assert!(result.contains("Every checksum verified"));
     }
 
     #[test]
     fn test_compact_command() {
-        let (mut db, _dir) = create_test_db();
-        let result = execute_command(&mut db, "compact");
+        let (db, _dir) = create_test_db();
+        let result = execute_command(&db, "compact");
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_help_command() {
-        let (mut db, _dir) = create_test_db();
-        let result = execute_command(&mut db, "help");
+        let (db, _dir) = create_test_db();
+        let result = execute_command(&db, "help");
         assert!(result.is_ok());
         let help_text = result.unwrap();
         assert!(help_text.contains("Available commands:"));
@@ -491,32 +559,135 @@ mod tests {
 
     #[test]
     fn test_invalid_command() {
-        let (mut db, _dir) = create_test_db();
-        let result = execute_command(&mut db, "invalid_command");
+        let (db, _dir) = create_test_db();
+        let result = execute_command(&db, "invalid_command");
         assert!(result.is_err());
     }
 
     #[test]
     fn test_empty_command() {
-        let (mut db, _dir) = create_test_db();
-        let result = execute_command(&mut db, "");
+        let (db, _dir) = create_test_db();
+        let result = execute_command(&db, "");
         assert!(result.is_err());
     }
 
     #[test]
     fn test_case_insensitive_commands() {
-        let (mut db, _dir) = create_test_db();
-        let result = execute_command(&mut db, r#"INSERT {"_id": "test1", "value": 1}"#);
+        let (db, _dir) = create_test_db();
+        let result = execute_command(&db, r#"INSERT {"_id": "test1", "value": 1}"#);
         assert!(result.is_ok());
-        let result = execute_command(&mut db, "SeLeCt test1");
+        let result = execute_command(&db, "SeLeCt test1");
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_missing_arguments() {
-        let (mut db, _dir) = create_test_db();
-        assert!(execute_command(&mut db, "insert").is_err());
-        assert!(execute_command(&mut db, "update").is_err());
-        assert!(execute_command(&mut db, "delete").is_err());
+        let (db, _dir) = create_test_db();
+        assert!(execute_command(&db, "insert").is_err());
+        assert!(execute_command(&db, "update").is_err());
+        assert!(execute_command(&db, "delete").is_err());
+    }
+
+    fn fill(db: &Database, ids: &[&str]) {
+        for id in ids {
+            execute_command(db, &format!(r#"insert {{"_id": "{id}", "v": 1}}"#)).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_scan_shows_the_matching_documents_in_key_order() {
+        let (db, _dir) = create_test_db();
+        fill(&db, &["ws/b/1", "ws/a/2", "other", "ws/a/1"]);
+        let result = execute_command(&db, "scan ws/a/").unwrap();
+        let first = result.find("ws/a/1").unwrap();
+        let second = result.find("ws/a/2").unwrap();
+        assert!(first < second);
+        assert!(!result.contains("ws/b/1"));
+        assert!(!result.contains("other"));
+        assert!(result.contains("Documents: 2"));
+    }
+
+    #[test]
+    fn test_scan_with_no_match() {
+        let (db, _dir) = create_test_db();
+        fill(&db, &["a"]);
+        assert_eq!(
+            execute_command(&db, "scan zzz").unwrap(),
+            "No documents with prefix 'zzz'."
+        );
+    }
+
+    #[test]
+    fn test_scan_limits_to_fifty_and_star_shows_all() {
+        let (db, _dir) = create_test_db();
+        let ids: Vec<String> = (0..60).map(|i| format!("p/{i:02}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        fill(&db, &refs);
+        fill(&db, &["q/00"]);
+
+        let limited = execute_command(&db, "scan p/").unwrap();
+        assert!(limited.contains("Showing 50 of 60 documents with prefix 'p/'"));
+        assert!(limited.contains("scan p/ *"));
+        assert!(limited.contains("p/49"));
+        assert!(!limited.contains("p/50"));
+        assert!(!limited.contains("q/00"));
+
+        let all = execute_command(&db, "scan p/ *").unwrap();
+        assert!(all.contains("Documents: 60"));
+        assert!(all.contains("p/59"));
+        assert!(!all.contains("Showing"));
+    }
+
+    #[test]
+    fn test_scan_prefix_with_spaces_and_a_leading_star() {
+        let (db, _dir) = create_test_db();
+        fill(&db, &["id with spaces", "id without", "*star"]);
+        let result = execute_command(&db, "scan id with s").unwrap();
+        assert!(result.contains("id with spaces"));
+        assert!(!result.contains("id without"));
+        assert!(execute_command(&db, "scan *").unwrap().contains("*star"));
+    }
+
+    #[test]
+    fn test_scan_and_count_need_a_prefix() {
+        let (db, _dir) = create_test_db();
+        assert!(matches!(
+            execute_command(&db, "scan"),
+            Err(DbError::InvalidCommand)
+        ));
+        assert!(matches!(
+            execute_command(&db, "count"),
+            Err(DbError::InvalidCommand)
+        ));
+    }
+
+    #[test]
+    fn test_count_command() {
+        let (db, _dir) = create_test_db();
+        fill(&db, &["ws/a/1", "ws/a/2", "ws/b/1"]);
+        assert_eq!(
+            execute_command(&db, "count ws/a/").unwrap(),
+            "2 documents with prefix 'ws/a/'"
+        );
+        assert_eq!(
+            execute_command(&db, "COUNT ws/b/").unwrap(),
+            "1 document with prefix 'ws/b/'"
+        );
+        assert_eq!(
+            execute_command(&db, "count nothing").unwrap(),
+            "0 documents with prefix 'nothing'"
+        );
+        assert_eq!(
+            execute_command(&db, "count ws").unwrap(),
+            "3 documents with prefix 'ws'"
+        );
+    }
+
+    #[test]
+    fn test_help_lists_scan_and_count() {
+        let (db, _dir) = create_test_db();
+        let help = execute_command(&db, "help").unwrap();
+        assert!(help.contains("scan <prefix>"));
+        assert!(help.contains("count <prefix>"));
     }
 }
