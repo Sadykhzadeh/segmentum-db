@@ -235,21 +235,6 @@ limits and a known operation kind before anything else is read, so ordinary
 data is rejected after a few bytes, and it runs only when a frame has already
 failed.
 
-Measured on a 1 GB file of 6.3 million documents in frames of 1000 (release
-build, warm cache): with damage near the start and valid frames behind it, the
-search ends at the next frame, in under a millisecond; with a valid first frame
-and 1 GB of random bytes, zeros or a repeated byte behind it, so that the whole
-file is searched, `verify_file` takes 0.3 to 0.5 s; with a bit flipped in every
-one of the 6,271 frames, 0.5 s. `open` takes longer in those cases only because
-it then also saves the tail to the sidecar (1 to 7 s for 1 GB). The search is a
-sequential pass at about 2 GB/s, and the frame that a candidate offset claims
-is read only if its header and operation kind are plausible. That is a bound
-for accidental damage. A file crafted so that a plausible header sits at every
-few bytes with large declared lengths can make the search take far longer,
-because the format has no checksum over the frame header alone; do not run
-`open` on files from an untrusted source. `cargo run --release -p
-segmentum-core --example bench -- --recovery` repeats the measurement.
-
 ### What the rule cannot do
 
 - A damaged **last** frame looks exactly like a torn write and is cut off,

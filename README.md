@@ -440,6 +440,22 @@ What is not:
   the `.torn` sidecar and `recovery()` reports the cut. Compaction writes frames
   of at most 100 operations to limit what that can cost. `verify_file` before
   `open` shows such a tail without cutting it.
+- **The recovery search has a measured cost, which is a bound for accidental
+  damage only.** When a frame fails, the rest of the file is searched for a
+  valid frame at every offset. Measured on a 1 GB file of 6.3 million documents
+  in frames of 1000 (release build, warm cache): with damage near the start and
+  valid frames behind it, the search ends at the next frame, in under a
+  millisecond; with a valid first frame and 1 GB of random bytes, zeros or a
+  repeated byte behind it, so that the whole file is searched, `verify_file`
+  takes 0.3 to 0.5 s; with a bit flipped in every one of the 6,271 frames, 0.5
+  s. `open` takes longer in those cases only because it then also saves the
+  tail to the sidecar (1 to 7 s for 1 GB). The search is a sequential pass at
+  about 2 GB/s, and the frame a candidate offset claims is read only if its
+  header and operation kind are plausible. A file crafted so that a plausible
+  header sits at every few bytes with large declared lengths can make the
+  search take far longer, because the format has no checksum over the frame
+  header alone, so do not run `open` on files from an untrusted source.
+  `bench --recovery` repeats the measurement.
 - **Unsynced writes.** With `set_sync_on_write(false)` the last commits can be
   lost on power failure until `sync()` is called, and the operating system may
   have written a later frame before an earlier one, in which case open reports
