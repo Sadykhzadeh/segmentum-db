@@ -50,7 +50,38 @@ so and is left untouched.
   is, and no longer panic when the shown part of a long id would end inside a
   multi-byte character.
 
+- **`Database` is shareable between threads.** Every method takes `&self` and
+  the type is `Send + Sync`; an `Arc<Database>` serves any number of readers
+  while one writer commits. A writer mutex serializes `insert`, `update`,
+  `delete`, `commit` and `compact`; a commit writes and syncs holding only that
+  mutex and takes the lock around the index for writing only to apply a durable
+  frame; readers take it only to look an entry up or to copy a set of entries
+  and read the bytes with positional reads (`pread`, `seek_read`) outside it.
+  Readers never wait for an fsync, never see a commit before it is durable, and
+  see a batch whole or not at all. Compaction runs under the writer mutex and
+  swaps the file and the index in one short step; scans that were already
+  running finish on the old file. A panic in one thread does not poison the
+  database. Callers that used `&mut Database` keep compiling.
+- Writes go to the tracked end of the log with positional writes instead of
+  through the file cursor, and a write that fails or is interrupted by a panic
+  is cut back.
+- `set_sync_on_write` takes `&self`; `info` no longer walks the index.
+- **The index is ordered** (a `BTreeMap`, keys compared bytewise) instead of a
+  hash map, so `list()` and `get_all_documents()` are ordered by id. Measured
+  on a million `ws/<16 hex>/<26 chars>` keys: lookups are about 16% slower
+  than with a hash map under the same locking and opening takes about twice as
+  long, in exchange for 18% less memory per key and prefix and range reads.
+  The hash map was never ordered, so nothing could rely on its order.
+- If the final `fsync` of the directory after a compaction fails, the
+  compaction is now reported as an error after the new file is already in use
+  (before, the database kept writing to the replaced file).
+
 ### Added
+
+- `scan_prefix`, `range`, `ids`, `ids_with_prefix` and `count_prefix`: ordered
+  reads of everything under a prefix or between two ids, as consistent
+  snapshots (the new `Scan` iterator reads its documents lazily and verifies
+  each checksum). The CLI has `scan <prefix>` and `count <prefix>`.
 
 - `Database::recovery()` and the `Recovery` type: the offset, the number of
   bytes, whether they were all zero and the sidecar's path, when `open` had to

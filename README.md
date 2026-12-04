@@ -11,9 +11,10 @@ A lightweight embeddable document database written in Rust, demonstrating log-st
 - **Checksums everywhere** - A CRC-32C on every operation and every frame; `find` never returns silently corrupted data, and `verify` checks the whole file
 - **Crash recovery** - A torn write at the end of the file is detected on the next open and cut off, but never silently: the bytes are saved to a sidecar file and `Database::recovery()` reports the cut. Damage in the middle of the file is reported, never dropped
 - **Versioned file format** - A signature, a format version and feature flags in a header; specified byte by byte in [FORMAT.md](./FORMAT.md)
-- **In-memory indexing** - O(1) document lookup by ID
+- **Ordered in-memory index** - Lookup by ID, and prefix scans and ranges of IDs in key order for structured keys like `ws/<repo>/<id>`
+- **Shareable between threads** - `Arc<Database>`: any number of readers while one writer commits; readers never wait for an fsync, and a batch becomes visible all at once
 - **Manual compaction** - Garbage collection to reclaim disk space, crash-safe (temp file, fsync, atomic rename)
-- **Single writer** - The file is locked while open; a second open fails instead of corrupting the log
+- **One process** - The file is locked while open; a second open fails instead of corrupting the log
 - **BSON storage** - Efficient binary serialization
 - **Data validation** - 16MB document limit, 256-byte ID limit; `_id` must be a string or an ObjectId (any other type is an error that names it, the id is never replaced)
 - **Comprehensive error handling** - Detailed error messages with context
@@ -123,6 +124,168 @@ suite.
 - `WriteBatch` is a plain value that does not borrow the database, so you can
   read with `find` while you build one.
 
+### Prefixes and ranges
+
+Keys are ordered bytewise (for UTF-8 that is also code point order), so a
+structured key such as `ws/<repo>/<id>` makes "everything under this prefix" a
+contiguous run in the index. All of these take `&self` and work on a
+consistent snapshot (see [Concurrency](#concurrency)):
+
+| Call | Returns |
+|------|---------|
+| `scan_prefix(prefix)` | an iterator of `Result<(String, Document)>` in key order; an empty prefix scans everything, a prefix nothing matches is an empty iterator |
+| `range(bounds)` | the same for a range of ids: `"a".."c"`, `"a"..="c"`, `"a"..`, `.."c"`, `..`, or a pair of `Bound`s; a backwards or empty range is empty, never a panic |
+| `ids()`, `ids_with_prefix(prefix)` | the ids only, as a `Vec<String>`; no document is read |
+| `count_prefix(prefix)` | the number of ids with that prefix; no document is read |
+| `list()`, `get_all_documents()` | all ids, all documents, in key order |
+
+Each scan item is its own `Result`: a document that fails its checksum is an
+`Err` for that item and the iterator goes on, and `collect::<Result<Vec<_>>>()`
+stops at the first one. The iterator owns its snapshot, so it can be moved to
+another thread.
+
+```rust
+use std::sync::Arc;
+use std::thread;
+
+use bson::doc;
+use segmentum_core::{Database, Result, WriteBatch};
+
+fn main() -> Result<()> {
+    let path = std::env::temp_dir().join("segmentum-scan-example.sdb");
+    let _ = std::fs::remove_file(&path);
+    let db = Arc::new(Database::open(&path)?);
+
+    // Keys with a structure: everything under one prefix is "one workspace".
+    let mut batch = WriteBatch::new();
+    batch.insert(doc! { "_id": "ws/alpha/1", "state": "running" })?;
+    batch.insert(doc! { "_id": "ws/alpha/2", "state": "queued" })?;
+    batch.insert(doc! { "_id": "ws/beta/1", "state": "done" })?;
+    db.commit(batch)?;
+
+    // All documents under a prefix, in key order, as one snapshot.
+    for item in db.scan_prefix("ws/alpha/") {
+        let (id, document) = item?;
+        println!("{id}: {}", document.get_str("state").unwrap_or("?"));
+    }
+
+    // Ids and counts read no documents at all.
+    println!("{} under ws/", db.count_prefix("ws/"));
+    println!("{:?}", db.ids_with_prefix("ws/beta/"));
+
+    // A range of ids: everything from "ws/alpha/2" up to, not including, "ws/beta/".
+    let ids: Vec<String> = db
+        .range("ws/alpha/2".."ws/beta/")
+        .map(|item| item.map(|(id, _)| id))
+        .collect::<Result<_>>()?;
+    println!("{ids:?}");
+
+    // Readers in other threads never wait for the writer's fsync.
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let db = Arc::clone(&db);
+            thread::spawn(move || db.scan_prefix("ws/").count())
+        })
+        .collect();
+    db.insert(doc! { "_id": "ws/gamma/1", "state": "new" })?;
+    for reader in readers {
+        // Each reader saw a consistent snapshot: with or without the new document.
+        let seen = reader.join().unwrap();
+        assert!(seen == 3 || seen == 4);
+    }
+
+    drop(db);
+    std::fs::remove_file(&path)?;
+    Ok(())
+}
+```
+
+This program is `core/examples/scan_usage.rs`
+(`cargo run -p segmentum-core --example scan_usage`), and
+`Database::scan_prefix` carries a doc test of the same calls.
+
+## Concurrency
+
+`Database` is `Send + Sync` and every method takes `&self`, so an
+`Arc<Database>` can be used from as many threads as you like. One process opens
+the file (it is locked); inside it, any number of threads read while one writes.
+
+```rust
+use std::sync::Arc;
+use bson::doc;
+use segmentum_core::{Database, Result};
+
+fn main() -> Result<()> {
+    let db = Arc::new(Database::open("mydata.sdb")?);
+    let reader = {
+        let db = Arc::clone(&db);
+        std::thread::spawn(move || db.count())
+    };
+    db.insert(doc! { "_id": "a" })?;
+    let _seen = reader.join().unwrap();
+    Ok(())
+}
+```
+
+What is guaranteed:
+
+- **One writer at a time.** `insert`, `update`, `delete`, `commit` and `compact`
+  take turns on an internal mutex. A writer can wait for another writer; a
+  reader never waits for one.
+- **Readers never wait for an fsync.** A commit writes and syncs holding only
+  the writer mutex. It takes the lock that guards the index for writing only
+  for the short moment in which it applies the already durable frame. A reader
+  takes that lock only to look an id up (or to copy a set of entries), and
+  reads the document's bytes afterwards with positional reads (`pread` on Unix,
+  `seek_read` on Windows, never the shared cursor), outside any lock.
+- **Read committed, and durable.** A commit is visible to readers only after
+  it is on stable storage (with `set_sync_on_write(false)`: after it was
+  written; see above). A thread sees its own commit as soon as the call returns.
+- **A batch is visible all at once.** The index is changed under one hold of
+  the write lock, so `find`, `scan_prefix`, `range`, `ids`, `count_prefix` and
+  the rest see a batch completely or not at all, never half of it.
+- **A snapshot is a consistent set of entries, not a transaction.**
+  `scan_prefix`, `range`, `ids`, `ids_with_prefix` and `get_all_documents` copy
+  the matching entries under one hold of the read lock, so they describe the
+  database at one moment. A scan then reads its documents lazily, each with its
+  checksum verified, from the file that snapshot was taken from; commits,
+  deletions and compactions that happen meanwhile do not change what it
+  returns. Two calls are two moments: a scan followed by a `find` (or by
+  another scan) can see different states, and nothing ties them together.
+- **Compaction does not stop readers.** It runs under the writer mutex (writes
+  wait), builds the new file while readers go on reading the old one, and then
+  swaps the file and the index under the write lock, which is a pointer swap. A
+  scan that is still running keeps its own handle to the old file, which stays
+  readable until the scan is dropped, on Linux and on Windows. The old file's
+  disk space is freed only then, and a scan that is kept alive also keeps the
+  database file open and locked after the `Database` itself is dropped.
+- **A panic does not poison the database.** If a thread panics while it holds
+  one of the locks, later calls carry on instead of panicking. That is safe
+  because the state under each lock changes all at once: the end of the log
+  moves only after a frame is durable, a frame that was written but not
+  completed is cut back (also while the panicking thread unwinds), and the
+  index is changed by plain inserts and removals that cannot panic.
+
+What is not:
+
+- **Snapshots cost time and memory in proportion to their size.** Copying the
+  entries of a prefix that matches `k` documents holds the read lock for
+  `O(k)` time and allocates the `k` ids. While it does, a commit that wants to
+  apply its changes waits, and on platforms whose lock prefers a waiting
+  writer, so do new readers. Single lookups hold the lock for a few
+  nanoseconds. Ask for a prefix, not for everything, when the daemon is busy.
+- **No fairness.** Writers queue on a standard mutex; there is no priority and
+  no timeout. A reader that is slow to consume a scan holds only its own
+  memory, not a lock.
+- **A reader can wait for a copy into the operating system's cache.** On
+  Windows a handle serves one request at a time, so a lookup can wait for the
+  `write` of a frame that is being appended (a memory copy of the frame, not a
+  flush) on the same handle. The flush runs on a second handle that no reader
+  uses; with it, lookups that took microseconds took up to half a second
+  while another thread flushed.
+- **One process.** The file is locked exclusively. There is no multi-process
+  access, no async API, and a slow caller blocks only its own thread.
+
 ## Usage
 
 ### Interactive Mode
@@ -172,6 +335,8 @@ Compaction successful.
 - `select` - Show all documents in tabular format (max 50)
 - `select *` - Show ALL documents without limit
 - `select <id>` - Find and display a specific document
+- `scan <prefix>` - Show the documents whose id starts with `<prefix>`, in key order (first 50; `scan <prefix> *` shows all)
+- `count <prefix>` - Count the documents whose id starts with `<prefix>`
 - `update <id> <JSON>` - Update a document
 - `delete <id>` - Delete a document
 - `info` - Show database statistics, format version and fragmentation
@@ -220,7 +385,7 @@ Run an example:
 This project demonstrates key concepts of log-structured storage:
 
 - **Append-only writes** - All operations append to the end of the file
-- **In-memory indexing** - Fast lookups without scanning the file
+- **Ordered in-memory index** - Fast lookups without scanning the file, and a contiguous run of entries for every prefix
 - **Fragmentation** - Old versions accumulate until compaction
 - **Compaction** - Garbage collection that rewrites only live documents
 - **Persistence** - Index is rebuilt from file on startup
@@ -285,8 +450,10 @@ What is not:
   and checksums the whole file, so memory and open time grow with the number
   of documents.
 - **Single process.** The file is locked exclusively while a `Database` is
-  open; there is no concurrent access.
-- **No secondary indexes.** Documents are found by `_id` only.
+  open; threads of that process share it (see [Concurrency](#concurrency)),
+  other processes cannot.
+- **No secondary indexes.** Documents are found by `_id`, and by prefix or
+  range of `_id`; there is no query on other fields.
 - **Space is reclaimed only by `compact`**, which you call yourself.
 
 The format costs bytes: a one-document frame adds 23 bytes plus the key to the
@@ -325,18 +492,22 @@ The project includes over 200 tests:
 - The file header: wrong signature, a 0.1 file, newer versions, unknown feature flags, a damaged checksum, short files
 - Batches: validation errors that leave the file untouched, ordering, empty batches, the size and operation limits
 - Integrity: every single-bit flip, every overwritten byte and every truncation point of a small database is applied to a copy of the file, and the result has to be an error or a state the database really passed through
-- A seeded model test (thousands of random operations, batches, compactions and reopens, compared with a `BTreeMap` after every step)
+- A seeded model test (thousands of random operations, batches, compactions and reopens, compared with a `BTreeMap` after every step, prefix scans and ranges included), and a multi-threaded variant in which several threads run their own sequences against their own prefixes while watchers check an invariant across keys in every snapshot
+- Concurrency: readers against a committing writer with and without compactions, no snapshot ever seeing half of a batch, scans held across compactions, a reader that completes while a writer is stopped inside its fsync, poisoned locks, and the replaced file staying readable
 - Crash recovery, compaction output and failure points, and `verify` on clean and damaged files
 - The worked example in FORMAT.md, byte for byte
 
 The benchmark in `core/examples/bench.rs` measures single and batched commits
 (with and without fsync), open time, reads, compaction and file size per
-document. Every figure is the median of several runs; point `--dir` at the
+document, and with `ws/...` keys: open time, memory per key, lookups from 1, 4
+and 8 threads with and without a committing writer (with latencies), and prefix
+scans. Every figure is the median of several runs; point `--dir` at the
 disk you care about, because fsync cost is the disk's:
 
 ```bash
 cargo run --release -p segmentum-core --example bench -- --dir /path/on/the/disk
 cargo run --release -p segmentum-core --example bench -- --quick --runs 3
+cargo run --release -p segmentum-core --example bench -- --concurrent
 ```
 
 ## Educational Value

@@ -5,6 +5,28 @@
 //! checksummed commit frame, and a [`WriteBatch`] commits several operations atomically.
 //! The file format is specified in `FORMAT.md` in the repository.
 //!
+//! A [`Database`] is `Send + Sync` and all of its methods take `&self`: share it in an
+//! `Arc` and any number of threads can read while one writes. Keys are ordered, so
+//! [`Database::scan_prefix`] and [`Database::range`] read everything under a prefix or
+//! between two ids, as a consistent snapshot.
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//! use bson::doc;
+//! use segmentum_core::{Database, Result};
+//!
+//! fn main() -> Result<()> {
+//!     let db = Arc::new(Database::open("mydata.sdb")?);
+//!     let reader = {
+//!         let db = Arc::clone(&db);
+//!         std::thread::spawn(move || db.count())
+//!     };
+//!     db.insert(doc! { "_id": "a" })?;
+//!     let _seen = reader.join().unwrap();
+//!     Ok(())
+//! }
+//! ```
+//!
 //! # Example
 //!
 //! ```no_run
