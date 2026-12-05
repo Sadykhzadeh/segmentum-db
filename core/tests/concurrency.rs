@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
+use std::time::Duration;
 
 use bson::{Document, doc};
 use segmentum_core::{Database, WriteBatch};
@@ -68,7 +69,9 @@ fn run(readers: usize, commits: i64, sync: bool, compactor: bool) {
         threads.push(thread::spawn(move || {
             while !done.load(Ordering::Relaxed) {
                 db.compact().unwrap();
-                thread::yield_now();
+                // The writer mutex is not fair: a thread that takes it again at
+                // once can keep every other writer out for a long time.
+                thread::sleep(Duration::from_micros(500));
             }
         }));
     }
