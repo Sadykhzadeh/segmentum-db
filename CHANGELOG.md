@@ -68,10 +68,11 @@ so and is left untouched.
 - `set_sync_on_write` takes `&self`; `info` no longer walks the index.
 - **The index is ordered** (a `BTreeMap`, keys compared bytewise) instead of a
   hash map, so `list()` and `get_all_documents()` are ordered by id. Measured
-  on a million `ws/<16 hex>/<26 chars>` keys: lookups are about 16% slower
-  than with a hash map under the same locking and opening takes about twice as
-  long, in exchange for 18% less memory per key and prefix and range reads.
-  The hash map was never ordered, so nothing could rely on its order.
+  on a million `ws/<16 hex>/<26 chars>` keys: a lookup is about 15% slower
+  than with a hash map under the same locking (8% slower than 0.1's), opening
+  takes about 1.8 times as long, and the index takes 108 bytes per key instead
+  of 132; in exchange there are prefix and range reads. The hash map was never
+  ordered, so nothing could rely on its order.
 - If the final `fsync` of the directory after a compaction fails, the
   compaction is now reported as an error after the new file is already in use
   (before, the database kept writing to the replaced file).

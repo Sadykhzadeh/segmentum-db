@@ -283,6 +283,14 @@ What is not:
   flush) on the same handle. The flush runs on a second handle that no reader
   uses; with it, lookups that took microseconds took up to half a second
   while another thread flushed.
+- **Reads do not scale with threads on Windows.** Windows serves one request
+  at a time on a synchronous file handle, and the exclusive lock the database
+  holds on its file keeps readers from opening handles of their own, so reads
+  from several threads queue up in the kernel. Measured (release build, same
+  machine, 100,000 documents): 1, 4 and 8 reader threads did 175,000, 99,000
+  and 99,000 lookups per second on Windows 11 and 0.85, 3.2 and 4.8 million on
+  Linux (WSL2). Nothing is ever wrong, and a lookup still never waits for an
+  fsync, but if you need many readers at once, run on Linux.
 - **One process.** The file is locked exclusively. There is no multi-process
   access, no async API, and a slow caller blocks only its own thread.
 
