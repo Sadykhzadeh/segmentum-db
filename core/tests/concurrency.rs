@@ -73,22 +73,31 @@ fn run(readers: usize, commits: i64, sync: bool, compactor: bool) {
         }));
     }
 
-    for n in 1..=commits {
+    // Commit at least `commits` versions, and go on until the readers have
+    // read a fair number of documents, so the two really overlap.
+    let wanted = readers * 200;
+    let mut n = 0;
+    while n < commits || (reads.load(Ordering::Relaxed) < wanted && n < commits * 100) {
+        n += 1;
         let mut batch = WriteBatch::new();
         for k in 0..KEYS {
             batch.update(version(k, n));
         }
         db.commit(batch).unwrap();
     }
+    assert!(
+        reads.load(Ordering::Relaxed) >= wanted,
+        "the readers did not get to run: {} reads in {n} commits",
+        reads.load(Ordering::Relaxed)
+    );
     done.store(true, Ordering::Relaxed);
     for t in threads {
         t.join().unwrap();
     }
 
-    assert!(reads.load(Ordering::Relaxed) > 0);
     for k in 0..KEYS {
         let doc = db.find(&format!("ws/repo/{k}")).unwrap().unwrap();
-        assert_eq!(assert_committed(&doc, k), commits);
+        assert_eq!(assert_committed(&doc, k), n);
     }
     assert!(db.verify().unwrap().is_clean());
     drop(db);

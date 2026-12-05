@@ -171,10 +171,14 @@ fn run(seed: u64, threads: usize, steps: usize, sync: bool) {
         .map(|_| {
             let (db, done) = (Arc::clone(&db), Arc::clone(&done));
             thread::spawn(move || {
+                // At least one round, however quickly the workers finish.
                 let mut rounds = 0;
-                while !done.load(Ordering::Relaxed) {
+                loop {
                     watch(&db, threads);
                     rounds += 1;
+                    if done.load(Ordering::Relaxed) {
+                        break;
+                    }
                 }
                 rounds
             })

@@ -972,10 +972,11 @@ impl Database {
         // The new file is the database from here on. Swap the pointers in one
         // short hold of the write lock; what is slow (the copy, the renames
         // and the directory fsync) happens outside it.
-        {
-            let mut state = self.write_state();
-            *state = State::new(new_index, Arc::clone(&new_files), new_len);
-        }
+        // The new state is built, and the old one is dropped (freeing every
+        // key of a large index takes a while), outside the lock.
+        let new_state = State::new(new_index, Arc::clone(&new_files), new_len);
+        let old_state = std::mem::replace(&mut *self.write_state(), new_state);
+        drop(old_state);
         writer.files = new_files;
         writer.end = new_len;
         // The rename has to survive a crash too. If this fails the swap has

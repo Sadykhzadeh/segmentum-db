@@ -100,7 +100,7 @@ so and is left untouched.
 - Tests: every single-bit flip and every truncation point of a database file,
   a seeded model test, header, batch, verify and compaction tests.
 - `bench --recovery` measures the recovery search on a large file (the
-  measured bound is in FORMAT.md).
+  measured bound is in the README).
 - The benchmark in `core/examples/bench.rs` covers commit sizes, open time,
   reads, compaction and file size per document.
 
