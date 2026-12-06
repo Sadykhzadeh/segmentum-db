@@ -57,7 +57,7 @@ A frame is the unit of commit. Everything in it is applied, or none of it.
 
 ```
 +--------------------+----------------------------+----------------+
-| frame header (8)   | operations (payload length)| trailer (4)    |
+| frame header (12)  | operations (payload length)| trailer (4)    |
 +--------------------+----------------------------+----------------+
 ```
 
@@ -67,10 +67,17 @@ A frame is the unit of commit. Everything in it is applied, or none of it.
 |-------:|-----:|----------------|---------------------------------------------------|
 |      0 |    4 | payload length | bytes of operations; at most 67,108,864 (64 MiB)  |
 |      4 |    4 | operation count| 1 to 1,048,576; payload length at least 8 per op  |
+|      8 |    4 | header CRC     | CRC-32C of bytes 0 to 7 of the frame header       |
 
-A frame is therefore at most 8 + 67,108,864 + 4 bytes. The limits are the
+A frame is therefore at most 12 + 67,108,864 + 4 bytes. The limits are the
 largest a writer may produce and the largest a reader accepts. 64 MiB holds
 four documents of the maximum size.
+
+The header CRC exists so that a reader can decide whether an offset starts a
+frame after reading twelve bytes, without reading or checksumming the payload.
+Recovery tests every offset behind a damaged frame, so this check is what
+keeps that search linear (see "Opening a file and recovery"). A header whose
+fields are in range but whose CRC does not match is not a frame.
 
 ### Operations
 
@@ -108,19 +115,20 @@ documents; the redundancy lets an index be built without decoding any BSON.
 
 | Size | Field     | Rule                                                           |
 |-----:|-----------|----------------------------------------------------------------|
-|    4 | frame CRC | CRC-32C over the 8 bytes of the frame header, followed by the operation CRCs of the frame, 4 bytes each, in order |
+|    4 | frame CRC | CRC-32C over the 12 bytes of the frame header (including its CRC), followed by the operation CRCs of the frame, 4 bytes each, in order |
 
-The frame CRC covers the payload length and the operation count (which no
-operation checksum covers) and chains the operation checksums, so it also
-fixes the order and the number of operations. Each operation CRC covers
-everything else.
+The frame CRC covers the frame header (the payload length and the operation
+count, which no operation checksum covers) and chains the operation checksums,
+so it also fixes the order and the number of operations. Each operation CRC
+covers everything else.
 
 ### A frame verifies
 
 A frame **verifies** if and only if all of these hold:
 
-1. the header fields are within the ranges above;
-2. the file contains the whole frame (8 + payload length + 4 bytes);
+1. the header fields are within the ranges above and the header CRC is
+   correct;
+2. the file contains the whole frame (12 + payload length + 4 bytes);
 3. exactly `operation count` operations parse from the payload, each with a
    valid kind, a key length and key (valid UTF-8), a document length in range
    for a put, and a stored operation CRC equal to the CRC of its bytes;
@@ -137,23 +145,23 @@ operations as they are.
 
 ### Worked example
 
-The 92-byte file produced by inserting `{ "_id": "a" }` and then deleting `a`
+The 100-byte file produced by inserting `{ "_id": "a" }` and then deleting `a`
 (two frames of one operation each; the test `format_example` writes exactly
 these bytes):
 
 ```
 0000  89 53 45 47 0d 0a 1a 00  01 00 00 00 00 00 00 00   header: signature, version 1, flags 0
 0010  00 00 00 00 00 00 00 00  00 00 00 00 ba d6 b1 70   reserved, header CRC 0x70b1d6ba
-0020  1c 00 00 00 01 00 00 00                            frame 0: payload 28 bytes, 1 operation
-0028  01 01 00 61 10 00 00 00  10 00 00 00 02 5f 69 64   put, key length 1, key "a", document length 16,
-0038  00 02 00 00 00 61 00 00  dc 7c b2 d0               BSON { _id: "a" }, operation CRC 0xd0b27cdc
-0044  8f 47 c3 12                                        frame CRC 0x12c3478f
-0048  08 00 00 00 01 00 00 00                            frame 1: payload 8 bytes, 1 operation
-0050  02 01 00 61 59 ea ec c1                            delete, key length 1, key "a", operation CRC
-0058  95 80 e2 c6                                        frame CRC
+0020  1c 00 00 00 01 00 00 00  31 97 3d b6               frame 0: payload 28 bytes, 1 operation, header CRC
+002c  01 01 00 61 10 00 00 00  10 00 00 00 02 5f 69 64   put, key length 1, key "a", document length 16,
+003c  00 02 00 00 00 61 00 00  dc 7c b2 d0               BSON { _id: "a" }, operation CRC 0xd0b27cdc
+0048  dd 62 3b ae                                        frame CRC 0xae3b62dd
+004c  08 00 00 00 01 00 00 00  e8 1c 56 13               frame 1: payload 8 bytes, 1 operation, header CRC
+0058  02 01 00 61 59 ea ec c1                            delete, key length 1, key "a", operation CRC
+0060  14 2d f4 a6                                        frame CRC
 ```
 
-The overhead of a one-operation frame is 12 bytes (frame header and trailer)
+The overhead of a one-operation frame is 16 bytes (frame header and trailer)
 plus 11 bytes and the key for a put (kind, key length, document length,
 checksum) or 7 bytes and the key for a delete.
 
@@ -191,7 +199,7 @@ checksum) or 7 bytes and the key for a delete.
    frame that does not verify is applied.
 5. The walk ends either exactly at the end of the file (a clean file) or at
    the first byte `P` that does not begin a verifying frame. Then the rest of
-   the file is searched: **for every offset `q` greater than `P` such that the
+   the file is searched (within the bound below): **for every offset `q` greater than `P` such that the
    file holds a complete frame at `q`, the frame at `q` is tested with the
    verification above.**
    - If some `q` verifies, valid data follows the damaged frame. Cutting the
@@ -230,10 +238,28 @@ frame was complete once, so it is damage to committed data, not a torn write.
 The search covers every offset and not only the declared end of the bad
 frame, because the length field is part of what can be damaged.
 
-The search is cheap: a candidate offset needs a frame header within the
-limits and a known operation kind before anything else is read, so ordinary
-data is rejected after a few bytes, and it runs only when a frame has already
-failed.
+The search is cheap and bounded. A candidate offset needs a frame header
+within the limits, with a correct header CRC, and a known operation kind
+before anything else is read, so ordinary data is rejected after twelve bytes
+and the search takes time linear in the size of the file. Only an offset that
+passes those checks (by a 2^-32 chance in data nobody crafted, or on purpose
+in a crafted file) costs more, and the cost is capped:
+
+- A **candidate** is an offset behind `P` whose twelve header bytes pass the
+  checks above, whose following byte is 1 or 2, and whose whole frame fits in
+  the file. The search adds the full length of every candidate it starts to
+  verify to a running total. If the total would exceed four times the number
+  of bytes from `P + 1` to the end of the file, the search stops with no
+  answer.
+- With no answer the file is treated like one with a valid frame behind the
+  damage: open refuses it and does not modify it, and verification reports
+  corruption. Nothing is cut, so no committed data can be lost this way. An
+  honest file never gets there: it has at most the frame the search is looking
+  for.
+
+The rule matters because verifying a candidate means reading its whole payload,
+and a file built with a valid header at every few bytes, each claiming a large
+payload, would otherwise cost time quadratic in its size.
 
 ### What the rule cannot do
 

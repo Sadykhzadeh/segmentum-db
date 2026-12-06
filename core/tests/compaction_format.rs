@@ -111,9 +111,9 @@ fn large_documents_close_a_frame_early() {
     let report = db.verify().unwrap();
     assert!(report.is_clean());
     assert_eq!((report.frames, report.puts), (3, 3));
-    // The size estimate assumes full frames; here it misses 12 bytes per extra frame.
+    // The size estimate assumes full frames; here it misses 16 bytes per extra frame.
     let info = db.info().unwrap();
-    assert_eq!(info.file_size_bytes - info.estimated_compacted_size, 2 * 12);
+    assert_eq!(info.file_size_bytes - info.estimated_compacted_size, 2 * 16);
     for i in 0..3 {
         assert!(db.find(&format!("big-{i}")).unwrap().is_some());
     }

@@ -105,15 +105,42 @@ fn walk_frames(
     }
 }
 
+/// The recovery search may read and check at most this many bytes of candidate
+/// frames per byte of the range it searches. A frame header carries its own
+/// checksum, so a candidate costs anything only if it passes a 32-bit check by
+/// chance (never, in data nobody crafted) or on purpose; an honest file spends
+/// about one frame's worth, on the frame it finds. A file built to make the
+/// search quadratic runs out of budget after a few candidates instead, and is
+/// refused: the safe direction, since nothing is cut.
+const SEARCH_BUDGET_FACTOR: u64 = 4;
+
+/// Result of [`find_frame_after`].
+#[derive(Debug, PartialEq, Eq)]
+enum Search {
+    /// A frame that verifies completely starts at this offset.
+    Found(u64),
+    /// No offset in the range starts a frame that verifies.
+    NotFound,
+    /// The candidates in the range used up the budget before the search was
+    /// finished: nothing can be said about the rest of the file.
+    TooAmbiguous,
+}
+
 /// Looks for a frame that verifies completely anywhere in `from..file_len`
 /// and returns the offset of the first one. A frame that does not verify
 /// cannot be told apart from a torn write by looking at it alone; a valid
 /// frame behind it can only mean damage in the middle of the file.
-fn find_frame_after(file: &File, from: u64, file_len: u64) -> std::io::Result<Option<u64>> {
+///
+/// The time is linear in the size of the range: every offset is rejected
+/// after reading its twelve header bytes unless the header checksum matches,
+/// and the candidates that pass that are charged against a budget of
+/// [`SEARCH_BUDGET_FACTOR`] times the range (see there).
+fn find_frame_after(file: &File, from: u64, file_len: u64) -> std::io::Result<Search> {
     // Positions examined per window; each window also carries the bytes a
     // candidate header needs beyond its last position.
     const WINDOW: usize = 1 << 20;
     const LOOKAHEAD: usize = FRAME_HEADER_SIZE + 1;
+    let mut budget = file_len.saturating_sub(from) * SEARCH_BUDGET_FACTOR;
     let mut window = vec![0u8; WINDOW + LOOKAHEAD];
     let mut candidate = Vec::new();
     let mut base = from;
@@ -133,10 +160,14 @@ fn find_frame_after(file: &File, from: u64, file_len: u64) -> std::io::Result<Op
             if at + total as u64 > file_len {
                 continue;
             }
+            if (total as u64) > budget {
+                return Ok(Search::TooAmbiguous);
+            }
+            budget -= total as u64;
             candidate.resize(total, 0);
             read_exact_at(file, &mut candidate, at)?;
             if Frame::parse(&candidate).is_ok() {
-                return Ok(Some(at));
+                return Ok(Search::Found(at));
             }
         }
         base += positions as u64;
@@ -144,7 +175,14 @@ fn find_frame_after(file: &File, from: u64, file_len: u64) -> std::io::Result<Op
             break;
         }
     }
-    Ok(None)
+    Ok(Search::NotFound)
+}
+
+/// The text that says why a search gave up, shared by `open` and `verify`.
+fn ambiguous_reason(reason: &str) -> String {
+    format!(
+        "{reason}; the data after it holds too many plausible frame headers to prove that no committed frame follows, so it is treated as damage in the middle of the file and not cut"
+    )
 }
 
 /// What `open` did to the end of a file whose last bytes did not verify. See
@@ -1156,13 +1194,22 @@ fn recover(file: &File, path: &Path) -> Result<(Index, u64, Option<Recovery>)> {
     let mut recovery = None;
     let mut len = file_len;
     if let Some(reason) = walk.failure {
-        if let Some(next) = find_frame_after(file, walk.valid_end + 1, file_len)? {
-            return Err(DbError::CorruptedData {
-                offset: walk.valid_end,
-                reason: format!(
-                    "{reason}; a valid frame follows at offset {next}, so this is damage in the middle of the file and not a torn write"
-                ),
-            });
+        match find_frame_after(file, walk.valid_end + 1, file_len)? {
+            Search::Found(next) => {
+                return Err(DbError::CorruptedData {
+                    offset: walk.valid_end,
+                    reason: format!(
+                        "{reason}; a valid frame follows at offset {next}, so this is damage in the middle of the file and not a torn write"
+                    ),
+                });
+            }
+            Search::TooAmbiguous => {
+                return Err(DbError::CorruptedData {
+                    offset: walk.valid_end,
+                    reason: ambiguous_reason(reason),
+                });
+            }
+            Search::NotFound => {}
         }
         log::warn!(
             "Cutting {} bytes that do not verify off the end of the log (offset {}): {}.",
@@ -1332,11 +1379,12 @@ fn verify_handle(file: &File, file_len: u64) -> Result<VerifyReport> {
     report.verified_bytes = walk.valid_end;
     if let Some(reason) = walk.failure {
         let (kind, reason) = match find_frame_after(file, walk.valid_end + 1, file_len)? {
-            Some(next) => (
+            Search::Found(next) => (
                 ProblemKind::Corruption,
                 format!("{reason}; a valid frame follows at offset {next}"),
             ),
-            None => (
+            Search::TooAmbiguous => (ProblemKind::Corruption, ambiguous_reason(reason)),
+            Search::NotFound => (
                 ProblemKind::TornTail,
                 format!(
                     "{reason}; {} bytes at the end of the file do not verify",

@@ -448,22 +448,26 @@ What is not:
   the `.torn` sidecar and `recovery()` reports the cut. Compaction writes frames
   of at most 100 operations to limit what that can cost. `verify_file` before
   `open` shows such a tail without cutting it.
-- **The recovery search has a measured cost, which is a bound for accidental
-  damage only.** When a frame fails, the rest of the file is searched for a
-  valid frame at every offset. Measured on a 1 GB file of 6.3 million documents
-  in frames of 1000 (release build, warm cache): with damage near the start and
-  valid frames behind it, the search ends at the next frame, in under a
-  millisecond; with a valid first frame and 1 GB of random bytes, zeros or a
-  repeated byte behind it, so that the whole file is searched, `verify_file`
-  takes 0.3 to 0.5 s; with a bit flipped in every one of the 6,271 frames, 0.5
-  s. `open` takes longer in those cases only because it then also saves the
-  tail to the sidecar (1 to 7 s for 1 GB). The search is a sequential pass at
-  about 2 GB/s, and the frame a candidate offset claims is read only if its
-  header and operation kind are plausible. A file crafted so that a plausible
-  header sits at every few bytes with large declared lengths can make the
-  search take far longer, because the format has no checksum over the frame
-  header alone, so do not run `open` on files from an untrusted source.
-  `bench --recovery` repeats the measurement.
+- **The recovery search is bounded, and its cost is measured.** When a frame
+  fails, the rest of the file is searched for a valid frame at every offset.
+  Every frame header carries its own checksum, so an offset that does not start
+  a frame is rejected after twelve bytes, and the search is a sequential pass
+  over the rest of the file. Measured on a 1 GB file of 6.3 million documents
+  in frames of 1000 (release build, warm cache, format before the header
+  checksum): with damage near the start and valid frames behind it, the search
+  ends at the next frame, in under a millisecond; with a valid first frame and
+  1 GB of random bytes, zeros or a repeated byte behind it, so that the whole
+  file is searched, `verify_file` takes 0.3 to 0.5 s; with a bit flipped in
+  every one of the 6,271 frames, 0.5 s. `open` takes longer in those cases only
+  because it then also saves the tail to the sidecar (1 to 7 s for 1 GB). A
+  file crafted to have a valid frame header at every few bytes cannot make the
+  search quadratic: the bytes of such candidates that the search verifies are
+  capped at four times the size of what is left of the file, and past that the
+  file is refused as damaged rather than cut. The tests build several such
+  files at 16 to 72 MiB (a header every 16 bytes, frames that claim the maximum
+  size, frames nested inside each other, a header-shaped pattern at every
+  offset) and check open and `verify_file` against a stated time. `bench
+  --recovery` repeats the measurement.
 - **Unsynced writes.** With `set_sync_on_write(false)` the last commits can be
   lost on power failure until `sync()` is called, and the operating system may
   have written a later frame before an earlier one, in which case open reports

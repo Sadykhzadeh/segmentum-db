@@ -25,8 +25,13 @@ const KNOWN_FEATURES: u32 = 0;
 /// Bytes covered by the header checksum: everything before the checksum itself.
 const HEADER_CRC_OFFSET: usize = HEADER_SIZE - 4;
 
-/// Frame header: payload length (u32) and operation count (u32).
-pub const FRAME_HEADER_SIZE: usize = 8;
+/// Frame header: payload length (u32), operation count (u32) and a CRC-32C of
+/// those eight bytes. The checksum lets a scan reject an offset that does not
+/// start a frame after reading twelve bytes, without touching the payload.
+pub const FRAME_HEADER_SIZE: usize = 12;
+
+/// Bytes of the frame header that its own checksum covers.
+const FRAME_HEADER_CRC_OFFSET: usize = 8;
 
 /// Frame trailer: one CRC-32C.
 pub const FRAME_TRAILER_SIZE: usize = 4;
@@ -141,6 +146,8 @@ impl FrameError {
 }
 
 /// Validates a frame header and returns the total frame length it declares.
+/// The range checks come before the checksum because they are cheaper and
+/// reject almost every offset of ordinary data.
 pub fn declared_frame_len(header: &[u8]) -> std::result::Result<usize, FrameError> {
     if header.len() < FRAME_HEADER_SIZE {
         return Err(FrameError::Truncated);
@@ -152,6 +159,9 @@ pub fn declared_frame_len(header: &[u8]) -> std::result::Result<usize, FrameErro
     }
     if payload > MAX_FRAME_PAYLOAD || payload < count * MIN_OP_SIZE {
         return Err(FrameError::Invalid("payload length out of range"));
+    }
+    if crc32c(&header[..FRAME_HEADER_CRC_OFFSET]) != le_u32(&header[FRAME_HEADER_CRC_OFFSET..]) {
+        return Err(FrameError::Invalid("frame header checksum mismatch"));
     }
     Ok(FRAME_HEADER_SIZE + payload + FRAME_TRAILER_SIZE)
 }
@@ -417,6 +427,9 @@ impl FrameBuilder {
         let payload = (self.buf.len() - FRAME_HEADER_SIZE) as u32;
         self.buf[0..4].copy_from_slice(&payload.to_le_bytes());
         self.buf[4..8].copy_from_slice(&(self.crcs.len() as u32).to_le_bytes());
+        let header_crc = crc32c(&self.buf[..FRAME_HEADER_CRC_OFFSET]);
+        self.buf[FRAME_HEADER_CRC_OFFSET..FRAME_HEADER_SIZE]
+            .copy_from_slice(&header_crc.to_le_bytes());
         let mut crc = crc32c(&self.buf[..FRAME_HEADER_SIZE]);
         for op_crc in &self.crcs {
             crc = crc32c_append(crc, &op_crc.to_le_bytes());
@@ -560,16 +573,45 @@ mod tests {
 
     #[test]
     fn malformed_frame_headers_are_refused() {
+        let seal = |header: &mut [u8; FRAME_HEADER_SIZE]| {
+            let crc = crc32c(&header[..FRAME_HEADER_CRC_OFFSET]);
+            header[FRAME_HEADER_CRC_OFFSET..].copy_from_slice(&crc.to_le_bytes());
+        };
         let mut header = [0u8; FRAME_HEADER_SIZE];
+        seal(&mut header);
         assert!(declared_frame_len(&header).is_err()); // zero operations
         header[4] = 1;
+        seal(&mut header);
         assert!(declared_frame_len(&header).is_err()); // payload too small for one op
         header[0..4].copy_from_slice(&((MAX_FRAME_PAYLOAD + 1) as u32).to_le_bytes());
+        seal(&mut header);
         assert!(declared_frame_len(&header).is_err());
         header[0..4].copy_from_slice(&(MAX_FRAME_PAYLOAD as u32).to_le_bytes());
+        // Right ranges, but the checksum was not updated.
+        assert_eq!(
+            declared_frame_len(&header),
+            Err(FrameError::Invalid("frame header checksum mismatch"))
+        );
+        seal(&mut header);
         assert_eq!(
             declared_frame_len(&header).unwrap(),
             FRAME_OVERHEAD + MAX_FRAME_PAYLOAD
         );
+    }
+
+    #[test]
+    fn every_bit_flip_in_a_frame_header_is_refused() {
+        let mut builder = FrameBuilder::new();
+        builder.push_put("k", &doc_bytes("k")).unwrap();
+        let good = builder.finish();
+        assert!(declared_frame_len(&good).is_ok());
+        for bit in 0..FRAME_HEADER_SIZE * 8 {
+            let mut bad = good.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            assert!(
+                declared_frame_len(&bad[..FRAME_HEADER_SIZE]).is_err(),
+                "bit {bit} was accepted"
+            );
+        }
     }
 }

@@ -378,7 +378,7 @@ fn batch_exactly_at_the_size_limit_is_committed() {
     }
     db.commit(batch).unwrap();
     // Header and trailer of the frame come on top of the payload.
-    assert_eq!(file_len(&path) - before, (MAX_BATCH_BYTES + 12) as u64);
+    assert_eq!(file_len(&path) - before, (MAX_BATCH_BYTES + 16) as u64);
     assert_eq!(db.count(), 4);
     assert_eq!(
         db.find("k2").unwrap().unwrap().to_vec().unwrap().len(),

@@ -169,8 +169,8 @@ fn test_info_estimated_size_calculation() {
     assert!(info.estimated_compacted_size <= info.file_size_bytes);
 
     // With no garbage the only difference is framing: the three single
-    // inserts are three frames, compaction would write one (12 bytes each).
-    assert_eq!(info.file_size_bytes - info.estimated_compacted_size, 2 * 12);
+    // inserts are three frames, compaction would write one (16 bytes each).
+    assert_eq!(info.file_size_bytes - info.estimated_compacted_size, 2 * 16);
 
     // After compaction the estimate is exact.
     db.compact().unwrap();
