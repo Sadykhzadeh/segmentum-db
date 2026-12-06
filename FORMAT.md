@@ -37,8 +37,19 @@ and no frames is an empty database.
 |      0 |    8 | signature     | `89 53 45 47 0D 0A 1A 00`                               |
 |      8 |    4 | version       | `1` for this format                                     |
 |     12 |    4 | feature flags | `0`; every bit is reserved for a future feature         |
-|     16 |   12 | reserved      | all zero                                                |
+|     16 |    8 | database id   | random 64-bit number chosen when the file is created    |
+|     24 |    4 | reserved      | all zero                                                |
 |     28 |    4 | header CRC    | CRC-32C of bytes 0 to 27                                |
+
+The **database id** names this file's history. It is chosen at random when the
+file is created, is never changed by appending frames, and is replaced by a new
+random id when compaction writes a new file: a compacted file is a different
+file, in which every offset has moved. Anything that refers to offsets of a
+file (an index snapshot, see below) records the id and is valid only for the
+file that carries it. The id is not a secret and not a checksum; it only has
+to be unlikely to repeat. The reference implementation draws it from the
+standard library's randomly keyed hasher, fed with the clock, the process id
+and a counter, and never uses 0. A reader accepts any id, including 0.
 
 The signature is chosen the way the PNG signature is: the first byte has the
 high bit set, so the file cannot be mistaken for text and 7-bit transfers
@@ -147,11 +158,12 @@ operations as they are.
 
 The 100-byte file produced by inserting `{ "_id": "a" }` and then deleting `a`
 (two frames of one operation each; the test `format_example` writes exactly
-these bytes):
+these bytes, after replacing the random id of the file it writes, and the header
+CRC that depends on it, with the one shown):
 
 ```
 0000  89 53 45 47 0d 0a 1a 00  01 00 00 00 00 00 00 00   header: signature, version 1, flags 0
-0010  00 00 00 00 00 00 00 00  00 00 00 00 ba d6 b1 70   reserved, header CRC 0x70b1d6ba
+0010  ef cd ab 89 67 45 23 01  00 00 00 00 43 6e ba 4d   database id 0x0123456789abcdef, reserved, header CRC 0x4dba6e43
 0020  1c 00 00 00 01 00 00 00  31 97 3d b6               frame 0: payload 28 bytes, 1 operation, header CRC
 002c  01 01 00 61 10 00 00 00  10 00 00 00 02 5f 69 64   put, key length 1, key "a", document length 16,
 003c  00 02 00 00 00 61 00 00  dc 7c b2 d0               BSON { _id: "a" }, operation CRC 0xd0b27cdc
@@ -186,14 +198,18 @@ checksum) or 7 bytes and the key for a delete.
 
 1. A file of length 0 is a new database: write the header.
 2. A file shorter than 32 bytes is refused as not being a database, unless
-   its bytes are a prefix of the header this implementation writes. That is a
-   creation that was interrupted before the header was complete; it contains
-   no data and the header is written again.
+   its bytes are a prefix of a header: the right signature, version and flags
+   (as far as the file goes), any id, zero reserved bytes, and a header CRC that
+   matches the bytes before it if the file reaches it. That is a creation that
+   was interrupted before the header was complete; it contains no data and a
+   new header, with a new id, is written. Bytes inside the id cannot be checked,
+   so a file that ends inside the id is accepted whatever the id bytes are.
 3. The header is checked, in this order, and the file is refused at the first
    failure: the signature (not a Segmentum database, or one from version 0.1);
    the version (unsupported version); the header CRC (corruption at offset 0);
    the feature flags (unsupported features: any bit set that is not
-   implemented); the reserved bytes (corruption: must be zero).
+   implemented); the reserved bytes (corruption: must be zero). The id is
+   covered by the header CRC and has no other rule.
 4. Frames are read from offset 32. Each frame that verifies is applied to the
    in-memory index, as a whole, after all of it has been checked. Nothing of a
    frame that does not verify is applied.
@@ -319,7 +335,8 @@ Compaction writes a new file next to the database, named after it with
 appear in the old file, in frames of at most 100 operations and 1 MiB of
 payload (a single larger document gets a frame of its own). Every document is
 verified as it is copied; if one fails, compaction stops and the database file
-is untouched. The new file is synced, locked, renamed over the old one, and
+is untouched. The new file carries a new database id, different from the old
+one. It is synced, locked, renamed over the old one, and
 the directory is synced where the platform supports it. A crash at any point
 leaves either the old file complete (with a stray `.compact` file that the next
 compaction overwrites) or the new file complete.

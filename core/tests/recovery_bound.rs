@@ -17,7 +17,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use bson::doc;
-use common::header_bytes;
+use common::{TEST_ID, header_bytes};
 use crc32c::crc32c;
 use segmentum_core::{Database, DbError, HEADER_SIZE, ProblemKind};
 use tempfile::tempdir;
@@ -36,7 +36,7 @@ fn frame_header(payload: u32, count: u32) -> [u8; 12] {
 }
 
 fn database_header() -> [u8; HEADER_SIZE] {
-    header_bytes(1, 0, [0; 12])
+    header_bytes(1, 0, TEST_ID, [0; 4])
 }
 
 /// Runs `f` on its own thread and fails the test if it takes longer than

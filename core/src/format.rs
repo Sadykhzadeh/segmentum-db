@@ -75,31 +75,102 @@ fn delete_op_len(key_len: usize) -> usize {
     DELETE_OVERHEAD + key_len
 }
 
-/// The header of a new database file.
-pub fn encode_header() -> [u8; HEADER_SIZE] {
+/// Where the database id sits in the header.
+const ID_OFFSET: usize = 16;
+
+/// Where the reserved bytes after the id start.
+const RESERVED_OFFSET: usize = ID_OFFSET + 8;
+
+/// The header of a new database file with the given id.
+pub fn encode_header(id: u64) -> [u8; HEADER_SIZE] {
     let mut header = [0u8; HEADER_SIZE];
     header[..8].copy_from_slice(&SIGNATURE);
     header[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-    // Feature flags (12..16) and reserved bytes (16..28) stay zero.
+    // Feature flags (12..16) and the reserved bytes (24..28) stay zero.
+    header[ID_OFFSET..RESERVED_OFFSET].copy_from_slice(&id.to_le_bytes());
     let crc = crc32c(&header[..HEADER_CRC_OFFSET]);
     header[HEADER_CRC_OFFSET..].copy_from_slice(&crc.to_le_bytes());
     header
 }
 
-/// True if `bytes` is a strict prefix of the header this build writes: a file
-/// whose creation was interrupted before the header was fully written.
+/// The id stored in a header (not checked: see [`check_header`]).
+pub fn header_id(header: &[u8; HEADER_SIZE]) -> u64 {
+    let mut id = [0u8; 8];
+    id.copy_from_slice(&header[ID_OFFSET..RESERVED_OFFSET]);
+    u64::from_le_bytes(id)
+}
+
+/// A new database id: unlikely to repeat, with no need to be unpredictable.
+///
+/// It comes from the standard library's hasher, whose keys are seeded from
+/// the operating system's random source, fed with the clock, the process id
+/// and a counter, so two calls in one process and two processes at the same
+/// instant still differ. The id only has to tell files apart that were once
+/// the same file (a database and its compacted successor, or a copy of the
+/// file with different history); 64 bits chosen like this repeat with
+/// probability 2^-64 per pair, and nobody gains by guessing one.
+pub fn new_database_id() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+        hasher.write_u32(std::process::id());
+        if let Ok(since) = SystemTime::now().duration_since(UNIX_EPOCH) {
+            hasher.write_u128(since.as_nanos());
+        }
+        let id = hasher.finish();
+        // Zero is what a zeroed or never-initialised header would say.
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+/// True if `bytes` could be the start of a header whose writing was
+/// interrupted: a strict prefix of a header with the right signature, version,
+/// flags and reserved bytes. The id can be anything, and the checksum, once
+/// the bytes before it are complete, must match them.
 pub fn is_partial_header(bytes: &[u8]) -> bool {
-    bytes.len() < HEADER_SIZE && encode_header().starts_with(bytes)
+    if bytes.len() >= HEADER_SIZE {
+        return false;
+    }
+    let mut template = [0u8; HEADER_SIZE];
+    template[..8].copy_from_slice(&SIGNATURE);
+    template[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    let fixed = bytes.len().min(ID_OFFSET);
+    if bytes[..fixed] != template[..fixed] {
+        return false;
+    }
+    if bytes.len() > RESERVED_OFFSET
+        && bytes[RESERVED_OFFSET..bytes.len().min(HEADER_CRC_OFFSET)]
+            .iter()
+            .any(|&b| b != 0)
+    {
+        return false;
+    }
+    if bytes.len() > HEADER_CRC_OFFSET {
+        let crc = crc32c(&bytes[..HEADER_CRC_OFFSET]).to_le_bytes();
+        if bytes[HEADER_CRC_OFFSET..] != crc[..bytes.len() - HEADER_CRC_OFFSET] {
+            return false;
+        }
+    }
+    true
 }
 
 fn le_u32(bytes: &[u8]) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
-/// Checks a header read from disk. Order matters: the signature and the
-/// version are looked at before the checksum, so a file from another version
-/// is reported as such even if its header layout differs.
-pub fn check_header(header: &[u8; HEADER_SIZE]) -> Result<()> {
+/// Checks a header read from disk and returns the database id in it. Order
+/// matters: the signature and the version are looked at before the checksum,
+/// so a file from another version is reported as such even if its header
+/// layout differs.
+pub fn check_header(header: &[u8; HEADER_SIZE]) -> Result<u64> {
     if header[..8] != SIGNATURE {
         return Err(DbError::NotADatabase);
     }
@@ -121,10 +192,13 @@ pub fn check_header(header: &[u8; HEADER_SIZE]) -> Result<()> {
     if unknown != 0 {
         return Err(DbError::UnsupportedFeatures { flags: unknown });
     }
-    if header[16..HEADER_CRC_OFFSET].iter().any(|&b| b != 0) {
+    if header[RESERVED_OFFSET..HEADER_CRC_OFFSET]
+        .iter()
+        .any(|&b| b != 0)
+    {
         return Err(corrupt("reserved header bytes are not zero"));
     }
-    Ok(())
+    Ok(header_id(header))
 }
 
 /// Why a byte range is not a valid frame.
@@ -460,21 +534,23 @@ mod tests {
 
     #[test]
     fn header_round_trips_and_has_the_documented_layout() {
-        let header = encode_header();
+        let header = encode_header(0x0123_4567_89AB_CDEF);
         assert_eq!(header.len(), 32);
         assert_eq!(
             &header[..8],
             &[0x89, b'S', b'E', b'G', 0x0D, 0x0A, 0x1A, 0x00]
         );
         assert_eq!(&header[8..12], &1u32.to_le_bytes());
-        assert!(header[12..28].iter().all(|&b| b == 0));
+        assert!(header[12..16].iter().all(|&b| b == 0));
+        assert_eq!(&header[16..24], &0x0123_4567_89AB_CDEFu64.to_le_bytes());
+        assert!(header[24..28].iter().all(|&b| b == 0));
         assert_eq!(le_u32(&header[28..]), crc32c(&header[..28]));
-        check_header(&header).unwrap();
+        assert_eq!(check_header(&header).unwrap(), 0x0123_4567_89AB_CDEF);
     }
 
     #[test]
     fn every_single_bit_flip_in_the_header_is_refused() {
-        let good = encode_header();
+        let good = encode_header(0x0123_4567_89AB_CDEF);
         for bit in 0..HEADER_SIZE * 8 {
             let mut bad = good;
             bad[bit / 8] ^= 1 << (bit % 8);
@@ -484,12 +560,36 @@ mod tests {
 
     #[test]
     fn partial_headers_are_recognised() {
-        let header = encode_header();
-        for len in 0..HEADER_SIZE {
-            assert!(is_partial_header(&header[..len]));
+        // Whatever the id is, every prefix of the header is a partial header.
+        for id in [0u64, 1, 0x0123_4567_89AB_CDEF, u64::MAX] {
+            let header = encode_header(id);
+            for len in 0..HEADER_SIZE {
+                assert!(is_partial_header(&header[..len]), "id {id} length {len}");
+            }
+            assert!(!is_partial_header(&header));
         }
-        assert!(!is_partial_header(&header));
         assert!(!is_partial_header(b"hello"));
+    }
+
+    #[test]
+    fn a_partial_header_with_a_wrong_checkable_byte_is_not_one() {
+        let header = encode_header(0x0123_4567_89AB_CDEF);
+        for len in 1..HEADER_SIZE {
+            // Bytes of the id cannot be checked; every other byte can.
+            if (ID_OFFSET..RESERVED_OFFSET).contains(&(len - 1)) {
+                continue;
+            }
+            let mut other = header[..len].to_vec();
+            other[len - 1] ^= 0xFF;
+            assert!(!is_partial_header(&other), "length {len}");
+        }
+    }
+
+    #[test]
+    fn new_ids_differ() {
+        let ids: std::collections::HashSet<u64> = (0..10_000).map(|_| new_database_id()).collect();
+        assert_eq!(ids.len(), 10_000);
+        assert!(!ids.contains(&0));
     }
 
     #[test]

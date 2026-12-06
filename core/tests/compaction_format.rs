@@ -149,7 +149,10 @@ fn stray_partial_temp_file_is_ignored_and_replaced() {
         assert!(db.verify().unwrap().is_clean());
         assert!(!tmp.exists(), "the temp file is renamed into place");
         drop(db);
-        assert_eq!(fs::read(&path).unwrap(), compacted);
+        // The same frames; only the header differs, by the new database id.
+        let again = fs::read(&path).unwrap();
+        assert_eq!(&again[HEADER_SIZE..], &compacted[HEADER_SIZE..]);
+        assert_ne!(&again[16..24], &compacted[16..24]);
     }
 }
 

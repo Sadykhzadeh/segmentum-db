@@ -14,7 +14,7 @@ use crate::fileio::{At, read_exact_at, write_all_at};
 use crate::format::{
     FORMAT_VERSION, FRAME_HEADER_SIZE, FRAME_OVERHEAD, Frame, FrameBuilder, HEADER_SIZE,
     MIN_FRAME_SIZE, OpKind, check_header, check_put_op, declared_frame_len, encode_header,
-    is_partial_header, put_op_len,
+    is_partial_header, new_database_id, put_op_len,
 };
 use crate::index::{Index, IndexEntry, document_id};
 use crate::{MAX_DOCUMENT_SIZE, MAX_ID_LENGTH};
@@ -275,6 +275,8 @@ pub struct VerifyProblem {
 pub struct VerifyReport {
     /// Format version of the file; 0 if the header did not verify.
     pub format_version: u32,
+    /// The database id in the header; `None` if the header did not verify.
+    pub database_id: Option<u64>,
     /// File size in bytes.
     pub file_size_bytes: u64,
     /// Frames that verified.
@@ -356,6 +358,8 @@ impl CommitError {
 struct Files {
     data: File,
     flush: File,
+    /// The database id in this file's header (see FORMAT.md).
+    id: u64,
 }
 
 /// What only the one writer touches, behind the writer mutex.
@@ -483,8 +487,8 @@ impl Database {
         })?;
         let flush = OpenOptions::new().write(true).open(&path)?;
 
-        let (index, len, recovery) = recover(&data, &path)?;
-        let files = Arc::new(Files { data, flush });
+        let (index, len, id, recovery) = recover(&data, &path)?;
+        let files = Arc::new(Files { data, flush, id });
         Ok(Database {
             path,
             sync_on_write: AtomicBool::new(true),
@@ -509,6 +513,15 @@ impl Database {
 
     fn write_state(&self) -> RwLockWriteGuard<'_, State> {
         self.state.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The random 64-bit id in the file's header. It is chosen when the file is
+    /// created, stays the same while frames are appended, and is replaced by
+    /// compaction: a compacted file is a different file (every offset has
+    /// moved), and anything that refers to offsets of the old one, such as a
+    /// side file, can tell by the id that it describes another file.
+    pub fn database_id(&self) -> u64 {
+        self.read_state().files.id
     }
 
     /// What `open` removed from the end of the file, if anything. It removes
@@ -1148,11 +1161,11 @@ fn read_document(file: &File, id: &str, entry: IndexEntry) -> Result<Document> {
 /// write a crash cut short, and the file is truncated to the last good
 /// frame so new frames never land behind garbage, after the bytes have been
 /// saved to the sidecar.
-fn recover(file: &File, path: &Path) -> Result<(Index, u64, Option<Recovery>)> {
+fn recover(file: &File, path: &Path) -> Result<(Index, u64, u64, Option<Recovery>)> {
     let file_len = file.metadata()?.len();
     if file_len == 0 {
-        write_header(file, path)?;
-        return Ok((Index::new(), HEADER_SIZE as u64, None));
+        let id = write_header(file, path)?;
+        return Ok((Index::new(), HEADER_SIZE as u64, id, None));
     }
 
     let mut header = [0u8; HEADER_SIZE];
@@ -1163,13 +1176,13 @@ fn recover(file: &File, path: &Path) -> Result<(Index, u64, Option<Recovery>)> {
             // Creation was interrupted before the header was complete; no
             // frame can have been written yet.
             log::warn!("Rewriting an incomplete header ({file_len} bytes).");
-            write_header(file, path)?;
-            return Ok((Index::new(), HEADER_SIZE as u64, None));
+            let id = write_header(file, path)?;
+            return Ok((Index::new(), HEADER_SIZE as u64, id, None));
         }
         return Err(DbError::NotADatabase);
     }
     read_exact_at(file, &mut header, 0)?;
-    check_header(&header)?;
+    let id = check_header(&header)?;
 
     let mut index = Index::new();
     let walk = walk_frames(file, file_len, |pos, frame| {
@@ -1221,7 +1234,7 @@ fn recover(file: &File, path: &Path) -> Result<(Index, u64, Option<Recovery>)> {
         len = walk.valid_end;
     }
     log::info!("Index rebuild finished. {} entries loaded.", index.len());
-    Ok((index, len, recovery))
+    Ok((index, len, id, recovery))
 }
 
 /// Removes the bytes from `offset` to the end of the file. They are saved to
@@ -1246,13 +1259,15 @@ fn cut_tail(file: &File, path: &Path, offset: u64, file_len: u64) -> Result<Reco
     })
 }
 
-/// Writes the header of a new database into an empty (or header-less) file.
-fn write_header(file: &File, path: &Path) -> Result<()> {
+/// Writes the header of a new database, with a new id, into an empty (or
+/// header-less) file and returns the id.
+fn write_header(file: &File, path: &Path) -> Result<u64> {
+    let id = new_database_id();
     file.set_len(0)?;
-    write_all_at(file, &encode_header(), 0)?;
+    write_all_at(file, &encode_header(id), 0)?;
     file.sync_all()?;
     sync_parent_dir(path)?;
-    Ok(())
+    Ok(id)
 }
 
 /// Writes a complete, synced and locked copy of the live documents to
@@ -1274,7 +1289,15 @@ fn write_compacted(state: &State, compact_path: &Path) -> Result<(Arc<Files>, In
     let mut src = BufReader::with_capacity(COMPACT_BUF, At::new(&state.files.data, 0));
     let mut src_pos = 0u64;
     let mut out = BufWriter::with_capacity(COMPACT_BUF, &new_file);
-    out.write_all(&encode_header())?;
+    // A compacted file is a different file: every offset has moved. It gets
+    // its own id, never the old one.
+    let id = loop {
+        let id = new_database_id();
+        if id != state.files.id {
+            break id;
+        }
+    };
+    out.write_all(&encode_header(id))?;
     let mut out_pos = HEADER_SIZE as u64;
     let mut new_index: Index = Index::new();
 
@@ -1330,6 +1353,7 @@ fn write_compacted(state: &State, compact_path: &Path) -> Result<(Arc<Files>, In
         Arc::new(Files {
             data: new_file,
             flush,
+            id,
         }),
         new_index,
         out_pos,
@@ -1340,6 +1364,7 @@ fn write_compacted(state: &State, compact_path: &Path) -> Result<(Arc<Files>, In
 fn verify_handle(file: &File, file_len: u64) -> Result<VerifyReport> {
     let mut report = VerifyReport {
         format_version: 0,
+        database_id: None,
         file_size_bytes: file_len,
         frames: 0,
         operations: 0,
@@ -1360,9 +1385,12 @@ fn verify_handle(file: &File, file_len: u64) -> Result<VerifyReport> {
     }
     let mut header = [0u8; HEADER_SIZE];
     read_exact_at(file, &mut header, 0)?;
-    if let Err(e) = check_header(&header) {
-        report.problem = Some(header_problem(e.to_string()));
-        return Ok(report);
+    match check_header(&header) {
+        Ok(id) => report.database_id = Some(id),
+        Err(e) => {
+            report.problem = Some(header_problem(e.to_string()));
+            return Ok(report);
+        }
     }
     report.format_version = FORMAT_VERSION;
 

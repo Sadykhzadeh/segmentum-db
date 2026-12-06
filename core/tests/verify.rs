@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use bson::doc;
-use common::header_bytes;
+use common::{TEST_ID, header_bytes};
 use segmentum_core::{Database, DbError, HEADER_SIZE, ProblemKind, VerifyReport, WriteBatch};
 use tempfile::tempdir;
 
@@ -202,14 +202,14 @@ fn damaged_header_is_reported_at_offset_zero() {
 
     let cases: Vec<Vec<u8>> = vec![
         {
-            let mut h = header_bytes(1, 0, [0; 12]).to_vec();
+            let mut h = header_bytes(1, 0, TEST_ID, [0; 4]).to_vec();
             h[31] ^= 1;
             h
         },
-        header_bytes(2, 0, [0; 12]).to_vec(),
-        header_bytes(1, 4, [0; 12]).to_vec(),
+        header_bytes(2, 0, TEST_ID, [0; 4]).to_vec(),
+        header_bytes(1, 4, TEST_ID, [0; 4]).to_vec(),
         b"not a database at all, not even close".to_vec(),
-        header_bytes(1, 0, [0; 12])[..20].to_vec(),
+        header_bytes(1, 0, TEST_ID, [0; 4])[..20].to_vec(),
     ];
     for bytes in cases {
         fs::write(&path, &bytes).unwrap();

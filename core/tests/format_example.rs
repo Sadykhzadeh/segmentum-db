@@ -10,7 +10,7 @@ use tempfile::tempdir;
 /// and a delete of `a`.
 const EXAMPLE: [u8; 100] = [
     0x89, 0x53, 0x45, 0x47, 0x0d, 0x0a, 0x1a, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xba, 0xd6, 0xb1, 0x70,
+    0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01, 0x00, 0x00, 0x00, 0x00, 0x43, 0x6e, 0xba, 0x4d,
     0x1c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x31, 0x97, 0x3d, 0xb6, 0x01, 0x01, 0x00, 0x61,
     0x10, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x02, 0x5f, 0x69, 0x64, 0x00, 0x02, 0x00, 0x00,
     0x00, 0x61, 0x00, 0x00, 0xdc, 0x7c, 0xb2, 0xd0, 0xdd, 0x62, 0x3b, 0xae, 0x08, 0x00, 0x00, 0x00,
@@ -18,15 +18,31 @@ const EXAMPLE: [u8; 100] = [
     0x14, 0x2d, 0xf4, 0xa6,
 ];
 
+/// The id in the example, `0x0123456789abcdef` (bytes 16 to 23).
+const EXAMPLE_ID: u64 = 0x0123_4567_89AB_CDEF;
+
+/// The example with another database id: the id and the header checksum
+/// change, nothing else (the frames do not depend on the id).
+fn example_with_id(id: u64) -> [u8; 100] {
+    let mut bytes = EXAMPLE;
+    bytes[16..24].copy_from_slice(&id.to_le_bytes());
+    let crc = crc32c::crc32c(&bytes[..28]);
+    bytes[28..32].copy_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
 #[test]
 fn library_writes_exactly_the_documented_bytes() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("example.sdb");
     let db = Database::open(&path).unwrap();
+    let id = db.database_id();
     db.insert(doc! { "_id": "a" }).unwrap();
     assert!(db.delete("a").unwrap());
     drop(db);
-    assert_eq!(fs::read(&path).unwrap(), EXAMPLE);
+    // The id is random; with the documented id the file is the example.
+    assert_eq!(fs::read(&path).unwrap(), example_with_id(id));
+    assert_eq!(example_with_id(EXAMPLE_ID), EXAMPLE);
 }
 
 #[test]
@@ -37,12 +53,14 @@ fn documented_bytes_open_and_verify() {
     // Only the first frame: the document is there.
     fs::write(&path, &EXAMPLE[..76]).unwrap();
     let db = Database::open(&path).unwrap();
+    assert_eq!(db.database_id(), EXAMPLE_ID);
     assert_eq!(db.find("a").unwrap().unwrap(), doc! { "_id": "a" });
     drop(db);
 
     fs::write(&path, EXAMPLE).unwrap();
     let report = Database::verify_file(&path).unwrap();
     assert!(report.is_clean());
+    assert_eq!(report.database_id, Some(EXAMPLE_ID));
     assert_eq!((report.frames, report.puts, report.deletes), (2, 1, 1));
     assert_eq!(Database::open(&path).unwrap().count(), 0);
 }
