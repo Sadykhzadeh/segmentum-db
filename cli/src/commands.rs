@@ -230,7 +230,7 @@ fn format_bson_value(value: &bson::Bson) -> String {
     match value {
         bson::Bson::String(s) => {
             if s.len() > 50 {
-                format!("\"{}...\"", &s[..47])
+                format!("\"{}...\"", &s[..s.floor_char_boundary(47)])
             } else {
                 format!("\"{}\"", s)
             }
@@ -448,6 +448,35 @@ mod tests {
         let result = execute_command(&db, "select");
         assert!(result.is_ok());
         assert!(result.unwrap().contains("id1"));
+    }
+
+    #[test]
+    fn test_select_cuts_long_strings_on_a_character_boundary() {
+        let (db, _dir) = create_test_db();
+        // Every character is two, three or four bytes, so the cut at byte 47
+        // falls inside one of them.
+        for (id, ch) in [
+            ("two", "\u{e9}"),
+            ("three", "\u{20ac}"),
+            ("four", "\u{1f600}"),
+        ] {
+            db.insert(doc_with_string(id, &ch.repeat(60))).unwrap();
+        }
+        let out = execute_command(&db, "select").unwrap();
+        assert!(out.contains("..."), "{out}");
+        assert!(out.contains('\u{e9}'), "{out}");
+        // A string of exactly 50 bytes is still shown whole.
+        let (db, _dir) = create_test_db();
+        db.insert(doc_with_string("fits", &"x".repeat(50))).unwrap();
+        let out = execute_command(&db, "select").unwrap();
+        assert!(
+            out.contains(&"x".repeat(50)) && !out.contains("..."),
+            "{out}"
+        );
+    }
+
+    fn doc_with_string(id: &str, value: &str) -> bson::Document {
+        bson::doc! { "_id": id, "text": value }
     }
 
     #[test]
