@@ -1,7 +1,7 @@
 //! Integration tests for basic CRUD operations.
 
 use bson::doc;
-use segmentum_core::Database;
+use segmentum::Database;
 use tempfile::tempdir;
 
 #[test]

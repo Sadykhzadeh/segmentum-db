@@ -3,7 +3,7 @@ mod repl;
 
 use clap::Parser;
 use commands::verify_path;
-use segmentum_core::Database;
+use segmentum::Database;
 use std::path::PathBuf;
 
 use repl::{run_repl, run_script};

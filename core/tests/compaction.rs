@@ -1,7 +1,7 @@
 //! Integration tests for database compaction.
 
 use bson::doc;
-use segmentum_core::{Database, HEADER_SIZE};
+use segmentum::{Database, HEADER_SIZE};
 use tempfile::tempdir;
 
 #[test]

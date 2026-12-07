@@ -37,10 +37,10 @@ jobs:
           cargo build --release --locked
           dir=$(mktemp -d)
           for name in blog ecommerce fragmentation_demo; do
-            ./target/release/cli --file "$dir/$name.sdb" --script "examples/$name.sdbl"
+            ./target/release/segmentum --file "$dir/$name.sdb" --script "examples/$name.sdbl"
           done
           # This one is meant to fail; the script must stop with a non-zero exit code.
-          if ./target/release/cli --file "$dir/errors.sdb" --script examples/error_handling_demo.sdbl; then
+          if ./target/release/segmentum --file "$dir/errors.sdb" --script examples/error_handling_demo.sdbl; then
             echo "error_handling_demo.sdbl should have failed" >&2
             exit 1
           fi

@@ -1,7 +1,7 @@
 //! Integration tests for document and ID validation.
 
 use bson::doc;
-use segmentum_core::{Database, DbError, MAX_DOCUMENT_SIZE, MAX_ID_LENGTH};
+use segmentum::{Database, DbError, MAX_DOCUMENT_SIZE, MAX_ID_LENGTH};
 use tempfile::tempdir;
 
 #[test]

@@ -14,9 +14,7 @@ use std::path::{Path, PathBuf};
 use bson::doc;
 use common::{State, state_of};
 use crc32c::crc32c;
-use segmentum_core::{
-    Database, DbError, HEADER_SIZE, OpenReport, Options, SnapshotStatus, WriteBatch,
-};
+use segmentum::{Database, DbError, HEADER_SIZE, OpenReport, Options, SnapshotStatus, WriteBatch};
 use tempfile::{TempDir, tempdir};
 
 // ---- the specification, implemented independently ----

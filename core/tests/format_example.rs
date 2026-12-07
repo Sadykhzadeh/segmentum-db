@@ -3,7 +3,7 @@
 use std::fs;
 
 use bson::doc;
-use segmentum_core::Database;
+use segmentum::Database;
 use tempfile::tempdir;
 
 /// The 100 bytes listed in FORMAT.md: the header, an insert of `{ _id: "a" }`

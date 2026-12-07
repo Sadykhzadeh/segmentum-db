@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use bson::doc;
-use segmentum_core::Database;
+use segmentum::Database;
 use tempfile::tempdir;
 
 fn journal(n: usize) -> (tempfile::TempDir, Database) {

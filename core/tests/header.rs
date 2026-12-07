@@ -7,7 +7,7 @@ use std::path::Path;
 
 use bson::doc;
 use common::{TEST_ID, header_bytes, id_in_file, state_of};
-use segmentum_core::{Database, DbError, FORMAT_VERSION, HEADER_SIZE};
+use segmentum::{Database, DbError, FORMAT_VERSION, HEADER_SIZE};
 use tempfile::tempdir;
 
 fn open_err(path: &Path) -> DbError {

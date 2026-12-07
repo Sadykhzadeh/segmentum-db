@@ -1,7 +1,7 @@
 //! Integration tests for script execution behavior.
 
-use cli::repl::run_script;
-use segmentum_core::Database;
+use segmentum::Database;
+use segmentum_cli::repl::run_script;
 use std::fs;
 use tempfile::tempdir;
 

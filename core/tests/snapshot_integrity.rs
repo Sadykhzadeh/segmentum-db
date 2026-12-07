@@ -14,7 +14,7 @@ use std::path::Path;
 
 use bson::doc;
 use common::{State, state_of};
-use segmentum_core::{Database, DbError, HEADER_SIZE, ProblemKind, WriteBatch};
+use segmentum::{Database, DbError, HEADER_SIZE, ProblemKind, WriteBatch};
 use tempfile::tempdir;
 
 struct History {

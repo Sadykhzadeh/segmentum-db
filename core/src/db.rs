@@ -625,9 +625,9 @@ const DROP_SNAPSHOT_MIN_BYTES: u64 = 64 * 1024;
 /// with [`Options::new`] and the methods below.
 ///
 /// ```
-/// use segmentum_core::{Database, Options};
+/// use segmentum::{Database, Options};
 ///
-/// # fn main() -> segmentum_core::Result<()> {
+/// # fn main() -> segmentum::Result<()> {
 /// # let dir = tempfile::tempdir().unwrap();
 /// let options = Options::new()
 ///     .full_walk(true)                          // ignore the snapshot, check the whole log
@@ -689,7 +689,7 @@ impl Options {
     ///
     /// ```
     /// use bson::doc;
-    /// use segmentum_core::{CompactionPolicy, Database, Options, Result};
+    /// use segmentum::{CompactionPolicy, Database, Options, Result};
     ///
     /// # fn main() -> Result<()> {
     /// # let dir = tempfile::tempdir().unwrap();
@@ -862,7 +862,7 @@ impl Database {
     ///
     /// ```
     /// use bson::doc;
-    /// use segmentum_core::{Database, Result, SnapshotStatus};
+    /// use segmentum::{Database, Result, SnapshotStatus};
     ///
     /// # fn main() -> Result<()> {
     /// # let dir = tempfile::tempdir().unwrap();
@@ -1017,7 +1017,7 @@ impl Database {
     ///
     /// ```
     /// use bson::doc;
-    /// use segmentum_core::{Database, Result};
+    /// use segmentum::{Database, Result};
     ///
     /// # fn main() -> Result<()> {
     /// # let dir = tempfile::tempdir().unwrap();
@@ -1335,9 +1335,9 @@ impl Database {
     ///
     /// ```
     /// use bson::doc;
-    /// use segmentum_core::{Database, WriteBatch};
+    /// use segmentum::{Database, WriteBatch};
     ///
-    /// # fn main() -> segmentum_core::Result<()> {
+    /// # fn main() -> segmentum::Result<()> {
     /// # let dir = tempfile::tempdir().unwrap();
     /// let db = Database::open(dir.path().join("shop.sdb"))?;
     ///
@@ -1503,7 +1503,7 @@ impl Database {
     ///
     /// ```
     /// use bson::doc;
-    /// use segmentum_core::{Database, Result};
+    /// use segmentum::{Database, Result};
     ///
     /// # fn main() -> Result<()> {
     /// # let dir = tempfile::tempdir().unwrap();
@@ -1713,7 +1713,7 @@ impl Database {
     ///
     /// ```
     /// use bson::doc;
-    /// use segmentum_core::{Database, Result};
+    /// use segmentum::{Database, Result};
     ///
     /// # fn main() -> Result<()> {
     /// # let dir = tempfile::tempdir().unwrap();

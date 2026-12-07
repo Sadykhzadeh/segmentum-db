@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::thread;
 
 use bson::doc;
-use segmentum_core::{Database, Result, WriteBatch};
+use segmentum::{Database, Result, WriteBatch};
 
 fn main() -> Result<()> {
     let path = std::env::temp_dir().join("segmentum-scan-example.sdb");

@@ -1,4 +1,4 @@
-use segmentum_core::Database;
+use segmentum::Database;
 use std::fs;
 use std::path::PathBuf;
 

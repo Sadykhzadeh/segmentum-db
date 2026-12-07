@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use bson::{Document, doc};
-use segmentum_core::{Database, DbError, HEADER_SIZE};
+use segmentum::{Database, DbError, HEADER_SIZE};
 use tempfile::tempdir;
 
 type State = BTreeMap<String, Document>;

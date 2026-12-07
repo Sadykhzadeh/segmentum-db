@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use bson::{Document, doc};
 use common::{Rng, State, bytes_of, state_of};
-use segmentum_core::{Database, DbError, Options, WriteBatch};
+use segmentum::{Database, DbError, Options, WriteBatch};
 use tempfile::{TempDir, tempdir};
 
 const ID_POOL: u64 = 24;
@@ -74,7 +74,7 @@ impl Harness {
         // Compact after commits too, so that the policy runs among everything
         // else (and again after every reopen, which resets it to the default).
         self.db()
-            .set_auto_compaction(Some(segmentum_core::CompactionPolicy {
+            .set_auto_compaction(Some(segmentum::CompactionPolicy {
                 min_dead_share: 0.4,
                 min_dead_bytes: 3000,
             }));
@@ -337,10 +337,7 @@ impl Harness {
         assert!(report.is_clean(), "{report:?}");
         // A snapshot that exists never disagrees with the log.
         assert!(
-            !matches!(
-                report.snapshot,
-                segmentum_core::SnapshotStatus::Disagrees { .. }
-            ),
+            !matches!(report.snapshot, segmentum::SnapshotStatus::Disagrees { .. }),
             "{report:?}"
         );
         assert_eq!(report.verified_bytes, report.file_size_bytes);
@@ -361,7 +358,7 @@ impl Harness {
 
     /// Prefix scans, ranges, id lists and counts against the model.
     fn check_scans(&mut self, step: usize) {
-        fn read(scan: segmentum_core::Scan) -> Vec<(String, Vec<u8>)> {
+        fn read(scan: segmentum::Scan) -> Vec<(String, Vec<u8>)> {
             scan.map(|item| {
                 let (id, doc) = item.unwrap();
                 (id, bytes_of(&doc))

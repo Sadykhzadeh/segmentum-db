@@ -1,7 +1,7 @@
 //! Integration tests for database persistence and reopening.
 
 use bson::doc;
-use segmentum_core::{Database, HEADER_SIZE};
+use segmentum::{Database, HEADER_SIZE};
 use tempfile::tempdir;
 
 #[test]

@@ -1,7 +1,7 @@
 //! Integration tests for database info and statistics.
 
 use bson::doc;
-use segmentum_core::{Database, FORMAT_VERSION, HEADER_SIZE};
+use segmentum::{Database, FORMAT_VERSION, HEADER_SIZE};
 use tempfile::tempdir;
 
 #[test]

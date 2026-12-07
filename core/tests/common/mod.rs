@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use segmentum_core::{Database, HEADER_SIZE};
+use segmentum::{Database, HEADER_SIZE};
 
 /// The logical content of a database: id to the exact BSON bytes of the document.
 pub type State = BTreeMap<String, Vec<u8>>;

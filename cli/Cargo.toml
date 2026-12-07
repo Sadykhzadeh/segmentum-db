@@ -1,5 +1,5 @@
 [package]
-name = "cli"
+name = "segmentum-cli"
 version = "0.2.0"
 edition = "2024"
 description = "Command-line REPL and script runner for the Segmentum document database"
@@ -8,16 +8,16 @@ repository.workspace = true
 readme = "../README.md"
 
 [[bin]]
-name = "cli"
+name = "segmentum"
 path = "src/main.rs"
 
 [lib]
-name = "cli"
+name = "segmentum_cli"
 path = "src/lib.rs"
 
 [dependencies]
 # Dependency on the core crate
-segmentum-core = { path = "../core" }
+segmentum = { path = "../core" }
 
 # Dependencies from the workspace
 anyhow = { workspace = true }

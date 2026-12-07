@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use bson::doc;
 use common::{State, bytes_of, state_of};
-use segmentum_core::{Database, DbError, HEADER_SIZE, ProblemKind, WriteBatch};
+use segmentum::{Database, DbError, HEADER_SIZE, ProblemKind, WriteBatch};
 use tempfile::tempdir;
 
 /// A file together with the commit history that produced it.

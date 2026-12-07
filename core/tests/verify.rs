@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use bson::doc;
 use common::{TEST_ID, header_bytes};
-use segmentum_core::{Database, DbError, HEADER_SIZE, ProblemKind, VerifyReport, WriteBatch};
+use segmentum::{Database, DbError, HEADER_SIZE, ProblemKind, VerifyReport, WriteBatch};
 use tempfile::tempdir;
 
 /// Builds a database with single writes, a batch, a delete and an update.

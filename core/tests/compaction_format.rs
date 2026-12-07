@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use bson::doc;
 use common::{State, state_of};
-use segmentum_core::{Database, DbError, HEADER_SIZE};
+use segmentum::{Database, DbError, HEADER_SIZE};
 use tempfile::tempdir;
 
 fn compact_path(path: &Path) -> PathBuf {

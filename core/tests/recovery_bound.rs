@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use bson::doc;
 use common::{TEST_ID, header_bytes};
 use crc32c::crc32c;
-use segmentum_core::{Database, DbError, HEADER_SIZE, ProblemKind};
+use segmentum::{Database, DbError, HEADER_SIZE, ProblemKind};
 use tempfile::tempdir;
 
 const MIB: usize = 1024 * 1024;

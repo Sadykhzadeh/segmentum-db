@@ -6,11 +6,11 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use bson::doc;
-use segmentum_core::Database;
+use segmentum::Database;
 use tempfile::tempdir;
 
 fn cli(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_cli"))
+    Command::new(env!("CARGO_BIN_EXE_segmentum"))
         .args(args)
         .output()
         .unwrap()

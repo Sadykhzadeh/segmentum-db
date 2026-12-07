@@ -1,5 +1,5 @@
 use bson::doc;
-use segmentum_core::{Database, Result, WriteBatch};
+use segmentum::{Database, Result, WriteBatch};
 
 fn main() -> Result<()> {
     let db = Database::open("mydata.sdb")?;

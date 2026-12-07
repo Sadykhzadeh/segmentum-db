@@ -2,7 +2,7 @@
 //! compaction. Every figure is the median of several runs, with the range.
 //!
 //! ```text
-//! cargo run --release -p segmentum-core --example bench -- [--quick] [--runs N] [--dir PATH]
+//! cargo run --release -p segmentum --example bench -- [--quick] [--runs N] [--dir PATH]
 //!     [--keys | --concurrent | --scans | --snapshots | --compaction | --starvation | --recovery]
 //! ```
 //!
@@ -28,7 +28,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bson::{Document, doc};
-use segmentum_core::{Database, HEADER_SIZE, Options, WriteBatch};
+use segmentum::{Database, HEADER_SIZE, Options, WriteBatch};
 use tempfile::TempDir;
 
 /// A document of about 130 bytes: an id, two numbers and a 64-byte payload.

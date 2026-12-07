@@ -13,7 +13,7 @@
 //! ```no_run
 //! use std::sync::Arc;
 //! use bson::doc;
-//! use segmentum_core::{Database, Result};
+//! use segmentum::{Database, Result};
 //!
 //! fn main() -> Result<()> {
 //!     let db = Arc::new(Database::open("mydata.sdb")?);
@@ -30,7 +30,7 @@
 //! # Example
 //!
 //! ```no_run
-//! use segmentum_core::{Database, Result};
+//! use segmentum::{Database, Result};
 //! use bson::doc;
 //!
 //! fn main() -> Result<()> {

@@ -5,8 +5,8 @@
 use std::ops::Bound::{Excluded, Included, Unbounded};
 
 use bson::{Document, doc};
-use segmentum_core::DbError;
-use segmentum_core::{Database, Result, Scan, WriteBatch};
+use segmentum::DbError;
+use segmentum::{Database, Result, Scan, WriteBatch};
 use tempfile::{TempDir, tempdir};
 
 /// Ids that exercise byte order: ASCII, a multi-byte character, one beyond the

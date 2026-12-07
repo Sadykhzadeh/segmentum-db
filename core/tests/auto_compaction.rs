@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bson::doc;
 use common::{State, state_of};
-use segmentum_core::{CompactionPolicy, Database, Options};
+use segmentum::{CompactionPolicy, Database, Options};
 use tempfile::tempdir;
 
 fn policy(share: f64, bytes: u64) -> Option<CompactionPolicy> {

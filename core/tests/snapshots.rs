@@ -20,7 +20,7 @@ use std::thread;
 use std::time::Duration;
 
 use bson::{Document, doc};
-use segmentum_core::{Database, WriteBatch};
+use segmentum::{Database, WriteBatch};
 use tempfile::tempdir;
 
 const TOTAL: i64 = 1000;

@@ -1,5 +1,5 @@
 use bson::doc;
-use segmentum_core::{Database, Result};
+use segmentum::{Database, Result};
 
 fn main() -> Result<()> {
     let db = Database::open("mydata.sdb")?;

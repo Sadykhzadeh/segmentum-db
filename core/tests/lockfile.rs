@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use bson::doc;
-use segmentum_core::{Database, DbError};
+use segmentum::{Database, DbError};
 use tempfile::tempdir;
 
 /// The tests of this file run one at a time. Two of them start child

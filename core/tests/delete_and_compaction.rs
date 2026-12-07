@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 
 use bson::{Document, doc};
-use segmentum_core::Database;
+use segmentum::Database;
 use tempfile::tempdir;
 
 type State = BTreeMap<String, Document>;

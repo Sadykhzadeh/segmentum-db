@@ -16,7 +16,7 @@ use std::thread;
 
 use bson::doc;
 use common::{Rng, bytes_of};
-use segmentum_core::{Database, WriteBatch};
+use segmentum::{Database, WriteBatch};
 use tempfile::tempdir;
 
 const KEY_POOL: u64 = 14;
@@ -219,7 +219,7 @@ fn run(seed: u64, threads: usize, steps: usize, sync: bool) {
     }
     watch(&db, threads);
     drop(db);
-    let db = Database::open_with(&path, segmentum_core::Options::new().full_walk(true)).unwrap();
+    let db = Database::open_with(&path, segmentum::Options::new().full_walk(true)).unwrap();
     for (i, mirror) in mirrors.iter().enumerate() {
         check_prefix(&db, &format!("t{i}/"), mirror, steps + 2);
     }

@@ -1,4 +1,4 @@
-use segmentum_core::{Database, DbError, ProblemKind, VerifyReport};
+use segmentum::{Database, DbError, ProblemKind, VerifyReport};
 use std::collections::BTreeSet;
 use std::path::Path;
 use tabled::{Table, Tabled, settings::Style};

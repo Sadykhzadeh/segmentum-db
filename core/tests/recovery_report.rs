@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use bson::doc;
-use segmentum_core::{Database, DbError};
+use segmentum::{Database, DbError};
 use tempfile::tempdir;
 
 fn sidecar_of(path: &Path) -> PathBuf {

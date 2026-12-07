@@ -4,7 +4,7 @@
 use std::fs;
 
 use bson::{Bson, Document, doc, oid::ObjectId};
-use segmentum_core::{Database, DbError, MAX_ID_LENGTH, WriteBatch};
+use segmentum::{Database, DbError, MAX_ID_LENGTH, WriteBatch};
 use tempfile::tempdir;
 
 /// One value of every BSON type that is not a valid `_id`, with the name the

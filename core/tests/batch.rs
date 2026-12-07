@@ -7,7 +7,7 @@ use std::path::Path;
 
 use bson::{Document, doc};
 use common::{State, bytes_of, state_of};
-use segmentum_core::{
+use segmentum::{
     Database, DbError, MAX_BATCH_BYTES, MAX_BATCH_OPERATIONS, MAX_DOCUMENT_SIZE, WriteBatch,
 };
 use tempfile::tempdir;

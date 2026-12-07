@@ -44,7 +44,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: cli-binary
-          path: target/release/cli
+          path: target/release/segmentum
           retention-days: 1
 
   test:
@@ -129,20 +129,20 @@ jobs:
           path: ./target/release/
 
       - name: Make binary executable
-        run: chmod +x ./target/release/cli
+        run: chmod +x ./target/release/segmentum
 
       - name: Test blog example
-        run: ./target/release/cli --file /tmp/test-blog.sdb --script examples/blog.sdbl
+        run: ./target/release/segmentum --file /tmp/test-blog.sdb --script examples/blog.sdbl
 
       - name: Test ecommerce example
-        run: ./target/release/cli --file /tmp/test-shop.sdb --script examples/ecommerce.sdbl
+        run: ./target/release/segmentum --file /tmp/test-shop.sdb --script examples/ecommerce.sdbl
 
       - name: Test fragmentation demo
-        run: ./target/release/cli --file /tmp/test-frag.sdb --script examples/fragmentation_demo.sdbl
+        run: ./target/release/segmentum --file /tmp/test-frag.sdb --script examples/fragmentation_demo.sdbl
 
       - name: Test error handling demo (should fail)
         run: |
-          if ./target/release/cli --file /tmp/test-errors.sdb --script examples/error_handling_demo.sdbl; then
+          if ./target/release/segmentum --file /tmp/test-errors.sdb --script examples/error_handling_demo.sdbl; then
             echo "ERROR: Script should have failed but succeeded"
             exit 1
           else

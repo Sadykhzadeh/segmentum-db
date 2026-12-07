@@ -27,13 +27,13 @@ Build and run the REPL:
 
 ```bash
 cargo build --release
-./target/release/cli --file mydata.sdb
+./target/release/segmentum --file mydata.sdb
 ```
 
 Execute a script:
 
 ```bash
-./target/release/cli --file shop.sdb --script examples/ecommerce.sdbl
+./target/release/segmentum --file shop.sdb --script examples/ecommerce.sdbl
 ```
 
 ## Using it as a library
@@ -43,12 +43,12 @@ Add both crates to `[dependencies]` in your `Cargo.toml`:
 ```toml
 [dependencies]
 bson = "3.1"
-segmentum-core = "0.2.0"
+segmentum = "0.2.0"
 ```
 
 ```rust
 use bson::doc;
-use segmentum_core::{Database, Result};
+use segmentum::{Database, Result};
 
 fn main() -> Result<()> {
     let db = Database::open("mydata.sdb")?;
@@ -76,7 +76,7 @@ documents together, collect the operations in a `WriteBatch` and commit it:
 
 ```rust
 use bson::doc;
-use segmentum_core::{Database, Result, WriteBatch};
+use segmentum::{Database, Result, WriteBatch};
 
 fn main() -> Result<()> {
     let db = Database::open("mydata.sdb")?;
@@ -106,7 +106,7 @@ fn main() -> Result<()> {
 ```
 
 This program is `core/examples/batch_usage.rs`
-(`cargo run -p segmentum-core --example batch_usage`), and `Database::commit`
+(`cargo run -p segmentum --example batch_usage`), and `Database::commit`
 carries a doc test of the same shape, so both are compiled and run by the test
 suite.
 
@@ -151,7 +151,7 @@ use std::sync::Arc;
 use std::thread;
 
 use bson::doc;
-use segmentum_core::{Database, Result, WriteBatch};
+use segmentum::{Database, Result, WriteBatch};
 
 fn main() -> Result<()> {
     let path = std::env::temp_dir().join("segmentum-scan-example.sdb");
@@ -203,7 +203,7 @@ fn main() -> Result<()> {
 ```
 
 This program is `core/examples/scan_usage.rs`
-(`cargo run -p segmentum-core --example scan_usage`), and
+(`cargo run -p segmentum --example scan_usage`), and
 `Database::scan_prefix` carries a doc test of the same calls.
 
 ## Concurrency
@@ -215,7 +215,7 @@ the file (a lock file guards it, see [The lock file](#the-lock-file)); inside it
 ```rust
 use std::sync::Arc;
 use bson::doc;
-use segmentum_core::{Database, Result};
+use segmentum::{Database, Result};
 
 fn main() -> Result<()> {
     let db = Arc::new(Database::open("mydata.sdb")?);
@@ -346,7 +346,7 @@ When one is written:
   `Database::set_checkpoint_every_bytes` later.
 
 ```rust
-use segmentum_core::{Database, Options};
+use segmentum::{Database, Options};
 
 let db = Database::open_with("state.sdb", Options::new().checkpoint_every_bytes(Some(8 << 20)))?;
 // ... run the daemon ...
@@ -419,7 +419,7 @@ behind until compaction rewrites the live documents. `Database::compact()` does
 that on request, and a **policy** can do it for you after a commit:
 
 ```rust
-use segmentum_core::{CompactionPolicy, Database, Options};
+use segmentum::{CompactionPolicy, Database, Options};
 
 let db = Database::open_with(
     "state.sdb",
@@ -464,7 +464,7 @@ remove every key in a prefix or range and return the count, so a growing
 operation journal can be cut by key range:
 
 ```rust
-# let db = segmentum_core::Database::open("state.sdb")?;
+# let db = segmentum::Database::open("state.sdb")?;
 let removed = db.delete_prefix("journal/")?;
 let before_cutoff = db.delete_range("log/".."log/2026-11-03")?;
 ```
@@ -606,7 +606,7 @@ compact
 Run it:
 
 ```bash
-./target/release/cli --file blog.sdb --script commands.sdbl
+./target/release/segmentum --file blog.sdb --script commands.sdbl
 ```
 
 ## Examples
@@ -621,7 +621,7 @@ See the `examples/` directory for ready-to-run scenarios:
 Run an example:
 
 ```bash
-./target/release/cli --file demo.sdb --script examples/fragmentation_demo.sdbl
+./target/release/segmentum --file demo.sdb --script examples/fragmentation_demo.sdbl
 ```
 
 ## Architecture
@@ -801,9 +801,9 @@ long read-lock holders do to a writer (`--starvation`). Every figure is the medi
 disk you care about, because fsync cost is the disk's:
 
 ```bash
-cargo run --release -p segmentum-core --example bench -- --dir /path/on/the/disk
-cargo run --release -p segmentum-core --example bench -- --quick --runs 3
-cargo run --release -p segmentum-core --example bench -- --concurrent
+cargo run --release -p segmentum --example bench -- --dir /path/on/the/disk
+cargo run --release -p segmentum --example bench -- --quick --runs 3
+cargo run --release -p segmentum --example bench -- --concurrent
 ```
 
 ## Educational Value

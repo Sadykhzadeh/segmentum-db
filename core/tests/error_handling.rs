@@ -1,7 +1,7 @@
 //! Integration tests for error handling.
 
 use bson::doc;
-use segmentum_core::{Database, DbError};
+use segmentum::{Database, DbError};
 use tempfile::tempdir;
 
 #[test]

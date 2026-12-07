@@ -1,8 +1,8 @@
 //! Integration tests for complete CLI workflows.
 //! These tests verify end-to-end scenarios with multiple commands.
 
-use cli::commands::execute_command;
-use segmentum_core::Database;
+use segmentum::Database;
+use segmentum_cli::commands::execute_command;
 use tempfile::tempdir;
 
 #[test]
