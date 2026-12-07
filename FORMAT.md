@@ -9,6 +9,14 @@ Format 1 is not compatible with the files of version 0.1, which had no
 signature, no version and no checksums. There is no converter: version 0.1
 files are refused with an explicit message.
 
+A database that is open has up to five other files next to it, named after the
+database file with a suffix appended. None of them holds data that the database
+file does not: `.lock` (empty; the single-process lock, see "Writing"), `.index`
+(the index snapshot, specified at the end of this document), `.index.tmp` (a
+snapshot being written), `.compact` (a compaction being written) and `.torn`
+(bytes cut off the end of a file, see "The sidecar"). Deleting any of them loses
+no data.
+
 ## Conventions
 
 - All integers are unsigned and little-endian.

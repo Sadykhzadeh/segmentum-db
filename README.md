@@ -13,7 +13,9 @@ A lightweight embeddable document database written in Rust, demonstrating log-st
 - **Versioned file format** - A signature, a format version and feature flags in a header; specified byte by byte in [FORMAT.md](./FORMAT.md)
 - **Ordered in-memory index** - Lookup by ID, and prefix scans and ranges of IDs in key order for structured keys like `ws/<repo>/<id>`
 - **Shareable between threads** - `Arc<Database>`: any number of readers while one writer commits; readers never wait for an fsync, and a batch becomes visible all at once
-- **Manual compaction** - Garbage collection to reclaim disk space, crash-safe (temp file, fsync, atomic rename)
+- **Compaction, manual or automatic** - Garbage collection to reclaim disk space, crash-safe (temp file, fsync, atomic rename); a policy can run it after a commit when the file is mostly dead bytes
+- **Fast open** - An index snapshot side file lets open read only the log written since it was taken (1M random-looking keys: 1.1 s to 0.16 s)
+- **Trimming** - `delete_prefix` and `delete_range` remove a key range in bounded atomic frames
 - **One process** - A lock file next to the database is locked while it is open; a second open fails instead of corrupting the log
 - **BSON storage** - Efficient binary serialization
 - **Data validation** - 16MB document limit, 256-byte ID limit; `_id` must be a string or an ObjectId (any other type is an error that names it, the id is never replaced)
@@ -278,20 +280,44 @@ What is not:
 - **No fairness.** Writers queue on a standard mutex; there is no priority and
   no timeout. A reader that is slow to consume a scan holds only its own
   memory, not a lock.
-- **Reads scale with threads, on Windows too, because every file has a pool of
-  read handles.** Windows serves one request at a time on a synchronous file
-  handle, so threads that read through one handle queue up in the kernel, and a
-  read through a handle that is busy flushing waits for the flush. Writes and
-  their fsync therefore have a handle of their own, and reads go through a
-  pool of further handles to the same file, sized from the machine's
-  parallelism (between 2 and 16); a thread always uses the same one, so up to
-  that many reader threads never share a handle. This works because the lock
-  is on a separate file: Windows enforces a lock on a file against every other
-  handle, including the process's own. Compaction opens the pool of the new
-  file before it swaps it in; scans and lookups that hold the old file keep
-  its handles. Measured (release build, Windows 11, 12 logical processors,
-  100,000 documents, median of 5 runs, `bench --concurrent`): see the table
-  under [The lock file](#the-lock-file).
+- **Reader threads beyond the handle pool share handles.** Reads scale with
+  threads on Windows too, because every file has a pool of read handles:
+  Windows serves one request at a time on a synchronous file handle, so threads
+  that read through one handle queue up in the kernel, and a read through a
+  handle that is busy flushing waits for the flush. Writes and their fsync
+  therefore have a handle of their own, and reads go through a pool of further
+  handles to the same file, sized from the machine's parallelism (between 2 and
+  16); a thread always uses the same one, so up to that many reader threads
+  never share a handle, and more of them share, and on Windows queue behind one
+  another. This works because the lock is on a separate file: Windows enforces a
+  lock on a file against every other handle, including the process's own.
+  Compaction opens the pool of the new file before it swaps it in; scans and
+  lookups that hold the old file keep its handles. Measured figures are in the
+  table under [The lock file](#the-lock-file).
+- **A long read-lock holder delays a writer by about the time it holds the
+  lock, and enough of them starve it.** `ids()` and `scan_prefix("")` copy every
+  key under the shared lock, and a commit that wants to apply its changes
+  waits for the copies in progress. Measured on a million `ws/...` keys (release
+  build, Windows 11, writer committing with fsync off so that the lock is what
+  is measured; `bench --starvation`): 
+
+| holders of the read lock | writer commits in 3 s | median | worst |
+|--------------------------|----------------------:|-------:|------:|
+| none | 537,438 | 4 us | 375 ms (a disk stall: the file grows) |
+| 1 thread calling `ids()` in a loop | 142,091 | 5 us | 237 ms |
+| 4 threads calling `ids()` in a loop | 16,010 | 5 us | 424 ms |
+| 4 threads opening `scan_prefix("")` in a loop | 11 | 263 ms | 466 ms |
+
+On Linux (WSL2) the same four cases give 2,503,275, 361,270, 32,049 and 27,403
+commits, with a worst commit of 3 ms, 302 ms, 343 ms and 729 ms. A call to
+`ids()` on a million keys takes 320 ms alone and 445 to 570 ms with four of them
+at once; opening a scan takes 560 ms to 1.25 s under that load. So the worst
+delay of one commit is about one such call, and four threads that do nothing but
+open full scans leave a writer on Windows with a few commits per second.
+  The index was not redesigned for this (a persistent or copy-on-write
+  structure would remove the wait); ask for a prefix, not for everything, and do
+  not scan everything in a loop on several threads while a writer has to keep
+  up.
 - **One process.** The lock file is held exclusively. There is no
   multi-process access, no async API, and a slow caller blocks only its own
   thread.
@@ -315,7 +341,7 @@ When one is written:
   snapshot written now);
 - after every compaction, since a compacted file is a new file;
 - automatically, after a commit, once the log has grown by
-  `DEFAULT_CHECKPOINT_EVERY_BYTES` (32 MiB) since the last one. Change or turn
+  `DEFAULT_CHECKPOINT_EVERY_BYTES` (16 MiB) since the last one. Change or turn
   it off with `Options::checkpoint_every_bytes(Some(n))` / `(None)` at open or
   `Database::set_checkpoint_every_bytes` later.
 
@@ -346,7 +372,31 @@ synced, renamed over the old one and the directory synced, all without holding
 any lock: readers and writers go on. The automatic snapshot is written by the
 thread whose commit crossed the threshold, after it has released the writer
 mutex, so that thread pays for the write and other writers do not wait for it.
-Measured figures are in the table below.
+Measured figures follow.
+
+Open time, small documents (about 30 bytes), release build, warm page cache,
+median of 3 runs; `bench --snapshots`. The snapshot is about 60 bytes per
+random-looking key of 46 bytes (`ws/<16 hex>/<26 characters>`) and 26 bytes per
+sequential key of 12 bytes: the key plus 14.
+
+| keys | log | snapshot | no snapshot | covers 99 % | covers everything |
+|------|----:|---------:|------------:|------------:|------------------:|
+| 100k sequential, Windows | 6 MB | 2 MB | 28.7 ms | 11.5 ms | 9.5 ms |
+| 100k random-looking, Windows | 12 MB | 6 MB | 61.9 ms | 14.9 ms | 13.2 ms |
+| 1M sequential, Windows | 61 MB | 26 MB | 361 ms | 121 ms | 119 ms |
+| 1M random-looking, Windows | 129 MB | 60 MB | 1,121 ms | 164 ms | 155 ms |
+| 1M sequential, Linux (WSL2) | 61 MB | 26 MB | 182 ms | 54 ms | 53 ms |
+| 1M random-looking, Linux (WSL2) | 129 MB | 60 MB | 751 ms | 68 ms | 55 ms |
+
+Writing a snapshot of a million random-looking keys takes 134 ms on Windows
+(745 ms on the WSL2 disk). With a reader and a writer running at the same time,
+the worst `find` during the checkpoint took 75 ms (83 ms on Linux), which is
+the copy of the index: a commit that is waiting for the write lock holds back
+the readers that arrive after it. The commits made during it were not held
+up beyond noise (worst 3.9 ms; 18.6 ms on Linux). The default threshold of
+16 MiB follows from the open times: replaying log costs about 9 ms per MB
+(1.1 s for the 129 MB above), so 16 MiB of log since the last snapshot is about
+what writing a snapshot of a million keys costs.
 
 **What it changes about integrity.** Without a snapshot, open walks and checks
 every frame. With one, open does not read the part of the log the snapshot
@@ -361,6 +411,71 @@ snapshot next to it and check exactly this: every flip is refused at open, cut
 as a torn tail, or leaves an index whose reads are right or checksum errors and
 whose `verify()` reports the damage. If you want the old guarantee at open,
 open with `Options::full_walk(true)`, or run `verify()` after open.
+
+## Automatic compaction and trimming
+
+A log-structured file only grows: every update and delete leaves the old bytes
+behind until compaction rewrites the live documents. `Database::compact()` does
+that on request, and a **policy** can do it for you after a commit:
+
+```rust
+use segmentum_core::{CompactionPolicy, Database, Options};
+
+let db = Database::open_with(
+    "state.sdb",
+    Options::new().auto_compaction(Some(CompactionPolicy {
+        min_dead_share: 0.5,                 // at least half of the file is dead...
+        min_dead_bytes: 64 * 1024 * 1024,    // ...and at least 64 MiB of it
+    })),
+)?;
+db.set_auto_compaction(None); // or change it later; None turns it off
+```
+
+The defaults are the ones shown: with half of the file dead, a compaction copies
+no more bytes than were written since the last one, so writes pay a bounded
+price, and the 64 MiB floor leaves databases that fit in the page cache alone.
+"Dead" is estimated as `Database::info()` estimates it: the file minus what
+compaction would write. The compaction runs in the committing thread, after the
+commit and after the writer mutex is released, exactly like `compact()`:
+readers go on reading the old file and swap to the new one in a pointer
+swap; other writers wait for it. It cannot thrash: after any compaction the next
+automatic one waits until the file has grown by `min_dead_bytes`, whatever the
+estimate says (tested with a policy that would compact at every commit), and an
+automatic compaction that fails does not fail the commit that triggered it.
+
+How long a compaction holds writers (`bench --compaction`, release build,
+Windows 11, half of the documents deleted first, documents of about 30 bytes):
+
+| documents | file | compact() call | writers wait | readers (worst `find`) |
+|----------:|-----:|---------------:|-------------:|-----------------------:|
+| 100,000 | 7 -> 3 MB | 36 ms | up to 32 ms | 0.4 ms (2.3 ms once) |
+| 1,000,000 | 78 -> 30 MB | 386 to 391 ms | 373 to 380 ms (590 ms in one run) | 0.5 ms (26 ms once, at the swap) |
+| 1,000,000, Linux (WSL2) | 78 -> 30 MB | 1,472 ms | 1,235 ms | 34 ms |
+
+(`compact()` includes the snapshot written after the writers were let in. The
+time is proportional to the live data, not to the garbage: that is why the policy
+waits for half of the file to be dead.)
+
+A compaction also writes the snapshot of the new file; that part runs after the
+writer mutex is released.
+
+**Trimming a journal.** `delete_prefix(prefix)` and `delete_range(bounds)`
+remove every key in a prefix or range and return the count, so a growing
+operation journal can be cut by key range:
+
+```rust
+# let db = segmentum_core::Database::open("state.sdb")?;
+let removed = db.delete_prefix("journal/")?;
+let before_cutoff = db.delete_range("log/".."log/2026-11-03")?;
+```
+
+The deletions are committed in key order in frames of at most 1,000 operations,
+each frame atomic and durable, and the writer mutex is released between frames,
+so other writers are held up for one frame at a time and no frame is large. The
+whole call is therefore not atomic: after a crash or an error the first frames
+(the lowest keys) are gone and the rest remain, and calling it again finishes
+the job. Readers see each frame appear whole. The disk space comes back at the
+next compaction, which the policy will run.
 
 ## The lock file
 
@@ -391,15 +506,29 @@ Reads, 1, 4 and 8 reader threads, 100,000 documents, release build, Windows 11
 (AMD Ryzen 5 9600X, 12 logical processors), medians of 5 runs, lookups per
 second; the writer, when present, commits one document at a time with fsync:
 
+Lookups per second, 100,000 documents, release build, median of 7 runs, two
+rounds of each build run alternately on the same machine (AMD Ryzen 5 9600X, 12
+logical processors; the writer, when present, commits one document at a time
+with fsync). Windows 11, `bench --concurrent`:
+
 | readers | idle, before | idle, after | with writer, before | with writer, after |
 |--------:|-------------:|------------:|--------------------:|-------------------:|
-| 1 | 175K | 166K | 151K | 127K |
-| 4 | 106K | 358K | 95K | 261K |
-| 8 | 105K | 423K | 92K | 289K |
+| 1 | 176K, 209K | 206K, 219K | 140K, 213K | 199K, 213K |
+| 4 | 148K, 155K | 443K, 447K | 148K, 144K | 420K, 409K |
+| 8 | 109K, 150K | 462K, 466K | 142K, 151K | 463K, 472K |
 
-On this machine run-to-run variation of the single-reader figure is larger
-than the difference between the builds (the old build alone measured 162K to
-223K in different runs), see the changelog for the interleaved comparison.
+The single-reader figure did not get worse (it varies by 20% from run to run on
+this machine, the old build as much as the new one). Eight threads do about
+three times what one does instead of two thirds of it, and the writer's
+throughput is unchanged (1,514 and 1,522 commits per second alone, before and
+after). Linux (WSL2), same method, before and after, for the claim that the pool
+costs nothing there:
+
+| readers | idle, before | idle, after | with writer, before | with writer, after |
+|--------:|-------------:|------------:|--------------------:|-------------------:|
+| 1 | 715K, 833K | 908K, 798K | 821K, 861K | 917K, 662K |
+| 4 | 3.02M, 3.29M | 3.36M, 3.04M | 3.09M, 2.96M | 3.26M, 2.72M |
+| 8 | 4.81M, 5.04M | 5.40M, 4.92M | 4.82M, 4.55M | 4.98M, 4.36M |
 
 ## Usage
 
@@ -600,20 +729,26 @@ What is not:
   corruption instead of recovering.
 - **Checksums detect accidental damage**, not tampering. There is no
   encryption and no repair: damaged data is reported, not reconstructed.
-- **The whole index lives in memory** (every key and an offset), and open reads
-  and checksums the whole file, so memory and open time grow with the number
-  of documents.
+- **The whole index lives in memory** (every key and an offset), so memory
+  grows with the number of documents (about 108 bytes per `ws/...` key). Open
+  time grows with it, too, but with a snapshot only with the size of the log
+  since the snapshot (see [Index snapshots](#index-snapshots-and-fast-open)).
+  Without one, open reads and checksums the whole file.
 - **Single process.** The lock file is held exclusively while a `Database` is
   open; threads of that process share it (see [Concurrency](#concurrency)),
   other processes cannot.
 - **No secondary indexes.** Documents are found by `_id`, and by prefix or
   range of `_id`; there is no query on other fields.
-- **Space is reclaimed only by `compact`**, which you call yourself.
+- **Space is reclaimed by compaction**, which the default policy runs only once
+  64 MiB of the file are dead and make up half of it (see [Automatic
+  compaction](#automatic-compaction-and-trimming)); until then, or with the
+  policy off, call `compact()` yourself.
 
-The format costs bytes: a one-document frame adds 23 bytes plus the key to the
-BSON (frame header and trailer, and the operation's kind, lengths and
-checksum), a document in a batch adds 11 bytes plus the key, and compaction
-merges documents into frames of up to 100.
+The format costs bytes: a one-document frame adds 27 bytes plus the key to the
+BSON (the 16-byte frame header and trailer, and the operation's kind, lengths
+and checksum), a document in a batch adds 11 bytes plus the key, and compaction
+merges documents into frames of up to 100. A snapshot is about the key plus 14
+bytes per live document, in a file of its own.
 
 ## Development
 
@@ -650,12 +785,19 @@ The project includes over 200 tests:
 - Concurrency: readers against a committing writer with and without compactions, no snapshot ever seeing half of a batch, scans held across compactions, a reader that completes while a writer is stopped inside its fsync, poisoned locks, and the replaced file staying readable
 - Crash recovery, compaction output and failure points, and `verify` on clean and damaged files
 - The worked example in FORMAT.md, byte for byte
+- The recovery search bound: crafted files of 16 to 72 MiB (a valid frame header every 16 bytes, frames that claim the maximum size, frames nested inside one another, a header-shaped pattern at every offset), each opened and verified against a stated time that a quadratic search would miss by hours
+- Fault injection: every file operation of a commit (insert, update, delete, batch), of an explicit sync, of a compaction, of a checkpoint and of a `delete_prefix` fails in turn, alone and in neighbouring pairs, with and without half of a write left behind, and the database has to be fully usable or stopped, never show a failed commit, and reopen to a state the call could have left; a failed automatic compaction does not fail its commit
+- The lock file, including a second process that tries to open a database this one holds and the other way round
+- Index snapshots: the format is implemented a second time in the tests, from FORMAT.md, and the library's snapshot has to match it byte for byte; every bit flip and every truncation of a snapshot gives the database a full walk gives; stale, foreign, later, past-the-end and mid-frame snapshots are ignored; a crash at every point of writing one leaves the old snapshot or none; every bit of a log with a snapshot next to it is flipped (an error, a cut tail, or an index whose reads are right or checksum errors and whose `verify` reports it); the model tests checkpoint, close, reopen with and without the snapshot and compare with a `BTreeMap` after every step
+- Automatic compaction (bounded file size under a hot document, the floor and the share, no thrashing, readers during compaction) and `delete_prefix` / `delete_range` against the model
 
 The benchmark in `core/examples/bench.rs` measures single and batched commits
 (with and without fsync), open time, reads, compaction and file size per
 document, and with `ws/...` keys: open time, memory per key, lookups from 1, 4
-and 8 threads with and without a committing writer (with latencies), and prefix
-scans. Every figure is the median of several runs; point `--dir` at the
+and 8 threads with and without a committing writer (with latencies), prefix
+scans, open with an index snapshot, the cost of writing one, how long a
+compaction holds writers and readers (`--snapshots`, `--compaction`), and what
+long read-lock holders do to a writer (`--starvation`). Every figure is the median of several runs; point `--dir` at the
 disk you care about, because fsync cost is the disk's:
 
 ```bash

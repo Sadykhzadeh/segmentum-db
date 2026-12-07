@@ -9,20 +9,48 @@ so and is left untouched.
 ### Changed
 
 - **File format 1**, specified in [FORMAT.md](./FORMAT.md). The file starts with
-  a 32-byte header holding a signature, the format version, feature flags and a
-  CRC-32C. Open refuses a wrong signature, another version, unknown feature
-  flags and a damaged header.
-- Every write is one commit frame with a CRC-32C on each operation and on the
-  frame. A single insert, update or delete is a frame of one operation.
+  a 32-byte header holding a signature, the format version, feature flags, a
+  random 64-bit database id and a CRC-32C. Open refuses a wrong signature,
+  another version, unknown feature flags and a damaged header. The id is
+  chosen when the file is created, kept when frames are appended and replaced by
+  compaction (a compacted file is a different file); the index snapshot is tied
+  to it.
+- Every write is one commit frame with a CRC-32C on each operation, on the
+  frame, and on the frame header alone. A single insert, update or delete is a frame of one operation.
 - Recovery applies a frame only if all of its checksums verify. A bad frame
   with nothing valid behind it is a torn tail and is cut off, as before. A bad
   frame followed by a valid one is damage in the middle of the file: `open`
   fails with `CorruptedData` naming the offset and no longer risks dropping
   commits that came after it.
 - `find` verifies the checksum of the record it reads.
+- The recovery search behind a damaged frame takes time linear in the size of
+  the file, whatever the file contains. A frame header carries its own CRC-32C,
+  so an offset that does not start a frame is rejected after twelve bytes
+  (before, deciding that meant reading and checksumming a payload, and a crafted
+  file with a plausible header every few bytes made the search quadratic: a
+  16 MB one hung it). Candidates that pass the header check are charged against
+  a budget of four times the searched range; past it the file is refused as
+  damaged rather than cut.
+- **A database that cannot be sure of the end of its file stops writing.** If a
+  failed write cannot be cut back, an fsync fails, or the directory sync after
+  a compaction fails, every later write, `sync` and `compact` returns
+  `DbError::WriteStopped` (and `Database::stopped()` says why) while reads keep
+  working; reopening decides what the file holds. Every file operation of a
+  commit and of a compaction is a numbered point at which the tests make it
+  fail, alone and in pairs, with half of a write left behind.
+- **The single-process lock moved to `<name>.lock`** and the data file is no
+  longer locked, so that every file can have a pool of read handles. Reads
+  scale with threads on Windows (1, 4 and 8 readers: 175K, 106K and 105K lookups
+  per second before; 4 and 8 readers now do 3 to 4 times as many, see the
+  README). A second open fails with the same error as before. The lock is
+  advisory: a program that ignores the lock file is not stopped. The separate
+  flush handle is gone; writes and their fsync share one handle that no reader
+  uses.
+- A zero-filled file of at most 32 bytes is treated like a header cut short: the
+  header is written again.
 - Compaction writes the new format, in frames of at most 100 operations, and
   verifies every document it copies.
-- Open no longer decodes BSON, so it is faster; the file is larger by 23 bytes
+- Open no longer decodes BSON, so it is faster; the file is larger by 27 bytes
   plus the key for every single-operation write (11 bytes plus the key per
   document inside a batch).
 - `DbInfo` has a new field, `format_version`. The size estimate after
@@ -79,6 +107,29 @@ so and is left untouched.
 
 ### Added
 
+- **Index snapshots**: a side file `<name>.index` with the index as of a known
+  offset of the log, so that open reads only the frames after it (1M documents
+  with random-looking keys: 1.12 s to open without, 0.16 s with). Written by
+  `Database::checkpoint()`, by `close(self)` (dropping the database does the same
+  on a best-effort basis once 64 KiB of log are uncovered), after every
+  compaction, and automatically after 16 MiB of log growth (settable, or off).
+  Written atomically; used only if intact, for this file's id, and ending at the
+  verified last frame it recorded, and ignored silently otherwise.
+  `Database::open_with(path, Options)` with `Options::full_walk(true)` opens
+  without it; `Database::open_report()` says how the index was built;
+  `verify` also checks a snapshot against the log (`VerifyReport::snapshot`).
+  With a snapshot, open no longer reads the part of the log it covers, so damage
+  there is found by `find` and by `verify`, not at open. See the README and the
+  specification in FORMAT.md.
+- **Automatic compaction**: after a commit, if the dead bytes are above a share
+  of the file and above an absolute size (`CompactionPolicy`, default half and
+  64 MiB, settable at open and later, or off), the committing thread compacts;
+  readers go on. It waits for the file to grow by the absolute size after each
+  compaction, so it cannot thrash.
+- `Database::delete_prefix` and `Database::delete_range`: remove every key in a
+  prefix or range in frames of at most 1,000 deletions, for trimming a journal.
+- `Database::database_id()`, `Database::stopped()` and `DbError::WriteStopped`.
+
 - `scan_prefix`, `range`, `ids`, `ids_with_prefix` and `count_prefix`: ordered
   reads of everything under a prefix or between two ids, as consistent
   snapshots (the new `Scan` iterator reads its documents lazily and verifies
@@ -103,7 +154,15 @@ so and is left untouched.
 - `bench --recovery` measures the recovery search on a large file (the
   measured bound is in the README).
 - The benchmark in `core/examples/bench.rs` covers commit sizes, open time,
-  reads, compaction and file size per document.
+  reads, compaction and file size per document, and (`--snapshots`,
+  `--compaction`, `--starvation`) open with and without a snapshot, the cost of
+  writing one, how long a compaction holds writers and readers, and what a long
+  read-lock holder does to a writer.
+
+### Fixed
+
+- The CLI `select` command no longer panics when it cuts a long string inside a
+  multi-byte character.
 
 ## 0.1.1
 
