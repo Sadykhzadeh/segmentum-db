@@ -9,6 +9,16 @@ use bson::doc;
 use segmentum_core::{Database, DbError};
 use tempfile::tempdir;
 
+/// The tests of this file run one at a time. Two of them start child
+/// processes, and a process that is forked while another test holds a lock
+/// inherits the lock's file until it executes, which makes the release of that
+/// lock late and a test that checks the release flaky.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn lock_of(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap().to_os_string();
     name.push(".lock");
@@ -31,6 +41,7 @@ fn assert_would_block(result: Result<Database, DbError>) {
 
 #[test]
 fn the_lock_file_is_created_next_to_the_database_and_stays() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = dir.path().join("shop.sdb");
     assert!(!lock_of(&path).exists());
@@ -47,6 +58,7 @@ fn the_lock_file_is_created_next_to_the_database_and_stays() {
 
 #[test]
 fn a_second_open_is_refused_with_the_same_error_as_before() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
     let first = Database::open(&path).unwrap();
@@ -61,6 +73,7 @@ fn a_second_open_is_refused_with_the_same_error_as_before() {
 
 #[test]
 fn the_data_file_itself_is_not_locked() {
+    let _serial = serial();
     // This is what lets every reader have a handle of its own. It also means
     // that the lock protects only against programs that take it.
     let dir = tempdir().unwrap();
@@ -83,6 +96,7 @@ fn the_data_file_itself_is_not_locked() {
 
 #[test]
 fn verify_file_needs_no_lock_file_and_does_not_create_one() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
     let db = Database::open(&path).unwrap();
@@ -97,6 +111,7 @@ fn verify_file_needs_no_lock_file_and_does_not_create_one() {
 
 #[test]
 fn verify_file_coexists_with_shared_holders_but_blocks_open() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
     drop(Database::open(&path).unwrap());
@@ -139,6 +154,7 @@ fn wait_for_ready(child: &mut std::process::Child) {
 
 #[test]
 fn another_process_cannot_open_a_database_this_process_holds() {
+    let _serial = serial();
     if std::env::var_os("SEGMENTUM_LOCK_PATH").is_some() {
         return;
     }
@@ -162,6 +178,7 @@ fn child_tries_to_open() {
 
 #[test]
 fn this_process_cannot_open_a_database_another_process_holds() {
+    let _serial = serial();
     if std::env::var_os("SEGMENTUM_LOCK_PATH").is_some() {
         return;
     }
