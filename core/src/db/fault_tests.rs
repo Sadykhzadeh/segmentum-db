@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use bson::doc;
 use tempfile::tempdir;
@@ -549,4 +550,139 @@ fn writing_a_snapshot_holds_no_lock_readers_or_writers_need() {
         SnapshotStatus::Agrees { entries, .. } => assert_eq!(entries, 50),
         other => panic!("{other:?}"),
     }
+}
+
+/// `delete_prefix` in frames of three over ten keys: every point of the four
+/// commits fails in turn. Whatever happens, the keys that are gone are the
+/// first ones in key order, a whole number of frames of them, and the others
+/// are untouched.
+#[test]
+fn every_point_of_a_delete_prefix() {
+    for sync in [true, false] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("base.sdb");
+        let db = Database::open(&path).unwrap();
+        for i in 0..10 {
+            db.insert(doc! { "_id": format!("j/{i:02}"), "n": i })
+                .unwrap();
+        }
+        db.insert(doc! { "_id": "keep", "n": 99 }).unwrap();
+        drop(db);
+        let bytes = fs::read(&path).unwrap();
+        let open = |bytes: &[u8]| {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("db.sdb");
+            fs::write(&path, bytes).unwrap();
+            let db = Database::open(&path).unwrap();
+            db.set_sync_on_write(sync);
+            db.delete_chunk.store(3, Ordering::Relaxed);
+            (dir, path, db)
+        };
+
+        let (_d, _p, db) = open(&bytes);
+        let before = state_of(&db);
+        db.io.reset();
+        assert_eq!(db.delete_prefix("j/").unwrap(), 10);
+        let n = db.io.seen();
+        let frames_deleted = n / if sync { 2 } else { 1 };
+        assert_eq!(frames_deleted, 4, "10 keys in frames of 3");
+        drop(db);
+
+        // The states that are allowed: the first k frames of the deletion done.
+        let allowed: Vec<State> = (0..=4)
+            .map(|k| {
+                let mut state = before.clone();
+                for i in 0..(3 * k).min(10) {
+                    state.remove(&format!("j/{i:02}"));
+                }
+                state
+            })
+            .collect();
+
+        let mut runs = 0;
+        for (set, partial) in fault_plans(n) {
+            let what = format!("delete_prefix (sync {sync}) fail {set:?} partial {partial}");
+            let (dir, path, db) = open(&bytes);
+            db.io.reset();
+            db.io.fail_at(&set, partial);
+            let result = db.delete_prefix("j/");
+            db.io.stop_failing();
+            assert!(result.is_err(), "{what}: the failure was swallowed");
+            let visible = state_of(&db);
+            assert!(allowed.contains(&visible), "{what}: visible state");
+            assert!(visible.contains_key("keep"), "{what}");
+
+            // Finishing the job, if the database can still write.
+            if db.stopped().is_none() {
+                assert_eq!(
+                    db.delete_prefix("j/").unwrap(),
+                    visible.keys().filter(|k| k.starts_with("j/")).count(),
+                    "{what}"
+                );
+                assert_eq!(db.ids(), ["keep"], "{what}");
+            }
+            drop(db);
+            let reopened = Database::open(&path).unwrap();
+            let state = state_of(&reopened);
+            assert!(
+                state.keys().eq(["keep"]) || allowed.contains(&state),
+                "{what}: reopened state"
+            );
+            assert!(reopened.verify().unwrap().is_clean(), "{what}");
+            drop(dir);
+            runs += 1;
+        }
+        println!("delete_prefix (sync {sync}): {n} points, {runs} fault runs");
+    }
+}
+
+/// An automatic compaction that fails does not fail the commit that triggered
+/// it, and does not stop the database.
+#[test]
+fn a_failing_automatic_compaction_does_not_fail_the_commit() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
+    db.set_auto_compaction(Some(CompactionPolicy {
+        min_dead_share: 0.5,
+        min_dead_bytes: 2000,
+    }));
+    db.insert(doc! { "_id": "hot", "v": 0, "pad": "p".repeat(100) })
+        .unwrap();
+    // Find out where the compaction's rename is among the points of the
+    // commit that triggers it: update until the id changes, noting the log.
+    let id = db.database_id();
+    let mut n = 0;
+    while db.database_id() == id {
+        n += 1;
+        db.io.reset();
+        db.update(doc! { "_id": "hot", "v": n, "pad": "p".repeat(100) })
+            .unwrap();
+        assert!(n < 1000, "the policy never compacted");
+    }
+    let log = db.io.log();
+    let rename = log.iter().position(|name| *name == "rename").unwrap();
+
+    // Do it again with that rename failing.
+    let id = db.database_id();
+    while db.database_id() == id {
+        n += 1;
+        db.io.reset();
+        // The commit's own two points come first; the compaction follows.
+        db.io.fail_at(&[rename], false);
+        let result = db.update(doc! { "_id": "hot", "v": n, "pad": "p".repeat(100) });
+        db.io.stop_failing();
+        result.unwrap();
+        if db.io.log().contains(&"rename") {
+            // The failed rename: the id is unchanged, the commit succeeded,
+            // and the database still writes.
+            assert_eq!(db.database_id(), id);
+            assert!(db.stopped().is_none());
+            db.io.reset();
+            db.update(doc! { "_id": "hot", "v": -1 }).unwrap();
+            assert_eq!(db.find("hot").unwrap().unwrap().get_i32("v").unwrap(), -1);
+            return;
+        }
+        assert!(n < 2000, "the policy never compacted the second time");
+    }
+    panic!("the compaction was not made to fail");
 }

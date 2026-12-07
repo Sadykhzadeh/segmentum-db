@@ -71,6 +71,13 @@ impl Harness {
     }
 
     fn step(&mut self) {
+        // Compact after commits too, so that the policy runs among everything
+        // else (and again after every reopen, which resets it to the default).
+        self.db()
+            .set_auto_compaction(Some(segmentum_core::CompactionPolicy {
+                min_dead_share: 0.4,
+                min_dead_bytes: 3000,
+            }));
         let roll = self.rng.below(100);
         match roll {
             0..=27 => self.insert(),
@@ -262,6 +269,64 @@ impl Harness {
                 assert_eq!(db.open_report().frames_replayed, 0);
                 db.set_sync_on_write(self.sync);
                 self.db = Some(db);
+            }
+            6 => {
+                // Delete a prefix.
+                let prefixes = ["id-1", "id-2", "id-", "x", "id-23", "id-9"];
+                let prefix = prefixes[self.snap_rng.below(prefixes.len() as u64) as usize];
+                let want = self.model.keys().filter(|k| k.starts_with(prefix)).count();
+                assert_eq!(self.db().delete_prefix(prefix).unwrap(), want, "{prefix:?}");
+                self.model.retain(|k, _| !k.starts_with(prefix));
+            }
+            7 => {
+                // Delete a range, of any of the forms, possibly backwards.
+                let ends = [
+                    "", "id-", "id-0", "id-1", "id-12", "id-2", "id-5", "id-9", "z",
+                ];
+                let a = ends[self.snap_rng.below(ends.len() as u64) as usize];
+                let b = ends[self.snap_rng.below(ends.len() as u64) as usize];
+                let low = match self.snap_rng.below(3) {
+                    0 => Bound::Included(a),
+                    1 => Bound::Excluded(a),
+                    _ => Bound::Unbounded,
+                };
+                let high = match self.snap_rng.below(3) {
+                    0 => Bound::Included(b),
+                    1 => Bound::Excluded(b),
+                    _ => Bound::Unbounded,
+                };
+                let inside = |id: &str| {
+                    (match low {
+                        Bound::Included(l) => id >= l,
+                        Bound::Excluded(l) => id > l,
+                        Bound::Unbounded => true,
+                    }) && (match high {
+                        Bound::Included(h) => id <= h,
+                        Bound::Excluded(h) => id < h,
+                        Bound::Unbounded => true,
+                    })
+                };
+                // A backwards range is empty, whatever `inside` says of it.
+                let backwards = match (low, high) {
+                    (Bound::Included(l), Bound::Included(h))
+                    | (Bound::Included(l), Bound::Excluded(h))
+                    | (Bound::Excluded(l), Bound::Included(h)) => l > h,
+                    (Bound::Excluded(l), Bound::Excluded(h)) => l >= h,
+                    _ => false,
+                };
+                let want = if backwards {
+                    0
+                } else {
+                    self.model.keys().filter(|k| inside(k)).count()
+                };
+                assert_eq!(
+                    self.db().delete_range((low, high)).unwrap(),
+                    want,
+                    "{low:?} {high:?}"
+                );
+                if !backwards {
+                    self.model.retain(|k, _| !inside(k));
+                }
             }
             _ => {}
         }

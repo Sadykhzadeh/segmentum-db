@@ -565,6 +565,45 @@ pub struct Database {
     checkpoint_running: AtomicBool,
     /// Set by `close`, so that dropping the value does not do it again.
     closed: AtomicBool,
+    /// When to compact after a commit, if ever.
+    compaction: Mutex<Option<CompactionPolicy>>,
+    /// One automatic compaction at a time.
+    compaction_running: AtomicBool,
+    /// Length of the file when the last compaction ended (0 before the first):
+    /// the next automatic one waits until the file has grown by the policy's
+    /// absolute size, whatever the dead-byte estimate says.
+    compacted_len: AtomicU64,
+    /// Most deletions in one frame of `delete_prefix` / `delete_range`.
+    delete_chunk: AtomicUsize,
+}
+
+/// Most deletions that `delete_prefix` and `delete_range` put in one frame. A
+/// delete takes 7 bytes and the key, so a frame stays under a few hundred KB.
+const DELETE_CHUNK_OPS: usize = 1000;
+
+/// When a commit is followed by a compaction: see [`Options::auto_compaction`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompactionPolicy {
+    /// Compact when at least this share of the file (0.0 to 1.0) is dead:
+    /// bytes that compaction would not write again, estimated the way
+    /// [`Database::info`] does.
+    pub min_dead_share: f64,
+    /// ...and at least this many bytes are dead. This keeps a small file from
+    /// being rewritten over and over.
+    pub min_dead_bytes: u64,
+}
+
+impl Default for CompactionPolicy {
+    /// Half of the file dead, and at least 64 MiB of it. With half of the file
+    /// dead, a compaction copies no more bytes than were written since the
+    /// last one, so writes are slowed by a bounded factor; the floor leaves
+    /// databases that fit in the page cache alone.
+    fn default() -> Self {
+        CompactionPolicy {
+            min_dead_share: 0.5,
+            min_dead_bytes: 64 * 1024 * 1024,
+        }
+    }
 }
 
 /// How much the log has to have grown since the last snapshot before a
@@ -599,6 +638,7 @@ const DROP_SNAPSHOT_MIN_BYTES: u64 = 64 * 1024;
 pub struct Options {
     full_walk: bool,
     checkpoint_every: Option<u64>,
+    auto_compaction: Option<CompactionPolicy>,
 }
 
 impl Default for Options {
@@ -606,6 +646,7 @@ impl Default for Options {
         Options {
             full_walk: false,
             checkpoint_every: Some(DEFAULT_CHECKPOINT_EVERY_BYTES),
+            auto_compaction: Some(CompactionPolicy::default()),
         }
     }
 }
@@ -631,6 +672,18 @@ impl Options {
     /// [`DEFAULT_CHECKPOINT_EVERY_BYTES`].
     pub fn checkpoint_every_bytes(mut self, bytes: Option<u64>) -> Self {
         self.checkpoint_every = bytes;
+        self
+    }
+
+    /// Compacts automatically after a commit when the file is mostly dead
+    /// bytes, by the given policy; `None` turns it off. The default is
+    /// [`CompactionPolicy::default`]. The compaction runs in the committing
+    /// thread, as if it had called [`Database::compact`]: readers go on,
+    /// other writers wait for it. After one, the next automatic one waits until
+    /// the file has grown by the policy's `min_dead_bytes` again, so a policy
+    /// can never make the database compact over and over.
+    pub fn auto_compaction(mut self, policy: Option<CompactionPolicy>) -> Self {
+        self.auto_compaction = policy;
         self
     }
 }
@@ -739,6 +792,10 @@ impl Database {
             checkpoint_every: AtomicU64::new(options.checkpoint_every.unwrap_or(u64::MAX)),
             checkpoint_running: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            compaction: Mutex::new(options.auto_compaction),
+            compaction_running: AtomicBool::new(false),
+            compacted_len: AtomicU64::new(0),
+            delete_chunk: AtomicUsize::new(DELETE_CHUNK_OPS),
         })
     }
 
@@ -858,10 +915,54 @@ impl Database {
         Ok(())
     }
 
-    /// Writes a snapshot if the log has grown enough since the last one. Called
-    /// after a commit, outside the writer mutex, so that other writers go on
-    /// while it is written; the committing thread pays for it.
+    /// Sets the policy for compacting automatically after a commit; `None`
+    /// turns it off. See [`Options::auto_compaction`].
+    pub fn set_auto_compaction(&self, policy: Option<CompactionPolicy>) {
+        *self
+            .compaction
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = policy;
+    }
+
+    /// Compacts if the policy says so. Called after a commit, outside the
+    /// writer mutex; the committing thread pays for it.
+    fn maybe_compact(&self) {
+        let Some(policy) = *self
+            .compaction
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        else {
+            return;
+        };
+        let (len, dead) = {
+            let state = self.read_state();
+            (state.len, dead_bytes(&state))
+        };
+        if dead < policy.min_dead_bytes
+            || (dead as f64) < policy.min_dead_share * len as f64
+            || len < self.compacted_len.load(Ordering::Relaxed) + policy.min_dead_bytes
+            || self.compaction_running.swap(true, Ordering::Acquire)
+        {
+            return;
+        }
+        if let Err(e) = self.compact() {
+            log::warn!("Automatic compaction failed: {e}");
+            // Do not try again until the file has grown.
+            self.compacted_len
+                .store(self.read_state().len, Ordering::Relaxed);
+        }
+        self.compaction_running.store(false, Ordering::Release);
+    }
+
+    /// What runs after a commit, outside the writer mutex: the compaction
+    /// policy, then the snapshot threshold.
     fn after_commit(&self) {
+        self.maybe_compact();
+        self.maybe_checkpoint();
+    }
+
+    /// Writes a snapshot if the log has grown enough since the last one.
+    fn maybe_checkpoint(&self) {
         let every = self.checkpoint_every.load(Ordering::Relaxed);
         if every == u64::MAX {
             return;
@@ -1294,9 +1395,7 @@ impl Database {
         // frames compaction would write. A frame that compaction closes early
         // because of the byte limit (large documents) adds FRAME_OVERHEAD
         // bytes that this estimate leaves out.
-        let frames = doc_count.div_ceil(COMPACT_BATCH_OPS);
-        let estimated_size: u64 =
-            HEADER_SIZE as u64 + (frames * FRAME_OVERHEAD) as u64 + live_bytes;
+        let estimated_size = estimated_compacted_size(doc_count, live_bytes);
 
         // Calculate fragmentation percentage
         let fragmentation = if file_size > 0 {
@@ -1558,8 +1657,133 @@ impl Database {
                 log::warn!("The snapshot after compaction could not be written: {e}");
             }
         }
+        self.compacted_len
+            .store(self.read_state().len, Ordering::Relaxed);
         log::info!("Compaction finished.");
         Ok(())
+    }
+
+    /// Deletes every document whose id starts with `prefix` and returns how
+    /// many there were; an empty prefix deletes everything. This is how a
+    /// growing journal is trimmed by key range.
+    ///
+    /// The deletions are committed in frames of at most 1,000 operations, in
+    /// key order, each frame atomic and durable like any commit, and the
+    /// writer mutex is released between frames, so other writers are not held
+    /// up for the whole deletion and no frame is large. The whole call is
+    /// therefore **not** atomic: after a crash or an error the keys of the
+    /// frames that were committed are gone, which are the first ones in key
+    /// order, and the rest remain. Readers see every frame appear whole.
+    /// Documents added to the range while it runs are deleted if they sort
+    /// after the point the deletion has reached, and kept otherwise. On an
+    /// error (an I/O failure, a stopped database) the documents deleted so far
+    /// stay deleted and the count is lost; call it again to finish.
+    ///
+    /// ```
+    /// use bson::doc;
+    /// use segmentum_core::{Database, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// let db = Database::open(dir.path().join("journal.sdb"))?;
+    /// for i in 0..2500 {
+    ///     db.insert(doc! { "_id": format!("journal/{i:06}"), "op": "step" })?;
+    /// }
+    /// db.insert(doc! { "_id": "registry/main", "n": 1 })?;
+    ///
+    /// // Trim the journal; the registry is not touched.
+    /// assert_eq!(db.delete_prefix("journal/")?, 2500);
+    /// assert_eq!(db.ids(), ["registry/main"]);
+    ///
+    /// // A range of ids works the same way: everything before a cut-off.
+    /// db.insert(doc! { "_id": "log/2026-11-01" })?;
+    /// db.insert(doc! { "_id": "log/2026-11-02" })?;
+    /// db.insert(doc! { "_id": "log/2026-11-03" })?;
+    /// assert_eq!(db.delete_range("log/".."log/2026-11-03")?, 2);
+    /// assert_eq!(db.ids_with_prefix("log/"), ["log/2026-11-03"]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn delete_prefix(&self, prefix: &str) -> Result<usize> {
+        self.delete_matching(Bound::Included(prefix.to_string()), |id| {
+            id.starts_with(prefix)
+        })
+    }
+
+    /// Deletes every document whose id lies in `bounds` (any standard range of
+    /// `&str`, as for [`Database::range`]) and returns how many there were.
+    /// A backwards or empty range deletes nothing. Atomicity is as described
+    /// for [`Database::delete_prefix`]: frame by frame, in key order.
+    pub fn delete_range<'a, R: RangeBounds<&'a str>>(&self, bounds: R) -> Result<usize> {
+        let bounds = (
+            copied_bound(bounds.start_bound()),
+            copied_bound(bounds.end_bound()),
+        );
+        if range_is_empty(bounds) {
+            return Ok(0);
+        }
+        let start = match bounds.0 {
+            Bound::Included(s) => Bound::Included(s.to_string()),
+            Bound::Excluded(s) => Bound::Excluded(s.to_string()),
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        let end = match bounds.1 {
+            Bound::Included(s) => Bound::Included(s.to_string()),
+            Bound::Excluded(s) => Bound::Excluded(s.to_string()),
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        self.delete_matching(start, move |id| match &end {
+            Bound::Included(e) => id <= e.as_str(),
+            Bound::Excluded(e) => id < e.as_str(),
+            Bound::Unbounded => true,
+        })
+    }
+
+    /// The loop behind `delete_prefix` and `delete_range`: from `start`, in
+    /// key order, while `within` holds.
+    fn delete_matching(
+        &self,
+        start: Bound<String>,
+        within: impl Fn(&str) -> bool,
+    ) -> Result<usize> {
+        let chunk = self.delete_chunk.load(Ordering::Relaxed).max(1);
+        let mut cursor = start;
+        let mut total = 0;
+        loop {
+            let keys: Vec<String> = {
+                let mut writer = self.lock_writer();
+                self.check_writable()?;
+                let keys: Vec<String> = {
+                    let state = self.read_state();
+                    let from = match &cursor {
+                        Bound::Included(s) => Bound::Included(s.as_str()),
+                        Bound::Excluded(s) => Bound::Excluded(s.as_str()),
+                        Bound::Unbounded => Bound::Unbounded,
+                    };
+                    state
+                        .index
+                        .range::<str, _>((from, Bound::Unbounded))
+                        .map(|(id, _)| id)
+                        .take_while(|id| within(id))
+                        .take(chunk)
+                        .cloned()
+                        .collect()
+                };
+                if keys.is_empty() {
+                    return Ok(total);
+                }
+                let ops = keys.iter().cloned().map(BatchOp::Delete).collect();
+                self.commit_locked(&mut writer, ops)
+                    .map_err(CommitError::into_batch)?;
+                keys
+            };
+            total += keys.len();
+            self.after_commit();
+            if keys.len() < chunk {
+                return Ok(total);
+            }
+            cursor = Bound::Excluded(keys.into_iter().next_back().unwrap());
+        }
     }
 
     /// Validates document ID against constraints.
@@ -1617,6 +1841,21 @@ impl Drop for Database {
             .unwrap_or_else(PoisonError::into_inner);
         let _ = self.write_snapshot();
     }
+}
+
+/// What compaction would write for `doc_count` live documents of
+/// `live_bytes` encoded bytes: the header, the live records and the framing.
+fn estimated_compacted_size(doc_count: usize, live_bytes: u64) -> u64 {
+    let frames = doc_count.div_ceil(COMPACT_BATCH_OPS);
+    HEADER_SIZE as u64 + (frames * FRAME_OVERHEAD) as u64 + live_bytes
+}
+
+/// Bytes of the file that compaction would not write again.
+fn dead_bytes(state: &State) -> u64 {
+    state.len.saturating_sub(estimated_compacted_size(
+        state.index.len(),
+        state.live_bytes,
+    ))
 }
 
 /// The entries whose key starts with `prefix`, in key order.
