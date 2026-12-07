@@ -320,3 +320,62 @@ fn header_without_any_frames_opens_as_an_empty_database() {
     let db = Database::open(&path).unwrap();
     assert_eq!(db.count(), 0);
 }
+
+#[test]
+fn a_zero_filled_file_no_longer_than_the_header_is_an_interrupted_creation() {
+    for len in 1..=HEADER_SIZE {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db.sdb");
+        fs::write(&path, vec![0u8; len]).unwrap();
+
+        let mut db = Database::open(&path).unwrap();
+        assert!(state_of(&mut db).is_empty(), "length {len}");
+        assert!(db.recovery().is_none(), "length {len}");
+        db.insert(doc! { "_id": "a" }).unwrap();
+        let id = db.database_id();
+        drop(db);
+
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(
+            &bytes[..HEADER_SIZE],
+            &header_bytes(1, 0, id, [0; 4])[..],
+            "length {len}"
+        );
+        assert_ne!(id, 0);
+        assert_eq!(Database::open(&path).unwrap().count(), 1, "length {len}");
+    }
+}
+
+#[test]
+fn every_other_short_file_is_still_refused() {
+    // Zeros with one byte that is not zero, at every position and length: not
+    // a header prefix either (the signature does not match).
+    for len in 1..=HEADER_SIZE {
+        for at in 0..len {
+            let mut bytes = vec![0u8; len];
+            bytes[at] = 1;
+            let err = assert_refused(&bytes);
+            assert!(matches!(err, DbError::NotADatabase), "{len}/{at}: {err}");
+        }
+    }
+    // More than a header's worth of zeros is not an interrupted creation.
+    for len in [HEADER_SIZE + 1, 64, 4096] {
+        let err = assert_refused(&vec![0u8; len]);
+        assert!(matches!(err, DbError::NotADatabase), "length {len}: {err}");
+    }
+}
+
+#[test]
+fn a_zeroed_header_in_front_of_data_is_refused_and_the_file_is_left_alone() {
+    // The zero-file rule is for files with nothing in them: a file that has
+    // frames behind a zeroed header holds data that must not be overwritten.
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a" }).unwrap();
+    drop(db);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[..HEADER_SIZE].fill(0);
+    let err = assert_refused(&bytes);
+    assert!(matches!(err, DbError::NotADatabase), "{err}");
+}

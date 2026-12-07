@@ -1804,16 +1804,20 @@ fn recover(file: &File, path: &Path, options: &Options) -> Result<Recovered> {
     }
 
     let mut header = [0u8; HEADER_SIZE];
-    if file_len < HEADER_SIZE as u64 {
+    if file_len <= HEADER_SIZE as u64 {
         let short = &mut header[..file_len as usize];
         read_exact_at(file, short, 0)?;
-        if is_partial_header(short) {
-            // Creation was interrupted before the header was complete; no
-            // frame can have been written yet.
+        // Creation was interrupted before the header was complete (a prefix of
+        // a header), or on a file system that extends the file before the
+        // bytes land (only zeros, no longer than a header): no frame can have
+        // been written yet, so nothing is lost by writing the header again.
+        if is_partial_header(short) || short.iter().all(|&b| b == 0) {
             log::warn!("Rewriting an incomplete header ({file_len} bytes).");
             return Ok(fresh(write_header(file, path)?));
         }
-        return Err(DbError::NotADatabase);
+        if file_len < HEADER_SIZE as u64 {
+            return Err(DbError::NotADatabase);
+        }
     }
     read_exact_at(file, &mut header, 0)?;
     let id = check_header(&header)?;

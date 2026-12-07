@@ -204,13 +204,16 @@ checksum) or 7 bytes and the key for a delete.
 ## Opening a file and recovery
 
 1. A file of length 0 is a new database: write the header.
-2. A file shorter than 32 bytes is refused as not being a database, unless
-   its bytes are a prefix of a header: the right signature, version and flags
-   (as far as the file goes), any id, zero reserved bytes, and a header CRC that
-   matches the bytes before it if the file reaches it. That is a creation that
-   was interrupted before the header was complete; it contains no data and a
-   new header, with a new id, is written. Bytes inside the id cannot be checked,
-   so a file that ends inside the id is accepted whatever the id bytes are.
+2. A file of at most 32 bytes is refused as not being a database, unless it
+   consists only of zero bytes, or its bytes are a prefix of a header: the right
+   signature, version and flags (as far as the file goes), any id, zero reserved
+   bytes, and a header CRC that matches the bytes before it if the file reaches
+   it. Both are a creation that was interrupted before the header was complete
+   (the zeros are what a file system that extends a file before the bytes land
+   can leave); the file contains no data, and a new header, with a new id, is
+   written. Bytes inside the id cannot be checked, so a file that ends inside the
+   id is accepted whatever the id bytes are. A file of 33 or more bytes is never
+   treated this way, zeros or not.
 3. The header is checked, in this order, and the file is refused at the first
    failure: the signature (not a Segmentum database, or one from version 0.1);
    the version (unsupported version); the header CRC (corruption at offset 0);
