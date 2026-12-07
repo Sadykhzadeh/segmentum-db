@@ -58,6 +58,11 @@ pub enum DbError {
         source: Box<DbError>,
     },
 
+    #[error(
+        "The database stopped accepting writes after an I/O failure ({cause}); the end of its file is in an unknown state, so nothing more is written. Reads still work. Drop the database and open it again: opening checks the file and cuts off whatever does not verify"
+    )]
+    WriteStopped { cause: String },
+
     #[error("Batch is too large: {size} bytes of operations, the maximum is {max} bytes")]
     BatchTooLarge { size: usize, max: usize },
 

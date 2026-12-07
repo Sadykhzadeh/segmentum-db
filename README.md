@@ -400,8 +400,9 @@ This project demonstrates key concepts of log-structured storage:
 
 ### Durability and the file format
 
-The file is a 32-byte header (signature, format version, feature flags,
-CRC-32C) followed by commit frames. [FORMAT.md](./FORMAT.md) specifies it byte
+The file is a 32-byte header (signature, format version, feature flags, a random
+64-bit database id, CRC-32C) followed by commit frames, each with its own header
+checksum. [FORMAT.md](./FORMAT.md) specifies it byte
 by byte, together with the exact recovery rule.
 
 What is guaranteed:
@@ -431,6 +432,24 @@ What is guaranteed:
 - **Damage in the middle is reported, not dropped.** If a valid frame follows
   a bad one, a crash cannot be the cause. Open fails with a `CorruptedData`
   error that names the offset and leaves the file alone.
+- **A failed write never leaves garbage in the middle of the log, and a
+  database that cannot be sure of the end of its file stops writing.** If a
+  frame cannot be written, the file is cut back to the last good end and the
+  next commit can try again (a full disk, say). If the cut-back itself fails, or
+  an fsync fails (so that the outcome of the frame is unknown, and after which
+  an operating system may have dropped the data it could not write, which makes
+  a second fsync or a read-back worthless as proof), or the directory sync after
+  a compaction fails, the database stops accepting writes: every later write,
+  `sync` and `compact` returns `DbError::WriteStopped` with the cause, and
+  `Database::stopped()` says why. Reads keep working on what was committed.
+  Drop the database and open it again: open checks the file and keeps or cuts
+  the frame whose outcome was unknown, according to what is really on the disk.
+  The tests make every file operation of a commit and of a compaction fail, one
+  at a time and in neighbouring pairs, with half of a write left behind, and
+  check that readers never see a failed commit, that the database is either
+  fully usable with its file back at the last good end or stopped, and that
+  after a reopen the state is the one before the call or the one after it and
+  nothing else.
 - **The format identifies itself.** Open refuses a file with a wrong signature
   (including files written by version 0.1, which have no header and are not
   readable; there is no converter), a different format version, feature flags it

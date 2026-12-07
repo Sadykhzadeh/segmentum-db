@@ -186,7 +186,11 @@ checksum) or 7 bytes and the key for a delete.
   previous one was written completely. This ordering is what the recovery rule
   below relies on.
 - If the write or the fsync fails, the writer cuts the file back to where the
-  frame started before it returns the error.
+  frame started before it returns the error. If the cut-back fails, or the
+  fsync failed (so that it is unknown whether the frame reached the disk), the
+  writer must not write another frame to that file: the end of the file is not
+  known. A reader that opens the file afterwards finds out what is there, by the
+  rules below.
 - A new file is created by writing the header, syncing the file and syncing
   its directory.
 - The writer holds an exclusive lock on the file while it is open.

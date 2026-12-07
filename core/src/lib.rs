@@ -62,6 +62,7 @@ mod error;
 mod fileio;
 mod format;
 mod index;
+mod io;
 
 pub use batch::WriteBatch;
 pub use db::{Database, DbInfo, ProblemKind, Recovery, Scan, VerifyProblem, VerifyReport};

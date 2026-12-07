@@ -1,10 +1,12 @@
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions, TryLockError, remove_file, rename};
+use std::fs::{File, OpenOptions, TryLockError, remove_file};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 
 use bson::Document;
 
@@ -17,6 +19,7 @@ use crate::format::{
     is_partial_header, new_database_id, put_op_len,
 };
 use crate::index::{Index, IndexEntry, document_id};
+use crate::io::{Io, sync_parent_dir};
 use crate::{MAX_DOCUMENT_SIZE, MAX_ID_LENGTH};
 
 /// Buffer size for the sequential copy done by compaction.
@@ -34,22 +37,6 @@ const COMPACT_BATCH_BYTES: usize = 1024 * 1024;
 
 /// Buffer size for the sequential reads of recovery and verification.
 const SCAN_BUF: usize = 256 * 1024;
-
-/// Flushes the directory entry of `path` so a rename into it survives a crash.
-/// Windows cannot open a directory as a file; NTFS journals the rename itself.
-#[cfg(unix)]
-fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
-    let dir = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    File::open(dir)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_parent_dir(_path: &Path) -> std::io::Result<()> {
-    Ok(())
-}
 
 /// Outcome of one sequential pass over the frames of a file.
 struct Walk {
@@ -413,17 +400,24 @@ impl State {
 
 /// Cuts the file back to `to` when dropped while armed, so that a frame whose
 /// write or sync failed, or that was interrupted by a panic, never stays in
-/// the file.
+/// the file. If the cut fails the database stops accepting writes: the end of
+/// the file is then not where the writer thinks it is.
 struct CutBack<'a> {
+    io: &'a Io,
     file: &'a File,
     to: u64,
+    stopped: &'a OnceLock<String>,
     armed: bool,
 }
 
 impl Drop for CutBack<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = self.file.set_len(self.to);
+        if self.armed
+            && let Err(e) = self.io.set_len(self.file, self.to)
+        {
+            let _ = self.stopped.set(format!(
+                "a frame that failed could not be cut off the end of the file: {e}"
+            ));
         }
     }
 }
@@ -466,6 +460,11 @@ pub struct Database {
     recovery: Option<Recovery>,
     #[cfg(test)]
     pub(crate) hooks: Hooks,
+    /// Every fallible file operation of the write path goes through this.
+    io: Io,
+    /// Why the database stopped accepting writes, once it has. Set at most
+    /// once and never cleared: a stopped database is dropped and reopened.
+    stopped: OnceLock<String>,
 }
 
 impl Database {
@@ -500,7 +499,41 @@ impl Database {
             recovery,
             #[cfg(test)]
             hooks: Hooks::default(),
+            io: Io::default(),
+            stopped: OnceLock::new(),
         })
+    }
+
+    /// Why the database no longer accepts writes, or `None` while it does.
+    ///
+    /// A database stops when an I/O failure leaves the end of the file in a
+    /// state the writer cannot vouch for: a frame that failed to write and
+    /// could not be cut off again, a failed fsync (after which the operating
+    /// system may have dropped the data it could not write, so neither the
+    /// frame nor any later fsync can be trusted), or a failed directory sync
+    /// after compaction. From then on every write, [`Database::sync`] and
+    /// [`Database::compact`] return
+    /// [`DbError::WriteStopped`], while reads keep working on what was
+    /// committed. Reopen the database to continue: recovery checks the file
+    /// and cuts off whatever does not verify.
+    pub fn stopped(&self) -> Option<&str> {
+        self.stopped.get().map(String::as_str)
+    }
+
+    /// The error every write returns once the database has stopped.
+    fn check_writable(&self) -> Result<()> {
+        match self.stopped.get() {
+            Some(cause) => Err(DbError::WriteStopped {
+                cause: cause.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Stops accepting writes (the first cause is kept).
+    fn stop(&self, cause: String) {
+        log::error!("The database stops accepting writes: {cause}");
+        let _ = self.stopped.set(cause);
     }
 
     fn lock_writer(&self) -> MutexGuard<'_, Writer> {
@@ -546,8 +579,13 @@ impl Database {
 
     /// Flushes all written data to stable storage.
     pub fn sync(&self) -> Result<()> {
+        self.check_writable()?;
         let files = Arc::clone(&self.read_state().files);
-        files.flush.sync_data()?;
+        if let Err(e) = self.io.sync_data(&files.flush) {
+            // Which of the earlier commits reached the disk is unknown now.
+            self.stop(format!("fsync failed: {e}"));
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -556,18 +594,44 @@ impl Database {
     /// and never depends on the cursor. If it fails, or this thread panics
     /// before it is finished, the file is cut back so a half-written frame
     /// never sits in the middle of the log.
+    ///
+    /// Two failures end the database's ability to write, instead of letting
+    /// the next frame go on top of an unknown end of the file:
+    ///
+    /// - the cut-back itself fails (see [`CutBack`]): the file may hold
+    ///   garbage, or a whole frame, behind the place the writer would append
+    ///   at;
+    /// - the fsync fails. The frame is then in the file and maybe on the disk,
+    ///   and the caller gets an error, so the outcome of the frame is unknown.
+    ///   Re-checking does not settle it: after a failed fsync an operating
+    ///   system may mark the pages it could not write as clean (Linux does),
+    ///   so reading the frame back succeeds and a second fsync reports
+    ///   success without the data being on the disk. The only sound way on is
+    ///   to stop, tell the caller, and let a reopen read what is really there:
+    ///   recovery keeps the frame if it verifies and cuts it if it does not.
+    ///   The cut-back below is still attempted, so that in the usual case the
+    ///   file does not keep a frame whose commit returned an error.
+    ///
+    /// A failed write whose cut-back succeeds is not a stop: the file is back
+    /// at its last good end and the next commit can try again (a full disk,
+    /// say, may have been cleared).
     fn append(&self, writer: &mut Writer, frame: &[u8]) -> Result<u64> {
         let start = writer.end;
         let mut cut = CutBack {
+            io: &self.io,
             file: &writer.files.data,
             to: start,
+            stopped: &self.stopped,
             armed: true,
         };
-        write_all_at(&writer.files.data, frame, start)?;
+        self.io.write_all_at(&writer.files.data, frame, start)?;
         #[cfg(test)]
         self.run_before_sync_hook();
-        if self.sync_on_write.load(Ordering::Relaxed) {
-            writer.files.flush.sync_data()?;
+        if self.sync_on_write.load(Ordering::Relaxed)
+            && let Err(e) = self.io.sync_data(&writer.files.flush)
+        {
+            self.stop(format!("fsync failed: {e}"));
+            return Err(e.into());
         }
         cut.armed = false;
         writer.end = start + frame.len() as u64;
@@ -653,6 +717,7 @@ impl Database {
     /// writes them as a single frame, and only after the frame is durable
     /// changes the index, all of it under one hold of the write lock.
     fn commit_ops(&self, ops: Vec<BatchOp>) -> std::result::Result<(), CommitError> {
+        self.check_writable().map_err(CommitError::Write)?;
         if ops.is_empty() {
             return Ok(());
         }
@@ -666,6 +731,7 @@ impl Database {
         writer: &mut Writer,
         ops: Vec<BatchOp>,
     ) -> std::result::Result<(), CommitError> {
+        self.check_writable().map_err(CommitError::Write)?;
         let track = ops.len() > 1;
         let mut seen = HashMap::new();
         let mut frame = FrameBuilder::new();
@@ -778,6 +844,7 @@ impl Database {
     /// Deletes a document by `_id`. Physical bytes remain until compaction.
     pub fn delete(&self, id: &str) -> Result<bool> {
         let mut writer = self.lock_writer();
+        self.check_writable()?;
         if !self.read_state().index.contains_key(id) {
             return Ok(false);
         }
@@ -996,6 +1063,7 @@ impl Database {
     pub fn compact(&self) -> Result<()> {
         log::info!("Starting compaction...");
         let mut writer = self.lock_writer();
+        self.check_writable()?;
         // Create temp file path next to the database file
         let mut compact_path = self.path.clone();
         let mut compact_name = self.path.file_name().unwrap_or_default().to_os_string();
@@ -1006,7 +1074,7 @@ impl Database {
             // The writer mutex keeps the index from changing, so a shared
             // lock for the whole build is enough.
             let state = self.read_state();
-            write_compacted(&state, &compact_path)
+            write_compacted(&state, &compact_path, &self.io)
         };
         let (new_files, new_index, new_len) = match built {
             Ok(built) => built,
@@ -1015,7 +1083,7 @@ impl Database {
                 return Err(e);
             }
         };
-        if let Err(e) = rename(&compact_path, &self.path) {
+        if let Err(e) = self.io.rename(&compact_path, &self.path) {
             let _ = remove_file(&compact_path);
             return Err(e.into());
         }
@@ -1031,9 +1099,17 @@ impl Database {
         writer.files = new_files;
         writer.end = new_len;
         // The rename has to survive a crash too. If this fails the swap has
-        // already happened, so the database is consistent; only the
-        // durability of the rename is in doubt, and the caller is told.
-        sync_parent_dir(&self.path)?;
+        // already happened, so what is in memory is consistent; but the
+        // directory entry may still name the old file after a crash, and
+        // frames committed from now on go to the new one, so they could be
+        // lost although they were acknowledged. The database stops writing
+        // rather than risk that, like after a failed fsync (see `append`).
+        if let Err(e) = self.io.sync_dir(&self.path) {
+            self.stop(format!(
+                "the directory could not be synced after compaction: {e}"
+            ));
+            return Err(e.into());
+        }
         log::info!("Compaction finished.");
         Ok(())
     }
@@ -1274,13 +1350,19 @@ fn write_header(file: &File, path: &Path) -> Result<u64> {
 /// `compact_path` and returns it with its index and length. The database file
 /// itself is not touched, so a failure or a crash at any point leaves it
 /// intact.
-fn write_compacted(state: &State, compact_path: &Path) -> Result<(Arc<Files>, Index, u64)> {
-    let new_file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .read(true)
-        .truncate(true)
-        .open(compact_path)?;
+fn write_compacted(
+    state: &State,
+    compact_path: &Path,
+    io: &Io,
+) -> Result<(Arc<Files>, Index, u64)> {
+    let new_file = io.open(
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .read(true)
+            .truncate(true),
+        compact_path,
+    )?;
 
     // Copy live records in file order so the source is read sequentially.
     let mut live: Vec<(&String, &IndexEntry)> = state.index.iter().collect();
@@ -1288,7 +1370,7 @@ fn write_compacted(state: &State, compact_path: &Path) -> Result<(Arc<Files>, In
 
     let mut src = BufReader::with_capacity(COMPACT_BUF, At::new(&state.files.data, 0));
     let mut src_pos = 0u64;
-    let mut out = BufWriter::with_capacity(COMPACT_BUF, &new_file);
+    let mut out = BufWriter::with_capacity(COMPACT_BUF, io.writer(&new_file));
     // A compacted file is a different file: every offset has moved. It gets
     // its own id, never the old one.
     let id = loop {
@@ -1307,6 +1389,7 @@ fn write_compacted(state: &State, compact_path: &Path) -> Result<(Arc<Files>, In
     let mut pending: Vec<(&String, usize, u32)> = Vec::new();
     for (id, entry) in live {
         let op_len = put_op_len(id.len(), entry.size as usize);
+        io.check("compaction read")?;
         src.seek_relative(entry.offset as i64 - src_pos as i64)?;
         op.resize(op_len, 0);
         src.read_exact(&mut op)?;
@@ -1346,9 +1429,9 @@ fn write_compacted(state: &State, compact_path: &Path) -> Result<(Arc<Files>, In
 
     // The new file's contents must be on disk before the rename makes it
     // the database.
-    new_file.sync_all()?;
-    new_file.lock()?;
-    let flush = OpenOptions::new().write(true).open(compact_path)?;
+    io.sync_all(&new_file)?;
+    io.lock(&new_file)?;
+    let flush = io.open(OpenOptions::new().write(true), compact_path)?;
     Ok((
         Arc::new(Files {
             data: new_file,
@@ -1460,6 +1543,9 @@ fn serialize(doc: &Document) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod concurrency_tests;
+
+#[cfg(test)]
+mod fault_tests;
 
 #[cfg(test)]
 mod tests {

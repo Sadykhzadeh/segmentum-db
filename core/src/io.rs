@@ -1,0 +1,216 @@
+//! The file operations of the write path, behind one type.
+//!
+//! In a normal build `Io` does nothing but call the operating system. In a
+//! test build every call is a numbered point at which a test can make the
+//! operation fail, and for a write also leave half of it behind, so that the
+//! fault-injection tests can walk every point of a commit and of a compaction
+//! and check what the file and the database look like afterwards.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+
+use crate::fileio::write_all_at;
+
+#[cfg(test)]
+use std::collections::BTreeSet;
+#[cfg(test)]
+use std::sync::{Mutex, PoisonError};
+
+/// What a test asks the next operations to do.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Injection {
+    /// Operations seen since the last [`Io::reset`].
+    pub seen: usize,
+    /// Indexes (in order of `seen`) of the operations that fail.
+    pub fail: BTreeSet<usize>,
+    /// A failing write first writes half of its bytes.
+    pub partial: bool,
+    /// The names of the operations seen, in order.
+    pub log: Vec<&'static str>,
+}
+
+#[derive(Default)]
+pub(crate) struct Io {
+    #[cfg(test)]
+    injection: Mutex<Injection>,
+}
+
+/// The error an injected failure returns.
+#[cfg(test)]
+fn injected(what: &str) -> io::Error {
+    io::Error::other(format!("injected failure: {what}"))
+}
+
+impl Io {
+    /// Registers one operation. `Err(partial)` means it must fail; `partial`
+    /// says whether a write should leave half of itself behind first.
+    #[cfg(test)]
+    fn point(&self, what: &'static str) -> std::result::Result<(), bool> {
+        let mut inj = self
+            .injection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let index = inj.seen;
+        inj.seen += 1;
+        inj.log.push(what);
+        if inj.fail.contains(&index) {
+            Err(inj.partial)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn point(&self, _what: &'static str) -> std::result::Result<(), bool> {
+        Ok(())
+    }
+
+    /// A point that has no operation of its own: a test can fail it to stand
+    /// for an error in code that is not worth wrapping (a read, say).
+    pub fn check(&self, what: &'static str) -> io::Result<()> {
+        #[cfg(test)]
+        if self.point(what).is_err() {
+            return Err(injected(what));
+        }
+        #[cfg(not(test))]
+        let _ = (self.point(what), what);
+        Ok(())
+    }
+
+    /// Writes all of `buf` at `offset`. A failure can leave part of it behind.
+    pub fn write_all_at(&self, file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+        #[cfg(test)]
+        if let Err(partial) = self.point("write frame") {
+            if partial {
+                let _ = write_all_at(file, &buf[..buf.len() / 2], offset);
+            }
+            return Err(injected("write frame"));
+        }
+        #[cfg(not(test))]
+        let _ = self.point("write frame");
+        write_all_at(file, buf, offset)
+    }
+
+    pub fn set_len(&self, file: &File, len: u64) -> io::Result<()> {
+        self.check("set_len")?;
+        file.set_len(len)
+    }
+
+    pub fn sync_data(&self, file: &File) -> io::Result<()> {
+        self.check("sync_data")?;
+        file.sync_data()
+    }
+
+    pub fn sync_all(&self, file: &File) -> io::Result<()> {
+        self.check("sync_all")?;
+        file.sync_all()
+    }
+
+    pub fn lock(&self, file: &File) -> io::Result<()> {
+        self.check("lock")?;
+        file.lock()
+    }
+
+    pub fn open(&self, options: &OpenOptions, path: &Path) -> io::Result<File> {
+        self.check("open")?;
+        options.open(path)
+    }
+
+    pub fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.check("rename")?;
+        std::fs::rename(from, to)
+    }
+
+    pub fn sync_dir(&self, path: &Path) -> io::Result<()> {
+        self.check("sync directory")?;
+        sync_parent_dir(path)
+    }
+
+    /// A `Write` over `file` that writes from the start of the file
+    /// sequentially, for a buffered writer; each write is a point.
+    pub fn writer<'a>(&'a self, file: &'a File) -> FileWriter<'a> {
+        FileWriter { io: self, file }
+    }
+}
+
+/// Flushes the directory entry of `path` so a rename into it survives a crash.
+/// Windows cannot open a directory as a file; NTFS journals the rename itself.
+#[cfg(unix)]
+pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn sync_parent_dir(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// See [`Io::writer`].
+pub(crate) struct FileWriter<'a> {
+    io: &'a Io,
+    file: &'a File,
+}
+
+impl Write for FileWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.io.check("write")?;
+        (&*self.file).write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Io {
+    /// Forgets what was seen and what was to fail.
+    pub fn reset(&self) {
+        *self
+            .injection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Injection::default();
+    }
+
+    /// Makes the operations with these indexes (counted from the last reset)
+    /// fail.
+    pub fn fail_at(&self, indexes: &[usize], partial: bool) {
+        let mut inj = self
+            .injection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        inj.fail = indexes.iter().copied().collect();
+        inj.partial = partial;
+    }
+
+    /// Stops injecting, keeping the record of what was seen.
+    pub fn stop_failing(&self) {
+        self.injection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .fail
+            .clear();
+    }
+
+    pub fn seen(&self) -> usize {
+        self.injection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .seen
+    }
+
+    pub fn log(&self) -> Vec<&'static str> {
+        self.injection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .log
+            .clone()
+    }
+}
