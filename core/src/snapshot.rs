@@ -1,0 +1,263 @@
+//! The index snapshot: a side file (`<name>.index`) that holds the index as of a
+//! known offset of the log, so that open can skip walking the part of the log
+//! the snapshot covers. FORMAT.md specifies the bytes; this module is the only
+//! code that knows them.
+//!
+//! A snapshot is a cache and never a source of truth: every way in which it
+//! can be wrong (absent, torn, damaged, for another file, for another state of
+//! this file) must end in "ignored", and the full walk of the log gives the
+//! answer. That is why decoding refuses anything it cannot check.
+
+use std::path::{Path, PathBuf};
+
+use crc32c::crc32c;
+
+use crate::format::{FRAME_OVERHEAD, HEADER_SIZE, put_op_len};
+use crate::index::{Index, IndexEntry};
+use crate::{MAX_DOCUMENT_SIZE, MAX_ID_LENGTH};
+
+/// File signature: the first byte has the high bit set, then `SEX`, CR LF,
+/// 0x1A and a zero byte, for the reasons the log's signature has them.
+pub const SIGNATURE: [u8; 8] = [0x89, b'S', b'E', b'X', 0x0D, 0x0A, 0x1A, 0x00];
+
+pub const VERSION: u32 = 1;
+
+/// Bytes of the fixed header, its own checksum included.
+pub const HEADER_LEN: usize = 56;
+
+/// Bytes of the checksum at the end of the file.
+const TRAILER_LEN: usize = 4;
+
+/// Bytes of an entry besides its key: key length, offset and document size.
+const ENTRY_OVERHEAD: usize = 2 + 8 + 4;
+
+/// The end of the log a snapshot covers, and the proof that it is this log:
+/// the last frame before that end (or the header, for an empty log) and its
+/// checksum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tail {
+    /// Offset of the last frame covered; 0 when the log has no frame yet and
+    /// the header is the last thing covered.
+    pub frame_start: u64,
+    /// The last four bytes before the covered end: the trailer CRC of that
+    /// frame, or the header CRC for an empty log.
+    pub anchor: u32,
+}
+
+/// A decoded snapshot. Everything in it is internally consistent; whether it
+/// describes the log that is on disk is for the caller to check.
+pub struct Snapshot {
+    pub id: u64,
+    /// End of the covered part of the log.
+    pub covered: u64,
+    pub tail: Tail,
+    pub index: Index,
+}
+
+/// The snapshot file of a database file: its name with `.index` appended.
+pub fn path_of(db_path: &Path) -> PathBuf {
+    let mut name = db_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".index");
+    db_path.with_file_name(name)
+}
+
+/// The temporary file a snapshot is written to before it is renamed into place.
+pub fn temp_path_of(db_path: &Path) -> PathBuf {
+    let mut name = db_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".index.tmp");
+    db_path.with_file_name(name)
+}
+
+fn le_u32(b: &[u8]) -> u32 {
+    u32::from_le_bytes(b[..4].try_into().unwrap())
+}
+
+fn le_u64(b: &[u8]) -> u64 {
+    u64::from_le_bytes(b[..8].try_into().unwrap())
+}
+
+/// Serialises the index. Called with the read lock held, so it only copies
+/// bytes: one allocation, no per-key work beyond the copy.
+pub fn encode(id: u64, covered: u64, tail: Tail, index: &Index) -> Vec<u8> {
+    let body: usize = index
+        .keys()
+        .map(|key| ENTRY_OVERHEAD + key.len())
+        .sum::<usize>();
+    let mut out = Vec::with_capacity(HEADER_LEN + body + TRAILER_LEN);
+    out.extend_from_slice(&SIGNATURE);
+    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // flags
+    out.extend_from_slice(&id.to_le_bytes());
+    out.extend_from_slice(&covered.to_le_bytes());
+    out.extend_from_slice(&tail.frame_start.to_le_bytes());
+    out.extend_from_slice(&tail.anchor.to_le_bytes());
+    out.extend_from_slice(&(index.len() as u64).to_le_bytes());
+    let header_crc = crc32c(&out);
+    out.extend_from_slice(&header_crc.to_le_bytes());
+    debug_assert_eq!(out.len(), HEADER_LEN);
+    for (key, entry) in index {
+        out.extend_from_slice(&(key.len() as u16).to_le_bytes());
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(&entry.offset.to_le_bytes());
+        out.extend_from_slice(&entry.size.to_le_bytes());
+    }
+    let crc = crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+/// Decodes and checks a snapshot file. The `Err` is the reason it is not
+/// usable. Nothing is trusted before its checksum: the header checksum comes
+/// first, so the entry count can be believed, and the checksum over the whole
+/// file is checked before anything is built from the entries.
+pub fn decode(bytes: &[u8]) -> Result<Snapshot, &'static str> {
+    if bytes.len() < HEADER_LEN + TRAILER_LEN {
+        return Err("snapshot file is shorter than its header");
+    }
+    if bytes[..8] != SIGNATURE {
+        return Err("not a snapshot file");
+    }
+    if le_u32(&bytes[8..12]) != VERSION {
+        return Err("snapshot has another version");
+    }
+    if crc32c(&bytes[..HEADER_LEN - 4]) != le_u32(&bytes[HEADER_LEN - 4..HEADER_LEN]) {
+        return Err("snapshot header checksum mismatch");
+    }
+    if le_u32(&bytes[12..16]) != 0 {
+        return Err("snapshot uses features this build does not know");
+    }
+    let id = le_u64(&bytes[16..24]);
+    let covered = le_u64(&bytes[24..32]);
+    let tail = Tail {
+        frame_start: le_u64(&bytes[32..40]),
+        anchor: le_u32(&bytes[40..44]),
+    };
+    let count = le_u64(&bytes[44..52]);
+
+    let body_end = bytes.len() - TRAILER_LEN;
+    // The count is checked against the size before anything is allocated for it.
+    let min_entry = (ENTRY_OVERHEAD + 1) as u64;
+    if count > (body_end - HEADER_LEN) as u64 / min_entry {
+        return Err("snapshot entry count does not fit in the file");
+    }
+    if crc32c(&bytes[..body_end]) != le_u32(&bytes[body_end..]) {
+        return Err("snapshot checksum mismatch");
+    }
+    if covered < HEADER_SIZE as u64 {
+        return Err("snapshot covers less than the header");
+    }
+    if (covered == HEADER_SIZE as u64) != (tail.frame_start == 0) {
+        return Err("snapshot's last frame does not fit its covered end");
+    }
+    if tail.frame_start != 0 && tail.frame_start + FRAME_OVERHEAD as u64 > covered {
+        return Err("snapshot's last frame does not fit its covered end");
+    }
+
+    let mut entries: Vec<(String, IndexEntry)> = Vec::with_capacity(count as usize);
+    let mut pos = HEADER_LEN;
+    for _ in 0..count {
+        if body_end - pos < ENTRY_OVERHEAD {
+            return Err("snapshot entry is cut short");
+        }
+        let key_len = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if !(1..=MAX_ID_LENGTH).contains(&key_len) || body_end - pos < ENTRY_OVERHEAD + key_len {
+            return Err("snapshot key length out of range");
+        }
+        let key = std::str::from_utf8(&bytes[pos + 2..pos + 2 + key_len])
+            .map_err(|_| "snapshot key is not valid UTF-8")?;
+        let at = pos + 2 + key_len;
+        let offset = le_u64(&bytes[at..]);
+        let size = le_u32(&bytes[at + 8..]);
+        if !(5..=MAX_DOCUMENT_SIZE).contains(&size) {
+            return Err("snapshot document size out of range");
+        }
+        // The record has to lie inside the covered part of the log, after
+        // the header.
+        let end = offset.checked_add(put_op_len(key_len, size as usize) as u64);
+        if offset < HEADER_SIZE as u64 || end.is_none_or(|end| end > covered) {
+            return Err("snapshot entry points outside the covered log");
+        }
+        if let Some((previous, _)) = entries.last()
+            && previous.as_str() >= key
+        {
+            return Err("snapshot keys are not in strictly increasing order");
+        }
+        entries.push((key.to_string(), IndexEntry { offset, size }));
+        pos = at + 12;
+    }
+    if pos != body_end {
+        return Err("snapshot has bytes after its last entry");
+    }
+    // The keys are sorted and distinct, which `BTreeMap::from_iter` notices
+    // and builds the tree from in one pass.
+    Ok(Snapshot {
+        id,
+        covered,
+        tail,
+        index: entries.into_iter().collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> (Index, Tail) {
+        let mut index = Index::new();
+        index.insert(
+            "a".into(),
+            IndexEntry {
+                offset: 50,
+                size: 20,
+            },
+        );
+        index.insert(
+            "bb".into(),
+            IndexEntry {
+                offset: 100,
+                size: 30,
+            },
+        );
+        (
+            index,
+            Tail {
+                frame_start: 90,
+                anchor: 0xDEAD_BEEF,
+            },
+        )
+    }
+
+    #[test]
+    fn round_trip() {
+        let (index, tail) = sample();
+        let bytes = encode(7, 200, tail, &index);
+        let snap = decode(&bytes).unwrap();
+        assert_eq!((snap.id, snap.covered, snap.tail), (7, 200, tail));
+        assert_eq!(snap.index, index);
+    }
+
+    #[test]
+    fn every_bit_flip_and_every_truncation_is_refused() {
+        let (index, tail) = sample();
+        let good = encode(7, 200, tail, &index);
+        for bit in 0..good.len() * 8 {
+            let mut bad = good.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            assert!(decode(&bad).is_err(), "bit {bit}");
+        }
+        for len in 0..good.len() {
+            assert!(decode(&good[..len]).is_err(), "length {len}");
+        }
+    }
+
+    #[test]
+    fn an_empty_index_is_a_valid_snapshot() {
+        let tail = Tail {
+            frame_start: 0,
+            anchor: 1,
+        };
+        let bytes = encode(1, HEADER_SIZE as u64, tail, &Index::new());
+        assert_eq!(bytes.len(), HEADER_LEN + TRAILER_LEN);
+        assert!(decode(&bytes).unwrap().index.is_empty());
+    }
+}

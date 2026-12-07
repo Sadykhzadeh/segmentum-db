@@ -82,15 +82,30 @@ impl Io {
 
     /// Writes all of `buf` at `offset`. A failure can leave part of it behind.
     pub fn write_all_at(&self, file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+        self.write_named("write frame", file, buf, offset)
+    }
+
+    /// Writes a whole snapshot file from its start.
+    pub fn write_snapshot(&self, file: &File, buf: &[u8]) -> io::Result<()> {
+        self.write_named("write snapshot", file, buf, 0)
+    }
+
+    fn write_named(
+        &self,
+        what: &'static str,
+        file: &File,
+        buf: &[u8],
+        offset: u64,
+    ) -> io::Result<()> {
         #[cfg(test)]
-        if let Err(partial) = self.point("write frame") {
+        if let Err(partial) = self.point(what) {
             if partial {
                 let _ = write_all_at(file, &buf[..buf.len() / 2], offset);
             }
-            return Err(injected("write frame"));
+            return Err(injected(what));
         }
         #[cfg(not(test))]
-        let _ = self.point("write frame");
+        let _ = self.point(what);
         write_all_at(file, buf, offset)
     }
 

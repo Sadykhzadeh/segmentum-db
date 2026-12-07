@@ -126,6 +126,13 @@ fn worker(db: Arc<Database>, index: usize, seed: u64, steps: usize) -> Mirror {
             db.compact().unwrap();
             check_prefix(&db, &prefix, &mirror, step);
         }
+        // Snapshots are written all the time: by the small threshold set in
+        // `run`, by this explicit call, and by the compactions above, while
+        // the other threads commit.
+        if index == 1 && step % 25 == 24 {
+            db.checkpoint().unwrap();
+            check_prefix(&db, &prefix, &mirror, step);
+        }
     }
     mirror
 }
@@ -165,6 +172,7 @@ fn run(seed: u64, threads: usize, steps: usize, sync: bool) {
     let path = dir.path().join("db.sdb");
     let db = Arc::new(Database::open(&path).unwrap());
     db.set_sync_on_write(sync);
+    db.set_checkpoint_every_bytes(Some(4096));
 
     let done = Arc::new(AtomicBool::new(false));
     let watchers: Vec<_> = (0..2)
@@ -203,9 +211,17 @@ fn run(seed: u64, threads: usize, steps: usize, sync: bool) {
     watch(&db, threads);
     assert!(db.verify().unwrap().is_clean());
     drop(db);
+    // After a reopen, through the snapshot and without it.
     let db = Database::open(&path).unwrap();
+    assert!(db.open_report().snapshot_offset.is_some());
     for (i, mirror) in mirrors.iter().enumerate() {
         check_prefix(&db, &format!("t{i}/"), mirror, steps + 1);
+    }
+    watch(&db, threads);
+    drop(db);
+    let db = Database::open_with(&path, segmentum_core::Options::new().full_walk(true)).unwrap();
+    for (i, mirror) in mirrors.iter().enumerate() {
+        check_prefix(&db, &format!("t{i}/"), mirror, steps + 2);
     }
     watch(&db, threads);
 }

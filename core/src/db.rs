@@ -3,7 +3,7 @@ use std::fs::{File, OpenOptions, TryLockError, remove_file};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{
     Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
 };
@@ -16,10 +16,11 @@ use crate::fileio::{At, read_exact_at, write_all_at};
 use crate::format::{
     FORMAT_VERSION, FRAME_HEADER_SIZE, FRAME_OVERHEAD, Frame, FrameBuilder, HEADER_SIZE,
     MIN_FRAME_SIZE, OpKind, check_header, check_put_op, declared_frame_len, encode_header,
-    is_partial_header, new_database_id, put_op_len,
+    header_id, is_partial_header, new_database_id, put_op_len,
 };
 use crate::index::{Index, IndexEntry, document_id};
 use crate::io::{Io, sync_parent_dir};
+use crate::snapshot::{self, Snapshot, Tail};
 use crate::{MAX_DOCUMENT_SIZE, MAX_ID_LENGTH};
 
 /// Buffer size for the sequential copy done by compaction.
@@ -47,16 +48,18 @@ struct Walk {
     failure: Option<&'static str>,
 }
 
-/// Reads the frames that follow the header, one after another, and calls
-/// `visit` with each frame that verified completely. Stops at the first frame
-/// that does not.
+/// Reads the frames from `start` (the end of the header, or the end of the
+/// part of the log a snapshot covers), one after another, and calls `visit`
+/// with each frame that verified completely. Stops at the first frame that
+/// does not.
 fn walk_frames(
     file: &File,
     file_len: u64,
+    start: u64,
     mut visit: impl FnMut(u64, &Frame),
 ) -> std::io::Result<Walk> {
-    let mut reader = BufReader::with_capacity(SCAN_BUF, At::new(file, HEADER_SIZE as u64));
-    let mut pos = HEADER_SIZE as u64;
+    let mut reader = BufReader::with_capacity(SCAN_BUF, At::new(file, start));
+    let mut pos = start;
     let mut buf = Vec::new();
     loop {
         let remaining = file_len - pos;
@@ -264,6 +267,12 @@ pub struct VerifyReport {
     pub format_version: u32,
     /// The database id in the header; `None` if the header did not verify.
     pub database_id: Option<u64>,
+    /// What the snapshot file next to the database says about the log: whether
+    /// there is one, and whether it agrees with what verification found. A
+    /// snapshot that disagrees is not corruption of the data (see
+    /// [`SnapshotStatus::Disagrees`]), so it does not make
+    /// [`VerifyReport::is_clean`] false.
+    pub snapshot: SnapshotStatus,
     /// File size in bytes.
     pub file_size_bytes: u64,
     /// Frames that verified.
@@ -436,10 +445,13 @@ struct State {
     /// Encoded size of the live puts, kept up to date so that `info` does not
     /// have to walk the index while holding the lock.
     live_bytes: u64,
+    /// The last frame of the committed part of the log (or the header), which
+    /// is what a snapshot of this state is tied to.
+    tail: Tail,
 }
 
 impl State {
-    fn new(index: Index, files: Arc<Files>, len: u64) -> Self {
+    fn new(index: Index, files: Arc<Files>, len: u64, tail: Tail) -> Self {
         let live_bytes = index
             .iter()
             .map(|(id, entry)| put_op_len(id.len(), entry.size as usize) as u64)
@@ -449,6 +461,7 @@ impl State {
             files,
             len,
             live_bytes,
+            tail,
         }
     }
 
@@ -498,6 +511,9 @@ pub(crate) struct Hooks {
     /// Called with the writer mutex held, after a frame is written and before
     /// it is synced.
     pub(crate) before_sync: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Called by a checkpoint after it has copied the index and released the
+    /// read lock, before it writes anything.
+    pub(crate) after_snapshot_copy: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// A log-structured document database that can be shared between threads.
@@ -534,11 +550,153 @@ pub struct Database {
     /// Why the database stopped accepting writes, once it has. Set at most
     /// once and never cleared: a stopped database is dropped and reopened.
     stopped: OnceLock<String>,
+    /// How open found the log: from a snapshot or by walking all of it.
+    open_report: OpenReport,
+    /// End of the part of the log the newest snapshot on disk covers (0 if
+    /// there is none that matches the current file).
+    snapshot_covered: AtomicU64,
+    /// Serialises the writing of snapshots. Taken after the writer mutex when
+    /// both are needed, and never while holding the read-state lock.
+    checkpoint_lock: Mutex<()>,
+    /// Log growth since the last snapshot that triggers the next one;
+    /// `u64::MAX` for never.
+    checkpoint_every: AtomicU64,
+    /// One automatic snapshot at a time.
+    checkpoint_running: AtomicBool,
+    /// Set by `close`, so that dropping the value does not do it again.
+    closed: AtomicBool,
+}
+
+/// How much the log has to have grown since the last snapshot before a
+/// automatic one is written, unless [`Options::checkpoint_every_bytes`] says
+/// otherwise.
+pub const DEFAULT_CHECKPOINT_EVERY_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Dropping a database writes a snapshot only if at least this much of the log
+/// is not covered by one: below it, walking that much log at the next open is
+/// faster than writing and syncing a snapshot now. [`Database::close`] and
+/// [`Database::checkpoint`] write one whatever the size.
+const DROP_SNAPSHOT_MIN_BYTES: u64 = 64 * 1024;
+
+/// Settings for [`Database::open_with`]. More can be added later; build one
+/// with [`Options::new`] and the methods below.
+///
+/// ```
+/// use segmentum_core::{Database, Options};
+///
+/// # fn main() -> segmentum_core::Result<()> {
+/// # let dir = tempfile::tempdir().unwrap();
+/// let options = Options::new()
+///     .full_walk(true)                          // ignore the snapshot, check the whole log
+///     .checkpoint_every_bytes(Some(8 << 20));   // snapshot after 8 MiB of new log
+/// let db = Database::open_with(dir.path().join("shop.sdb"), options)?;
+/// assert!(db.open_report().snapshot_offset.is_none());
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Options {
+    full_walk: bool,
+    checkpoint_every: Option<u64>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            full_walk: false,
+            checkpoint_every: Some(DEFAULT_CHECKPOINT_EVERY_BYTES),
+        }
+    }
+}
+
+impl Options {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Opens by walking and checking the whole log and ignoring any snapshot,
+    /// which is what a database without snapshots does. The default is to use
+    /// a snapshot that is present and matches the log, and to walk only the
+    /// frames after it.
+    pub fn full_walk(mut self, full_walk: bool) -> Self {
+        self.full_walk = full_walk;
+        self
+    }
+
+    /// Writes a snapshot automatically once the log has grown by this many
+    /// bytes since the last one; `None` turns that off (snapshots are then
+    /// written only by [`Database::checkpoint`], [`Database::close`], dropping
+    /// the database and compaction). The default is
+    /// [`DEFAULT_CHECKPOINT_EVERY_BYTES`].
+    pub fn checkpoint_every_bytes(mut self, bytes: Option<u64>) -> Self {
+        self.checkpoint_every = bytes;
+        self
+    }
+}
+
+/// How [`Database::open`] built the index. See [`Database::open_report`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenReport {
+    /// End of the part of the log the snapshot covered, if one was used: only
+    /// the frames after it were read.
+    pub snapshot_offset: Option<u64>,
+    /// Number of entries the snapshot supplied.
+    pub snapshot_entries: usize,
+    /// Why a snapshot file that exists was not used (stale, damaged, for
+    /// another file, ...); `None` if there was none or it was used.
+    pub snapshot_ignored: Option<String>,
+    /// Frames read and applied.
+    pub frames_replayed: u64,
+    /// Bytes of log read and checked.
+    pub bytes_replayed: u64,
+}
+
+/// What [`Database::verify`] found out about the snapshot file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotStatus {
+    /// There is no snapshot file.
+    Absent,
+    /// The snapshot is one open would use, and its entries are exactly the
+    /// state of the log at the offset it covers.
+    Agrees { covered_offset: u64, entries: usize },
+    /// Open would not use the snapshot (damaged, stale, for another file, not
+    /// at a frame boundary of this log, ...). That is normal after a
+    /// compaction or a crash and says nothing about the data.
+    Ignored { reason: String },
+    /// Open would use the snapshot, but its entries are not the state of the
+    /// log at that offset. The log itself verified, so this is a snapshot
+    /// that was written wrongly or altered; delete it. It is not corruption
+    /// of the data.
+    Disagrees { reason: String },
 }
 
 impl Database {
-    /// Opens or creates a database file at the given path and rebuilds the in-memory index.
+    /// Opens or creates a database file at the given path and rebuilds the
+    /// in-memory index: from the snapshot next to the file if there is a
+    /// matching one, and otherwise by walking the whole log. See
+    /// [`Database::open_with`].
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Self::open_with(path, Options::default())
+    }
+
+    /// Opens a database with the given [`Options`].
+    ///
+    /// If `<file name>.index` holds a snapshot of the index that is intact,
+    /// carries this file's database id and ends exactly at the end of a frame
+    /// that is in the file with the checksum the snapshot recorded, the index
+    /// is loaded from it and only the frames after it are read. In every other
+    /// case the snapshot is ignored without a word and the whole log is
+    /// walked: a stale, torn, foreign or damaged snapshot can cost time and
+    /// never changes what the database returns. [`Database::open_report`] says
+    /// which way the index was built and why a snapshot was not used.
+    ///
+    /// What this changes about integrity: the part of the log a snapshot
+    /// covers is not read or checked by open. Damage there is found when the
+    /// damaged record is read (`find` verifies each record's checksum) and by
+    /// [`Database::verify`], which always walks everything. `full_walk(true)`
+    /// gives the old behaviour.
+    pub fn open_with<P: AsRef<Path>>(path: P, options: Options) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let lock = acquire_lock(&path)?;
         let write = OpenOptions::new()
@@ -548,7 +706,14 @@ impl Database {
             .truncate(false)
             .open(&path)?;
 
-        let (index, len, id, recovery) = recover(&write, &path)?;
+        let Recovered {
+            index,
+            len,
+            id,
+            tail,
+            recovery,
+            report,
+        } = recover(&write, &path, &options)?;
         let files = Arc::new(Files {
             readers: open_readers(&path)?,
             write,
@@ -562,13 +727,191 @@ impl Database {
                 files: Arc::clone(&files),
                 end: len,
             }),
-            state: RwLock::new(State::new(index, files, len)),
+            state: RwLock::new(State::new(index, files, len, tail)),
             recovery,
             #[cfg(test)]
             hooks: Hooks::default(),
             io: Io::default(),
             stopped: OnceLock::new(),
+            snapshot_covered: AtomicU64::new(report.snapshot_offset.unwrap_or(0)),
+            open_report: report,
+            checkpoint_lock: Mutex::new(()),
+            checkpoint_every: AtomicU64::new(options.checkpoint_every.unwrap_or(u64::MAX)),
+            checkpoint_running: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
         })
+    }
+
+    /// How this database's index was built when it was opened.
+    pub fn open_report(&self) -> &OpenReport {
+        &self.open_report
+    }
+
+    /// Sets how much the log has to grow before a snapshot is written
+    /// automatically; `None` turns that off. Takes effect for the commits that
+    /// finish after it.
+    pub fn set_checkpoint_every_bytes(&self, bytes: Option<u64>) {
+        self.checkpoint_every
+            .store(bytes.unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    /// Writes a snapshot of the index (`<file name>.index`) so that the next
+    /// open can skip the part of the log it covers. The snapshot describes the
+    /// committed state at the moment the index is copied.
+    ///
+    /// What it costs: the index is serialised into memory under the shared
+    /// lock that readers use, so readers are not held up at all, and a commit
+    /// that wants to apply its changes waits for that copy (measured in the
+    /// benchmark: about 0.1 s per million keys). Then the log is synced, the
+    /// snapshot is written to a temporary file, synced, renamed over the old
+    /// snapshot and the directory is synced, all without any lock. Writers
+    /// are not blocked by that part, and committing goes on meanwhile.
+    ///
+    /// The file is replaced atomically: a crash or an error at any point
+    /// leaves the previous snapshot or none, never a partial one that would
+    /// pass validation (a stray `.index.tmp` may remain, and is overwritten by
+    /// the next call). Errors are I/O errors and do not affect the database,
+    /// except that a failed fsync of the log stops it like any other (see
+    /// [`Database::stopped`]).
+    ///
+    /// ```
+    /// use bson::doc;
+    /// use segmentum_core::{Database, Result, SnapshotStatus};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// # let path = dir.path().join("journal.sdb");
+    /// let db = Database::open(&path)?;
+    /// for i in 0..1000 {
+    ///     db.insert(doc! { "_id": format!("op/{i:06}"), "kind": "step" })?;
+    /// }
+    /// db.checkpoint()?;
+    /// db.insert(doc! { "_id": "op/001000", "kind": "step" })?;
+    /// drop(db);
+    ///
+    /// // The next open loads the index from the snapshot and reads only the
+    /// // one frame written after it.
+    /// let db = Database::open(&path)?;
+    /// let report = db.open_report();
+    /// assert!(report.snapshot_offset.is_some());
+    /// assert_eq!(report.snapshot_entries, 1000);
+    /// assert_eq!(report.frames_replayed, 1);
+    /// assert_eq!(db.count(), 1001);
+    ///
+    /// // `verify` still walks the whole log, and checks the snapshot against it.
+    /// let verified = db.verify()?;
+    /// assert!(verified.is_clean());
+    /// assert!(matches!(verified.snapshot, SnapshotStatus::Agrees { .. }));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn checkpoint(&self) -> Result<()> {
+        self.check_writable()?;
+        let _guard = self
+            .checkpoint_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.write_snapshot()
+    }
+
+    /// Writes the snapshot of the current state. The caller holds the
+    /// checkpoint lock.
+    fn write_snapshot(&self) -> Result<()> {
+        let (bytes, covered, files) = {
+            let state = self.read_state();
+            (
+                snapshot::encode(state.files.id, state.len, state.tail, &state.index),
+                state.len,
+                Arc::clone(&state.files),
+            )
+        };
+        #[cfg(test)]
+        {
+            let hook = self
+                .hooks
+                .after_snapshot_copy
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        // A snapshot must never describe log that is not on the disk: after a
+        // crash it would then cover frames that are gone.
+        if let Err(e) = self.io.sync_data(&files.write) {
+            self.stop(format!("fsync failed: {e}"));
+            return Err(e.into());
+        }
+        let target = snapshot::path_of(&self.path);
+        let temp = snapshot::temp_path_of(&self.path);
+        let file = self.io.open(
+            OpenOptions::new().create(true).write(true).truncate(true),
+            &temp,
+        )?;
+        self.io.write_snapshot(&file, &bytes)?;
+        self.io.sync_all(&file)?;
+        drop(file);
+        self.io.rename(&temp, &target)?;
+        self.io.sync_dir(&target)?;
+        self.snapshot_covered.store(covered, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Writes a snapshot if the log has grown enough since the last one. Called
+    /// after a commit, outside the writer mutex, so that other writers go on
+    /// while it is written; the committing thread pays for it.
+    fn after_commit(&self) {
+        let every = self.checkpoint_every.load(Ordering::Relaxed);
+        if every == u64::MAX {
+            return;
+        }
+        let len = self.read_state().len;
+        if len.saturating_sub(self.snapshot_covered.load(Ordering::Relaxed)) < every
+            || self.checkpoint_running.swap(true, Ordering::Acquire)
+        {
+            return;
+        }
+        if let Err(e) = self.checkpoint() {
+            log::warn!("Automatic snapshot failed: {e}");
+        }
+        self.checkpoint_running.store(false, Ordering::Release);
+    }
+
+    /// Closes the database cleanly: writes a snapshot of the index (unless one
+    /// that covers everything is already there), so that the next open is
+    /// fast, and reports whether that worked. Dropping a database does the
+    /// same on a best-effort basis and ignores failure; call this when the
+    /// failure matters. Nothing else is needed for the data to be safe: every
+    /// commit is durable when it returns.
+    ///
+    /// ```
+    /// use bson::doc;
+    /// use segmentum_core::{Database, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// # let path = dir.path().join("state.sdb");
+    /// let db = Database::open(&path)?;
+    /// db.insert(doc! { "_id": "area/1", "name": "north" })?;
+    /// db.close()?; // on a clean shutdown: the next open reads no frame at all
+    ///
+    /// let db = Database::open(&path)?;
+    /// assert_eq!(db.open_report().frames_replayed, 0);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn close(self) -> Result<()> {
+        self.closed.store(true, Ordering::Relaxed);
+        self.check_writable()?;
+        let _guard = self
+            .checkpoint_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.snapshot_covered.load(Ordering::Relaxed) == self.read_state().len {
+            return Ok(());
+        }
+        self.write_snapshot()
     }
 
     /// Why the database no longer accepts writes, or `None` while it does.
@@ -788,8 +1131,14 @@ impl Database {
         if ops.is_empty() {
             return Ok(());
         }
-        let mut writer = self.lock_writer();
-        self.commit_locked(&mut writer, ops)
+        let result = {
+            let mut writer = self.lock_writer();
+            self.commit_locked(&mut writer, ops)
+        };
+        if result.is_ok() {
+            self.after_commit();
+        }
+        result
     }
 
     /// `commit_ops` for a caller that already holds the writer mutex.
@@ -819,9 +1168,9 @@ impl Database {
             }
         }
 
-        let start = self
-            .append(writer, &frame.finish())
-            .map_err(CommitError::Write)?;
+        let frame = frame.finish();
+        let anchor = u32::from_le_bytes(frame[frame.len() - 4..].try_into().unwrap());
+        let start = self.append(writer, &frame).map_err(CommitError::Write)?;
 
         // The frame is durable; make it visible, all of it at once.
         let mut state = self.write_state();
@@ -838,6 +1187,10 @@ impl Database {
             }
         }
         state.len = writer.end;
+        state.tail = Tail {
+            frame_start: start,
+            anchor,
+        };
         Ok(())
     }
 
@@ -910,13 +1263,16 @@ impl Database {
 
     /// Deletes a document by `_id`. Physical bytes remain until compaction.
     pub fn delete(&self, id: &str) -> Result<bool> {
-        let mut writer = self.lock_writer();
-        self.check_writable()?;
-        if !self.read_state().index.contains_key(id) {
-            return Ok(false);
+        {
+            let mut writer = self.lock_writer();
+            self.check_writable()?;
+            if !self.read_state().index.contains_key(id) {
+                return Ok(false);
+            }
+            self.commit_locked(&mut writer, vec![BatchOp::Delete(id.to_string())])
+                .map_err(CommitError::into_single)?;
         }
-        self.commit_locked(&mut writer, vec![BatchOp::Delete(id.to_string())])
-            .map_err(CommitError::into_single)?;
+        self.after_commit();
         log::info!("Deleted doc with id {}", id);
         Ok(true)
     }
@@ -1100,7 +1456,7 @@ impl Database {
             let state = self.read_state();
             (Arc::clone(&state.files), state.len)
         };
-        verify_handle(files.reader(), len)
+        verify_handle(files.reader(), len, &snapshot::path_of(&self.path))
     }
 
     /// Verifies the database file at `path` the way [`Database::verify`]
@@ -1129,7 +1485,7 @@ impl Database {
             Err(e) => return Err(e.into()),
         };
         let len = file.metadata()?.len();
-        verify_handle(&file, len)
+        verify_handle(&file, len, &snapshot::path_of(path))
     }
 
     /// Runs compaction: copies only live records into a new file and atomically replaces the old one.
@@ -1154,7 +1510,7 @@ impl Database {
             let state = self.read_state();
             write_compacted(&state, &compact_path, &self.io)
         };
-        let (new_files, new_index, new_len) = match built {
+        let (new_files, new_index, new_len, new_tail) = match built {
             Ok(built) => built,
             Err(e) => {
                 let _ = remove_file(&compact_path);
@@ -1171,11 +1527,13 @@ impl Database {
         // and the directory fsync) happens outside it.
         // The new state is built, and the old one is dropped (freeing every
         // key of a large index takes a while), outside the lock.
-        let new_state = State::new(new_index, Arc::clone(&new_files), new_len);
+        let new_state = State::new(new_index, Arc::clone(&new_files), new_len, new_tail);
         let old_state = std::mem::replace(&mut *self.write_state(), new_state);
         drop(old_state);
         writer.files = new_files;
         writer.end = new_len;
+        // A snapshot of the old file describes offsets that no longer exist.
+        self.snapshot_covered.store(0, Ordering::Relaxed);
         // The rename has to survive a crash too. If this fails the swap has
         // already happened, so what is in memory is consistent; but the
         // directory entry may still name the old file after a crash, and
@@ -1187,6 +1545,18 @@ impl Database {
                 "the directory could not be synced after compaction: {e}"
             ));
             return Err(e.into());
+        }
+        // The compacted file is a new file with a new id: give it its snapshot
+        // now, while its index is exactly the one that was just built. A
+        // failure here costs the next open some time and nothing else.
+        {
+            let _guard = self
+                .checkpoint_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Err(e) = self.write_snapshot() {
+                log::warn!("The snapshot after compaction could not be written: {e}");
+            }
         }
         log::info!("Compaction finished.");
         Ok(())
@@ -1223,6 +1593,29 @@ impl Database {
             });
         }
         Ok(())
+    }
+}
+
+impl Drop for Database {
+    /// Writes a snapshot on a best-effort basis (see [`Database::close`]):
+    /// failure is ignored, and nothing is written if the log has grown by less
+    /// than [`DROP_SNAPSHOT_MIN_BYTES`] since the last one, or if the database
+    /// stopped writing.
+    fn drop(&mut self) {
+        if self.closed.load(Ordering::Relaxed) || self.stopped.get().is_some() {
+            return;
+        }
+        let len = self.read_state().len;
+        if len.saturating_sub(self.snapshot_covered.load(Ordering::Relaxed))
+            < DROP_SNAPSHOT_MIN_BYTES
+        {
+            return;
+        }
+        let _guard = self
+            .checkpoint_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _ = self.write_snapshot();
     }
 }
 
@@ -1304,8 +1697,89 @@ fn read_document(file: &File, id: &str, entry: IndexEntry) -> Result<Document> {
     Ok(Document::from_reader(doc)?)
 }
 
-/// Checks the header and rebuilds the index by walking the frames, and returns
-/// it with the length of the file. An empty file becomes a new database.
+/// What [`recover`] found.
+struct Recovered {
+    index: Index,
+    len: u64,
+    id: u64,
+    /// The last frame of the log after recovery (the header for an empty log).
+    tail: Tail,
+    recovery: Option<Recovery>,
+    report: OpenReport,
+}
+
+/// The tail of a log that has a header and no frame.
+fn header_tail(header: &[u8; HEADER_SIZE]) -> Tail {
+    Tail {
+        frame_start: 0,
+        anchor: u32::from_le_bytes(header[HEADER_SIZE - 4..].try_into().unwrap()),
+    }
+}
+
+/// Reads the snapshot next to `path` and checks it against the log: the same
+/// database id, a covered end inside the file, and a complete, verifying frame
+/// that ends exactly there and has the checksum the snapshot recorded (or, for
+/// an empty log, the header with that checksum). `Ok(None)` means there is no
+/// snapshot file; `Err` is why one that exists is not used.
+fn load_snapshot(
+    file: &File,
+    path: &Path,
+    header: &[u8; HEADER_SIZE],
+    id: u64,
+    file_len: u64,
+) -> std::result::Result<Option<Snapshot>, String> {
+    let bytes = match std::fs::read(snapshot::path_of(path)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("the snapshot file could not be read: {e}")),
+    };
+    let snap = snapshot::decode(&bytes).map_err(str::to_string)?;
+    drop(bytes);
+    check_snapshot_against_log(&snap, file, header, id, file_len)?;
+    Ok(Some(snap))
+}
+
+fn check_snapshot_against_log(
+    snap: &Snapshot,
+    file: &File,
+    header: &[u8; HEADER_SIZE],
+    id: u64,
+    file_len: u64,
+) -> std::result::Result<(), String> {
+    if snap.id != id {
+        return Err("the snapshot belongs to another database file (different id)".into());
+    }
+    if snap.covered > file_len {
+        return Err("the snapshot covers more than the file holds".into());
+    }
+    if snap.covered == HEADER_SIZE as u64 {
+        return if snap.tail == header_tail(header) {
+            Ok(())
+        } else {
+            Err("the snapshot's anchor is not the header's checksum".into())
+        };
+    }
+    let io = |e: std::io::Error| format!("the log could not be read to check the snapshot: {e}");
+    let mut head = [0u8; FRAME_HEADER_SIZE];
+    read_exact_at(file, &mut head, snap.tail.frame_start).map_err(io)?;
+    let total = declared_frame_len(&head)
+        .map_err(|_| "no frame starts where the snapshot says its last frame does".to_string())?;
+    if snap.tail.frame_start + total as u64 != snap.covered {
+        return Err("the snapshot's covered end is not the end of a frame".into());
+    }
+    let mut bytes = vec![0u8; total];
+    read_exact_at(file, &mut bytes, snap.tail.frame_start).map_err(io)?;
+    let frame = Frame::parse(&bytes)
+        .map_err(|_| "the frame at the snapshot's covered end does not verify".to_string())?;
+    if frame.crc() != snap.tail.anchor {
+        return Err("the frame at the snapshot's covered end is not the one it recorded".into());
+    }
+    Ok(())
+}
+
+/// Checks the header and rebuilds the index, from a snapshot if there is a
+/// matching one and by walking the frames otherwise, and returns it with the
+/// length of the file. An empty file becomes a new database.
 ///
 /// A frame is applied only if its trailer checksum and every operation
 /// checksum verify. At the first frame that does not, the rest of the file
@@ -1315,11 +1789,18 @@ fn read_document(file: &File, id: &str, entry: IndexEntry) -> Result<Document> {
 /// write a crash cut short, and the file is truncated to the last good
 /// frame so new frames never land behind garbage, after the bytes have been
 /// saved to the sidecar.
-fn recover(file: &File, path: &Path) -> Result<(Index, u64, u64, Option<Recovery>)> {
+fn recover(file: &File, path: &Path, options: &Options) -> Result<Recovered> {
+    let fresh = |header: [u8; HEADER_SIZE]| Recovered {
+        index: Index::new(),
+        len: HEADER_SIZE as u64,
+        id: header_id(&header),
+        tail: header_tail(&header),
+        recovery: None,
+        report: OpenReport::default(),
+    };
     let file_len = file.metadata()?.len();
     if file_len == 0 {
-        let id = write_header(file, path)?;
-        return Ok((Index::new(), HEADER_SIZE as u64, id, None));
+        return Ok(fresh(write_header(file, path)?));
     }
 
     let mut header = [0u8; HEADER_SIZE];
@@ -1330,16 +1811,40 @@ fn recover(file: &File, path: &Path) -> Result<(Index, u64, u64, Option<Recovery
             // Creation was interrupted before the header was complete; no
             // frame can have been written yet.
             log::warn!("Rewriting an incomplete header ({file_len} bytes).");
-            let id = write_header(file, path)?;
-            return Ok((Index::new(), HEADER_SIZE as u64, id, None));
+            return Ok(fresh(write_header(file, path)?));
         }
         return Err(DbError::NotADatabase);
     }
     read_exact_at(file, &mut header, 0)?;
     let id = check_header(&header)?;
 
+    let mut report = OpenReport::default();
     let mut index = Index::new();
-    let walk = walk_frames(file, file_len, |pos, frame| {
+    let mut start = HEADER_SIZE as u64;
+    let mut tail = header_tail(&header);
+    if !options.full_walk {
+        match load_snapshot(file, path, &header, id, file_len) {
+            Ok(Some(snap)) => {
+                report.snapshot_offset = Some(snap.covered);
+                report.snapshot_entries = snap.index.len();
+                start = snap.covered;
+                tail = snap.tail;
+                index = snap.index;
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                log::debug!("Ignoring the snapshot: {reason}.");
+                report.snapshot_ignored = Some(reason);
+            }
+        }
+    }
+
+    let walk = walk_frames(file, file_len, start, |pos, frame| {
+        report.frames_replayed += 1;
+        tail = Tail {
+            frame_start: pos,
+            anchor: frame.crc(),
+        };
         for op in frame.ops() {
             match op.kind {
                 OpKind::Put => {
@@ -1357,6 +1862,7 @@ fn recover(file: &File, path: &Path) -> Result<(Index, u64, u64, Option<Recovery
             }
         }
     })?;
+    report.bytes_replayed = walk.valid_end - start;
 
     let mut recovery = None;
     let mut len = file_len;
@@ -1388,7 +1894,14 @@ fn recover(file: &File, path: &Path) -> Result<(Index, u64, u64, Option<Recovery
         len = walk.valid_end;
     }
     log::info!("Index rebuild finished. {} entries loaded.", index.len());
-    Ok((index, len, id, recovery))
+    Ok(Recovered {
+        index,
+        len,
+        id,
+        tail,
+        recovery,
+        report,
+    })
 }
 
 /// Removes the bytes from `offset` to the end of the file. They are saved to
@@ -1414,14 +1927,14 @@ fn cut_tail(file: &File, path: &Path, offset: u64, file_len: u64) -> Result<Reco
 }
 
 /// Writes the header of a new database, with a new id, into an empty (or
-/// header-less) file and returns the id.
-fn write_header(file: &File, path: &Path) -> Result<u64> {
-    let id = new_database_id();
+/// header-less) file and returns it.
+fn write_header(file: &File, path: &Path) -> Result<[u8; HEADER_SIZE]> {
+    let header = encode_header(new_database_id());
     file.set_len(0)?;
-    write_all_at(file, &encode_header(id), 0)?;
+    write_all_at(file, &header, 0)?;
     file.sync_all()?;
     sync_parent_dir(path)?;
-    Ok(id)
+    Ok(header)
 }
 
 /// Writes a complete, synced and locked copy of the live documents to
@@ -1432,7 +1945,7 @@ fn write_compacted(
     state: &State,
     compact_path: &Path,
     io: &Io,
-) -> Result<(Arc<Files>, Index, u64)> {
+) -> Result<(Arc<Files>, Index, u64, Tail)> {
     let new_file = io.open(
         OpenOptions::new()
             .create(true)
@@ -1457,7 +1970,9 @@ fn write_compacted(
             break id;
         }
     };
-    out.write_all(&encode_header(id))?;
+    let header = encode_header(id);
+    out.write_all(&header)?;
+    let mut tail = header_tail(&header);
     let mut out_pos = HEADER_SIZE as u64;
     let mut new_index: Index = Index::new();
 
@@ -1493,13 +2008,21 @@ fn write_compacted(
                 &mut out,
                 &mut new_index,
                 &mut out_pos,
+                &mut tail,
             )?;
         }
         let offset = frame.push_encoded(&op)?;
         pending.push((id, offset, entry.size));
     }
     if frame.operation_count() > 0 {
-        write_frame(frame, &mut pending, &mut out, &mut new_index, &mut out_pos)?;
+        write_frame(
+            frame,
+            &mut pending,
+            &mut out,
+            &mut new_index,
+            &mut out_pos,
+            &mut tail,
+        )?;
     }
     out.flush()?;
     drop(out);
@@ -1519,14 +2042,44 @@ fn write_compacted(
         }),
         new_index,
         out_pos,
+        tail,
     ))
 }
 
-/// Walks the file behind `file`, up to `file_len`, and builds a [`VerifyReport`].
-fn verify_handle(file: &File, file_len: u64) -> Result<VerifyReport> {
+/// Reads the snapshot next to a file for [`verify_handle`]: the decoded
+/// snapshot if it is structurally sound and belongs to this file, otherwise the
+/// status that says why not.
+fn snapshot_candidate(path: &Path, id: u64) -> std::result::Result<Snapshot, SnapshotStatus> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(SnapshotStatus::Absent),
+        Err(e) => {
+            return Err(SnapshotStatus::Ignored {
+                reason: format!("the snapshot file could not be read: {e}"),
+            });
+        }
+    };
+    let ignored = |reason: &str| SnapshotStatus::Ignored {
+        reason: reason.to_string(),
+    };
+    let snap = snapshot::decode(&bytes).map_err(ignored)?;
+    if snap.id != id {
+        return Err(ignored(
+            "the snapshot belongs to another database file (different id)",
+        ));
+    }
+    Ok(snap)
+}
+
+/// Walks the file behind `file`, up to `file_len`, and builds a
+/// [`VerifyReport`]. `snapshot_path` is where the snapshot of this file would
+/// be; if it holds one that open would use, the index the walk builds is
+/// compared with it at the offset it covers.
+fn verify_handle(file: &File, file_len: u64, snapshot_path: &Path) -> Result<VerifyReport> {
     let mut report = VerifyReport {
         format_version: 0,
         database_id: None,
+        snapshot: SnapshotStatus::Absent,
         file_size_bytes: file_len,
         frames: 0,
         operations: 0,
@@ -1547,16 +2100,35 @@ fn verify_handle(file: &File, file_len: u64) -> Result<VerifyReport> {
     }
     let mut header = [0u8; HEADER_SIZE];
     read_exact_at(file, &mut header, 0)?;
-    match check_header(&header) {
-        Ok(id) => report.database_id = Some(id),
+    let id = match check_header(&header) {
+        Ok(id) => id,
         Err(e) => {
             report.problem = Some(header_problem(e.to_string()));
             return Ok(report);
         }
-    }
+    };
+    report.database_id = Some(id);
     report.format_version = FORMAT_VERSION;
 
-    let walk = walk_frames(file, file_len, |_, frame| {
+    // The snapshot is compared while the walk passes the offset it covers, so
+    // that the log is read once. The index is only built if there is a
+    // snapshot to compare it with.
+    let mut candidate = match snapshot_candidate(snapshot_path, id) {
+        Ok(snap) => Some(snap),
+        Err(status) => {
+            report.snapshot = status;
+            None
+        }
+    };
+    let mut index = Index::new();
+    let mut last = header_tail(&header);
+    let mut decided: Option<SnapshotStatus> = None;
+    if let Some(snap) = &candidate
+        && snap.covered == HEADER_SIZE as u64
+    {
+        decided = Some(compare_snapshot(snap, &index, last));
+    }
+    let walk = walk_frames(file, file_len, HEADER_SIZE as u64, |pos, frame| {
         report.frames += 1;
         for op in frame.ops() {
             report.operations += 1;
@@ -1565,8 +2137,51 @@ fn verify_handle(file: &File, file_len: u64) -> Result<VerifyReport> {
                 OpKind::Delete => report.deletes += 1,
             }
         }
+        let Some(snap) = candidate.as_ref().filter(|_| decided.is_none()) else {
+            return;
+        };
+        let end = pos + frame.len() as u64;
+        if pos >= snap.covered {
+            return;
+        }
+        for op in frame.ops() {
+            match op.kind {
+                OpKind::Put => {
+                    index.insert(
+                        op.key.to_string(),
+                        IndexEntry {
+                            offset: pos + op.offset as u64,
+                            size: op.value.len() as u32,
+                        },
+                    );
+                }
+                OpKind::Delete => {
+                    index.remove(op.key);
+                }
+            }
+        }
+        last = Tail {
+            frame_start: pos,
+            anchor: frame.crc(),
+        };
+        if end == snap.covered {
+            decided = Some(compare_snapshot(snap, &index, last));
+        } else if end > snap.covered {
+            decided = Some(SnapshotStatus::Ignored {
+                reason: "the snapshot's covered end is inside a frame of the log".into(),
+            });
+        }
     })?;
     report.verified_bytes = walk.valid_end;
+    if let Some(snap) = candidate.take() {
+        report.snapshot = decided.unwrap_or(SnapshotStatus::Ignored {
+            reason: if snap.covered > walk.valid_end {
+                "the snapshot covers more than the verified part of the file".into()
+            } else {
+                "the snapshot's covered end is not at a frame boundary of the log".into()
+            },
+        });
+    }
     if let Some(reason) = walk.failure {
         let (kind, reason) = match find_frame_after(file, walk.valid_end + 1, file_len)? {
             Search::Found(next) => (
@@ -1591,6 +2206,39 @@ fn verify_handle(file: &File, file_len: u64) -> Result<VerifyReport> {
     Ok(report)
 }
 
+/// Compares a snapshot with the index the log has at the offset it covers.
+/// `last` is the last frame before that offset.
+fn compare_snapshot(snap: &Snapshot, index: &Index, last: Tail) -> SnapshotStatus {
+    if snap.tail != last {
+        return SnapshotStatus::Ignored {
+            reason: "the frame at the snapshot's covered end is not the one it recorded".into(),
+        };
+    }
+    if snap.index == *index {
+        SnapshotStatus::Agrees {
+            covered_offset: snap.covered,
+            entries: snap.index.len(),
+        }
+    } else {
+        let reason = snap
+            .index
+            .iter()
+            .zip(index.iter())
+            .find(|(a, b)| a != b)
+            .map(|((key, _), (other, _))| {
+                format!("the snapshot and the log differ at key '{key}' (log: '{other}')")
+            })
+            .unwrap_or_else(|| {
+                format!(
+                    "the snapshot has {} entries and the log {}",
+                    snap.index.len(),
+                    index.len()
+                )
+            });
+        SnapshotStatus::Disagrees { reason }
+    }
+}
+
 /// Writes a finished compaction frame and indexes the documents it holds.
 fn write_frame(
     frame: FrameBuilder,
@@ -1598,9 +2246,14 @@ fn write_frame(
     out: &mut impl Write,
     index: &mut Index,
     out_pos: &mut u64,
+    tail: &mut Tail,
 ) -> Result<()> {
     let bytes = frame.finish();
     out.write_all(&bytes)?;
+    *tail = Tail {
+        frame_start: *out_pos,
+        anchor: u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap()),
+    };
     for (id, offset, size) in pending.drain(..) {
         index.insert(
             id.clone(),

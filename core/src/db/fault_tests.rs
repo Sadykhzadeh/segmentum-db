@@ -343,6 +343,12 @@ fn every_point_of_a_compaction() {
     let ok_log = db.io.log();
     drop(db);
     assert!(n >= 8, "{ok_log:?}");
+    // The points after the directory sync belong to the snapshot that
+    // compaction writes for the new file; failing one does not fail the
+    // compaction (the snapshot is a cache), but a failed fsync of the log
+    // there still stops the database.
+    let core = ok_log.iter().position(|n| *n == "sync directory").unwrap() + 1;
+    assert!(n > core, "{ok_log:?}");
 
     let mut runs = 0;
     for (set, partial) in fault_plans(n) {
@@ -355,13 +361,24 @@ fn every_point_of_a_compaction() {
         let result = db.compact();
         db.io.stop_failing();
         let log = db.io.log();
-        assert!(result.is_err(), "{what}: the failure was swallowed");
+        let failed = names_at(&log, &set);
+        let in_snapshot = set[0] >= core;
+        assert_eq!(result.is_err(), !in_snapshot, "{what}: {result:?}");
 
         // Whatever failed, the data is the same.
         assert_eq!(state_of(&db), base.state, "{what}");
-        let failed = names_at(&log, &set);
         let after_swap = failed.contains(&"sync directory");
-        if after_swap {
+        if in_snapshot {
+            // Compaction is done; only its snapshot may be missing, and a
+            // failed fsync of the log stops writes.
+            assert_ne!(db.database_id(), id_before, "{what}");
+            assert_eq!(
+                db.stopped().is_some(),
+                failed.contains(&"sync_data"),
+                "{what}"
+            );
+            assert!(db.verify().unwrap().is_clean(), "{what}");
+        } else if after_swap {
             // The new file is already the database; writes stop.
             assert!(db.stopped().unwrap().contains("directory"), "{what}");
             assert_ne!(db.database_id(), id_before, "{what}");
@@ -391,4 +408,145 @@ fn every_point_of_a_compaction() {
         runs += 1;
     }
     println!("compaction: {n} points {ok_log:?}, {runs} fault runs");
+}
+
+/// Every point of writing a snapshot, with and without an older snapshot in
+/// place: the files left behind at each point (what a crash there would leave)
+/// open to exactly the database a full walk gives, and the snapshot file is
+/// either the old one, the new one, or missing, never anything in between.
+#[test]
+fn every_point_of_a_checkpoint() {
+    for with_old in [false, true] {
+        let base = base(true);
+        let setup = |db: &Database| {
+            if with_old {
+                db.checkpoint().unwrap();
+            }
+            db.insert(doc! { "_id": "after-old-snapshot", "v": 1 })
+                .unwrap();
+        };
+
+        // The faultless run: the points and the bytes of the old and new files.
+        let (dir, _path, db) = base.fresh(true);
+        setup(&db);
+        let index_path = dir.path().join("db.sdb.index");
+        let old_bytes = fs::read(&index_path).ok();
+        db.io.reset();
+        db.checkpoint().unwrap();
+        let n = db.io.seen();
+        let ok_log = db.io.log();
+        let new_bytes = fs::read(&index_path).unwrap();
+        let state_after = state_of(&db);
+        drop(db);
+        assert_eq!(old_bytes.is_some(), with_old);
+        assert_ne!(old_bytes.as_ref(), Some(&new_bytes));
+
+        let mut runs = 0;
+        for (set, partial) in fault_plans(n) {
+            let what = format!("checkpoint (old: {with_old}) fail {set:?} partial {partial}");
+            let (dir, path, db) = base.fresh(true);
+            setup(&db);
+            db.io.reset();
+            db.io.fail_at(&set, partial);
+            let result = db.checkpoint();
+            db.io.stop_failing();
+            let failed = names_at(&db.io.log(), &set);
+            assert!(result.is_err(), "{what}: the failure was swallowed");
+            assert_eq!(
+                db.stopped().is_some(),
+                failed.contains(&"sync_data"),
+                "{what}"
+            );
+
+            // The state of the files right now is what a crash would leave.
+            let crash = tempdir().unwrap();
+            fs::copy(&path, crash.path().join("db.sdb")).unwrap();
+            let left = dir.path().join("db.sdb.index");
+            if left.exists() {
+                let bytes = fs::read(&left).unwrap();
+                assert!(
+                    Some(&bytes) == old_bytes.as_ref() || bytes == new_bytes,
+                    "{what}: the snapshot file is neither the old nor the new one"
+                );
+                fs::write(crash.path().join("db.sdb.index"), bytes).unwrap();
+            } else {
+                assert!(!with_old, "{what}: the old snapshot disappeared");
+            }
+            let walked = {
+                let dir2 = tempdir().unwrap();
+                fs::copy(crash.path().join("db.sdb"), dir2.path().join("db.sdb")).unwrap();
+                let db =
+                    Database::open_with(dir2.path().join("db.sdb"), Options::new().full_walk(true))
+                        .unwrap();
+                state_of(&db)
+            };
+            let opened = Database::open(crash.path().join("db.sdb")).unwrap();
+            assert_eq!(state_of(&opened), walked, "{what}");
+            assert_eq!(walked, state_after, "{what}");
+            drop(opened);
+
+            // A database that did not stop writes a good snapshot next time.
+            if db.stopped().is_none() {
+                db.checkpoint().unwrap();
+                assert_eq!(fs::read(&left).unwrap(), new_bytes, "{what}");
+            }
+            runs += 1;
+        }
+        println!("checkpoint (old: {with_old}): {n} points {ok_log:?}, {runs} fault runs");
+    }
+}
+
+/// While a snapshot is being written (after the index has been copied), readers
+/// and writers are not held up: no lock is held.
+#[test]
+fn writing_a_snapshot_holds_no_lock_readers_or_writers_need() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let db = Arc::new(Database::open(dir.path().join("db.sdb")).unwrap());
+    for i in 0..50 {
+        db.insert(doc! { "_id": format!("k{i}"), "v": i }).unwrap();
+    }
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    *db.hooks.after_snapshot_copy.lock().unwrap() = Some(Arc::new(move || {
+        entered_tx.send(()).unwrap();
+        release_rx.lock().unwrap().recv().unwrap();
+    }));
+    let checkpointer = {
+        let db = Arc::clone(&db);
+        std::thread::spawn(move || db.checkpoint().unwrap())
+    };
+    entered_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+    *db.hooks.after_snapshot_copy.lock().unwrap() = None;
+
+    // The checkpoint holds the checkpoint lock and nothing else.
+    let (done_tx, done_rx) = mpsc::channel();
+    {
+        let db = Arc::clone(&db);
+        std::thread::spawn(move || {
+            assert!(db.find("k1").unwrap().is_some());
+            assert_eq!(db.get_all_documents().unwrap().len(), 50);
+            db.insert(doc! { "_id": "during", "v": 1 }).unwrap();
+            assert!(db.delete("k2").unwrap());
+            assert_eq!(db.count(), 50);
+            db.sync().unwrap();
+            assert!(db.verify().unwrap().is_clean());
+            done_tx.send(()).unwrap();
+        });
+    }
+    done_rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("readers or a writer waited for the snapshot being written");
+
+    release_tx.send(()).unwrap();
+    checkpointer.join().unwrap();
+    // The snapshot is of the state at the copy: before the commits above.
+    let report = db.verify().unwrap();
+    match report.snapshot {
+        SnapshotStatus::Agrees { entries, .. } => assert_eq!(entries, 50),
+        other => panic!("{other:?}"),
+    }
 }

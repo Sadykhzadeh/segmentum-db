@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use bson::{Document, doc};
 use common::{Rng, State, bytes_of, state_of};
-use segmentum_core::{Database, DbError, WriteBatch};
+use segmentum_core::{Database, DbError, Options, WriteBatch};
 use tempfile::{TempDir, tempdir};
 
 const ID_POOL: u64 = 24;
@@ -24,6 +24,10 @@ struct Harness {
     rng: Rng,
     counter: i64,
     sync: bool,
+    /// Decides the snapshot actions (checkpoints and the ways of reopening),
+    /// separately from `rng` so that the operation sequence of each seed is
+    /// the one the model test always had.
+    snap_rng: Rng,
 }
 
 impl Harness {
@@ -40,6 +44,7 @@ impl Harness {
             rng: Rng::new(seed),
             counter: 0,
             sync,
+            snap_rng: Rng::new(seed ^ 0x5EED_5EED),
         }
     }
 
@@ -216,9 +221,63 @@ impl Harness {
         self.db = Some(db);
     }
 
+    /// After a step: now and then write a snapshot, and now and then reopen the
+    /// database in one of three ways. Whatever way it was opened, the state
+    /// has to be the model's (`check` follows).
+    fn snapshot_action(&mut self) {
+        match self.snap_rng.below(30) {
+            0 | 1 => self.db().checkpoint().unwrap(),
+            2 => {
+                // A checkpoint, then a reopen that has to use it and read no frame.
+                self.db().checkpoint().unwrap();
+                self.db = None;
+                let db = Database::open(&self.path).unwrap();
+                let report = db.open_report();
+                assert_eq!(report.snapshot_offset, Some(self.file_len()));
+                assert_eq!(report.frames_replayed, 0);
+                db.set_sync_on_write(self.sync);
+                self.db = Some(db);
+            }
+            3 => {
+                // A reopen without a checkpoint: whichever snapshot is there,
+                // possibly an old one, plus the frames after it.
+                self.db = None;
+                let db = Database::open(&self.path).unwrap();
+                db.set_sync_on_write(self.sync);
+                self.db = Some(db);
+            }
+            4 => {
+                // A reopen that ignores the snapshot altogether.
+                self.db = None;
+                let db = Database::open_with(&self.path, Options::new().full_walk(true)).unwrap();
+                assert!(db.open_report().snapshot_offset.is_none());
+                db.set_sync_on_write(self.sync);
+                self.db = Some(db);
+            }
+            5 => {
+                // Close, which writes a snapshot, and open again.
+                let db = self.db.take().unwrap();
+                db.close().unwrap();
+                let db = Database::open(&self.path).unwrap();
+                assert_eq!(db.open_report().frames_replayed, 0);
+                db.set_sync_on_write(self.sync);
+                self.db = Some(db);
+            }
+            _ => {}
+        }
+    }
+
     fn verify(&mut self) {
         let report = self.db().verify().unwrap();
         assert!(report.is_clean(), "{report:?}");
+        // A snapshot that exists never disagrees with the log.
+        assert!(
+            !matches!(
+                report.snapshot,
+                segmentum_core::SnapshotStatus::Disagrees { .. }
+            ),
+            "{report:?}"
+        );
         assert_eq!(report.verified_bytes, report.file_size_bytes);
         let live = self.model.len() as u64;
         assert!(report.puts >= live);
@@ -329,6 +388,7 @@ fn run(seed: u64, steps: usize, sync: bool) {
     let mut h = Harness::new(seed, sync);
     for step in 0..steps {
         h.step();
+        h.snapshot_action();
         h.check(step);
     }
     // Finish with a reopen and a compaction and compare once more.

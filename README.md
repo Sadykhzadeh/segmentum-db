@@ -296,6 +296,72 @@ What is not:
   multi-process access, no async API, and a slow caller blocks only its own
   thread.
 
+## Index snapshots and fast open
+
+Opening a database walks and checksums the whole log to rebuild the index, which
+costs time proportional to the size of the file (see the table below), and a
+journal that only grows makes it worse. A **snapshot** is a side file,
+`<name>.index`, with the index as of a known offset of the log; open loads it in
+bulk and reads only the frames after it. [FORMAT.md](./FORMAT.md) specifies it
+byte by byte.
+
+When one is written:
+
+- by `Database::checkpoint()`, at any time;
+- by `Database::close()` on a clean shutdown, which returns the error if it
+  fails (dropping the `Database` does the same on a best-effort basis and
+  ignores failure, but only if the log has grown by 64 KiB or more since the last
+  snapshot, because below that a full walk at the next open is faster than a
+  snapshot written now);
+- after every compaction, since a compacted file is a new file;
+- automatically, after a commit, once the log has grown by
+  `DEFAULT_CHECKPOINT_EVERY_BYTES` (32 MiB) since the last one. Change or turn
+  it off with `Options::checkpoint_every_bytes(Some(n))` / `(None)` at open or
+  `Database::set_checkpoint_every_bytes` later.
+
+```rust
+use segmentum_core::{Database, Options};
+
+let db = Database::open_with("state.sdb", Options::new().checkpoint_every_bytes(Some(8 << 20)))?;
+// ... run the daemon ...
+db.close()?; // writes the snapshot; the next open reads no frame
+```
+
+When one is used: open uses the snapshot only if it is intact, carries this
+file's database id, and ends exactly at the end of a frame that is in the log
+with the checksum the snapshot recorded (that frame is read and verified in full
+for the check). In every other case (absent, torn, damaged, from before a
+compaction, from another database, from a later state of the same file, a
+covered offset past the end or in the middle of a frame) it is ignored without
+a word and the whole log is walked, so a bad snapshot can cost time and never
+changes what the database returns. `Database::open_report()` says which way the
+index was built, how many frames were replayed and why a snapshot that exists
+was not used; `Options::full_walk(true)` ignores it on purpose.
+
+What it costs: the index is serialised into memory under the shared lock that
+readers use, so readers are not held up, and a commit that wants to apply its
+changes waits for that copy (one allocation, a memory copy of about 60 bytes per
+key). The log is then synced, and the snapshot is written to a temporary file,
+synced, renamed over the old one and the directory synced, all without holding
+any lock: readers and writers go on. The automatic snapshot is written by the
+thread whose commit crossed the threshold, after it has released the writer
+mutex, so that thread pays for the write and other writers do not wait for it.
+Measured figures are in the table below.
+
+**What it changes about integrity.** Without a snapshot, open walks and checks
+every frame. With one, open does not read the part of the log the snapshot
+covers, so damage there (a bit flipped by the disk, say) is not noticed at open.
+It is noticed when the damaged record is read (`find` and scans verify the CRC of
+each record they return, so wrong bytes are never returned) and by `verify()` and
+`verify_file`, which always walk and check everything, and which also check that
+a snapshot that exists agrees with the log (`VerifyReport::snapshot`). The
+last frame the snapshot covers is verified at open, so a damaged final frame is
+still found and cut as before. The tests flip every bit of a log with a
+snapshot next to it and check exactly this: every flip is refused at open, cut
+as a torn tail, or leaves an index whose reads are right or checksum errors and
+whose `verify()` reports the damage. If you want the old guarantee at open,
+open with `Options::full_walk(true)`, or run `verify()` after open.
+
 ## The lock file
 
 Opening `shop.sdb` creates `shop.sdb.lock` next to it (empty; it is never

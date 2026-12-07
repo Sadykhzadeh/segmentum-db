@@ -347,3 +347,121 @@ one. It is synced, renamed over the old one, and
 the directory is synced where the platform supports it. A crash at any point
 leaves either the old file complete (with a stray `.compact` file that the next
 compaction overwrites) or the new file complete.
+
+# The index snapshot file
+
+A snapshot is a second file, next to the database, that holds the index (the
+map from key to the place of its document) as of a known offset of the log. It
+exists only to make opening fast: an implementation that never reads or writes
+snapshots is complete, and one that does must treat a snapshot as a cache that
+it checks, never as a source of truth. The reference implementation names it
+after the database file with `.index` appended (`shop.sdb` gives
+`shop.sdb.index`) and writes it to `shop.sdb.index.tmp` first.
+
+All integers are unsigned and little-endian, checksums are CRC-32C, as above.
+
+## Layout
+
+```
++---------------+-----------+-----------+-----+-----------+--------------+
+| header (56)   | entry 0   | entry 1   | ... | entry n-1 | file CRC (4) |
++---------------+-----------+-----------+-----+-----------+--------------+
+```
+
+### Header (56 bytes)
+
+| Offset | Size | Field            | Value                                               |
+|-------:|-----:|------------------|-----------------------------------------------------|
+|      0 |    8 | signature        | `89 53 45 58 0D 0A 1A 00` (`\x89SEX`, CR LF, SUB, NUL) |
+|      8 |    4 | version          | `1`                                                 |
+|     12 |    4 | feature flags    | `0`; a reader refuses a snapshot with any bit set   |
+|     16 |    8 | database id      | the id in the header of the log this describes      |
+|     24 |    8 | covered offset   | end of the part of the log the snapshot covers, at least 32 |
+|     32 |    8 | last frame start | offset of the last frame before the covered offset; 0 if the covered offset is 32 (no frame) |
+|     40 |    4 | anchor           | the 4 bytes of the log that end at the covered offset: the trailer CRC of the last frame, or the header CRC of the log if the covered offset is 32 |
+|     44 |    8 | entry count      | number of entries                                   |
+|     52 |    4 | header CRC       | CRC-32C of bytes 0 to 51                            |
+
+### Entries
+
+Entries follow the header, in strictly increasing order of key (bytewise
+comparison of the UTF-8 bytes), one per live key:
+
+| Size    | Field           | Rule                                                    |
+|--------:|-----------------|---------------------------------------------------------|
+|       2 | key length      | 1 to 256                                                |
+| key len | key             | UTF-8                                                   |
+|       8 | offset          | offset in the log of the first byte (the kind byte) of the put operation that holds the current document |
+|       4 | document length | 5 to 16,777,216: the length of the BSON document in that operation |
+
+Every operation lies completely before the covered offset and after the log
+header: `32 <= offset` and `offset + 11 + key length + document length <=
+covered offset`.
+
+### Trailer
+
+| Size | Field    | Rule                                                              |
+|-----:|----------|-------------------------------------------------------------------|
+|    4 | file CRC | CRC-32C of every byte of the file before it (header and entries)  |
+
+A worked check: a snapshot of the 100-byte log of the worked example above
+(one frame of one put, then a frame that deletes it) has an entry count of 0,
+covered offset 100, last frame start 76 and the trailer CRC of the second frame
+(`14 2d f4 a6`) as its anchor; its length is 56 + 4 = 60 bytes.
+
+## When a snapshot may be used
+
+A reader uses a snapshot only if every one of these holds, and otherwise ignores
+it as if it were not there and walks the whole log:
+
+1. the file exists and can be read, is at least 60 bytes long, and starts with
+   the signature and version 1;
+2. the header CRC, the flags (zero), and then the file CRC are correct, and
+   the entry count fits in the size of the file at 15 bytes per entry at least
+   (checked before anything is allocated for it);
+3. every entry obeys the rules above, with strictly increasing keys, and the
+   last frame start is 0 exactly when the covered offset is 32, and otherwise
+   at least 16 bytes before it;
+4. the database id equals the id in the header of the log;
+5. the covered offset is not beyond the end of the log;
+6. a frame starts at the last frame start, its header verifies, it ends
+   exactly at the covered offset, it verifies completely (as a frame does,
+   above), and its trailer CRC equals the anchor; or, if the covered offset is
+   32, the anchor equals the header CRC of the log.
+
+When it is used, the index is the entries, and the log is read from the
+covered offset on, frame by frame, exactly as in "Opening a file and
+recovery" step 4 onwards: a frame that fails there is handled by the same
+search and the same rule, with the offset of the covered end as the start of
+the walk.
+
+## What a snapshot proves and what it does not
+
+Conditions 4 and 6 tie the snapshot to the log: the id says it is this file and
+not one that was compacted, copied and diverged, or replaced; the last frame,
+which is read and verified in full, and its checksum, which chains the
+checksums of all its operations and its header, say that the log at the
+covered offset is what it was when the snapshot was written. They do not prove
+that every earlier byte is unchanged. **Open does not read, and so does not
+check, the part of the log a snapshot covers.** Damage there is not noticed at
+open. It is noticed when the damaged record is read (every read verifies the
+record's own CRC, so wrong bytes are never returned) and by verification, which
+always walks and checks the whole log and, if there is a snapshot, also checks
+that it agrees with the log: that the entries equal the state the log has at
+the covered offset. A snapshot that passes the conditions above but disagrees
+with the log is a bad snapshot, not damage to the data: delete it.
+
+## Writing
+
+- The index is copied from the state of the log at some committed point; the
+  covered offset is the end of the last committed frame at that point.
+- The log is synced up to that point before the snapshot is written, so that a
+  snapshot never describes frames that a crash can take away.
+- The snapshot is written in full to a temporary file, the temporary file is
+  synced, renamed over the snapshot, and the directory is synced where the
+  platform supports it. A crash or an error at any point leaves the old
+  snapshot, or none; a leftover temporary file is never read and is overwritten
+  by the next write.
+- A new snapshot is written after every compaction (the old one belongs to the
+  old id), when asked, when the log has grown by a configured amount since the
+  last one, and when the database is closed.

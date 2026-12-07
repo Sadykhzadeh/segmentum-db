@@ -63,9 +63,13 @@ mod fileio;
 mod format;
 mod index;
 mod io;
+mod snapshot;
 
 pub use batch::WriteBatch;
-pub use db::{Database, DbInfo, ProblemKind, Recovery, Scan, VerifyProblem, VerifyReport};
+pub use db::{
+    DEFAULT_CHECKPOINT_EVERY_BYTES, Database, DbInfo, OpenReport, Options, ProblemKind, Recovery,
+    Scan, SnapshotStatus, VerifyProblem, VerifyReport,
+};
 pub use error::{DbError, Result};
 pub use format::{
     FORMAT_VERSION, HEADER_SIZE, MAX_FRAME_OPERATIONS as MAX_BATCH_OPERATIONS,

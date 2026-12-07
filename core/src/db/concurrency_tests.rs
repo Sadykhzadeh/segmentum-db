@@ -288,7 +288,7 @@ fn the_replaced_file_stays_readable_through_a_handle_taken_before_compaction() {
         expected
     );
     assert!(
-        verify_handle(old_files.reader(), old_len)
+        verify_handle(old_files.reader(), old_len, &snapshot::path_of(&path))
             .unwrap()
             .is_clean()
     );

@@ -369,6 +369,17 @@ impl<'a> Frame<'a> {
         Ok(Frame { bytes, count })
     }
 
+    /// The trailer checksum of the frame: it chains the header and every
+    /// operation checksum, so it identifies the frame's contents.
+    pub fn crc(&self) -> u32 {
+        le_u32(&self.bytes[self.bytes.len() - FRAME_TRAILER_SIZE..])
+    }
+
+    /// Length of the whole frame in bytes.
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
     /// The operations in order.
     pub fn ops(&self) -> Ops<'a> {
         Ops {
