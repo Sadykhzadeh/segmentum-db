@@ -81,9 +81,13 @@ fn a_file_that_open_refuses_can_still_be_verified() {
     assert!(err.contains("refuses"), "{err}");
     assert!(err.contains("offset 32"), "{err}");
     assert!(err.contains("valid frame follows"), "{err}");
-    // Nothing was repaired, cut or created.
+    // Nothing was repaired, cut or created (the lock file is from the
+    // database that made the file).
     assert_eq!(fs::read(&path).unwrap(), bytes);
-    assert_eq!(names_in(dir.path()), vec!["db.sdb".to_string()]);
+    assert_eq!(
+        names_in(dir.path()),
+        vec!["db.sdb".to_string(), "db.sdb.lock".to_string()]
+    );
 }
 
 #[test]
@@ -106,7 +110,10 @@ fn a_torn_tail_is_reported_and_not_cut() {
         bytes,
         "verify must not cut the tail"
     );
-    assert_eq!(names_in(dir.path()), vec!["db.sdb".to_string()]);
+    assert_eq!(
+        names_in(dir.path()),
+        vec!["db.sdb".to_string(), "db.sdb.lock".to_string()]
+    );
 }
 
 #[test]

@@ -229,9 +229,8 @@ fn compaction_keeps_the_exact_bytes_of_every_live_document() {
 }
 
 /// Damage that appears after a database was opened must not be laundered
-/// into fresh checksums by compaction. Other handles can only write to the
-/// locked file on platforms where the lock is advisory.
-#[cfg(unix)]
+/// into fresh checksums by compaction. The data file is not locked (the lock is
+/// a separate file), so a second handle can damage it, as a failing disk would.
 #[test]
 fn compaction_refuses_a_record_that_no_longer_verifies() {
     use std::io::{Seek, SeekFrom, Write};

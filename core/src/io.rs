@@ -109,11 +109,6 @@ impl Io {
         file.sync_all()
     }
 
-    pub fn lock(&self, file: &File) -> io::Result<()> {
-        self.check("lock")?;
-        file.lock()
-    }
-
     pub fn open(&self, options: &OpenOptions, path: &Path) -> io::Result<File> {
         self.check("open")?;
         options.open(path)

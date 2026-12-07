@@ -220,18 +220,28 @@ fn the_file_cursor_does_not_matter() {
     db.insert(doc! { "_id": "a", "v": 1 }).unwrap();
 
     let files = Arc::clone(&db.read_state().files);
-    let mut cursor = &files.data;
+    // Move the cursors of the write handle and of every read handle around:
+    // nothing may depend on where they are.
+    let mut cursors: Vec<&File> = files.readers.iter().collect();
+    cursors.push(&files.write);
     for position in [0, 3, 40, 1 << 20] {
-        cursor.seek(SeekFrom::Start(position)).unwrap();
+        for mut cursor in cursors.iter().copied() {
+            cursor.seek(SeekFrom::Start(position)).unwrap();
+        }
         db.insert(doc! { "_id": format!("k{position}"), "v": 2 })
             .unwrap();
         assert!(db.find("a").unwrap().is_some());
-        cursor.seek(SeekFrom::Start(position)).unwrap();
+        for mut cursor in cursors.iter().copied() {
+            cursor.seek(SeekFrom::Start(position)).unwrap();
+        }
         assert!(db.find(&format!("k{position}")).unwrap().is_some());
         assert!(db.verify().unwrap().is_clean());
     }
-    cursor.seek(SeekFrom::End(0)).unwrap();
+    for mut cursor in cursors.iter().copied() {
+        cursor.seek(SeekFrom::End(0)).unwrap();
+    }
     db.compact().unwrap();
+    drop(cursors);
     drop(files);
     drop(db);
 
@@ -272,24 +282,30 @@ fn the_replaced_file_stays_readable_through_a_handle_taken_before_compaction() {
     assert!(new_len < old_len);
     assert!(!Arc::ptr_eq(&old_files, &db.read_state().files));
     // ...the old handle still reads the old file, the old bytes in full...
-    assert_eq!(old_files.data.metadata().unwrap().len(), old_len);
+    assert_eq!(old_files.write.metadata().unwrap().len(), old_len);
     assert_eq!(
-        read_document(&old_files.data, "a", old_entry).unwrap(),
+        read_document(old_files.reader(), "a", old_entry).unwrap(),
         expected
     );
-    assert!(verify_handle(&old_files.data, old_len).unwrap().is_clean());
+    assert!(
+        verify_handle(old_files.reader(), old_len)
+            .unwrap()
+            .is_clean()
+    );
     // ...and new writes go to the new file only.
     db.insert(doc! { "_id": "c" }).unwrap();
-    assert_eq!(old_files.data.metadata().unwrap().len(), old_len);
+    assert_eq!(old_files.write.metadata().unwrap().len(), old_len);
     assert!(std::fs::metadata(&path).unwrap().len() > new_len);
 
-    // The database file stays locked by the new handle, not by the old one's name.
+    // The database stays locked.
     assert!(Database::open(&path).is_err());
     drop(db);
-    // The old handle keeps the old file alive and its lock with it; it does
-    // not stop the path from being locked and opened again once the database
-    // is closed.
+    // Whoever still holds the old file holds the lock too (the lock file does
+    // not change with the data file): the path can be opened again once the
+    // last of them is gone.
+    assert!(Database::open(&path).is_err());
+    assert_eq!(old_files.write.metadata().unwrap().len(), old_len);
+    drop(old_files);
     let reopened = Database::open(&path).unwrap();
     assert_eq!(reopened.count(), 3);
-    assert_eq!(old_files.data.metadata().unwrap().len(), old_len);
 }

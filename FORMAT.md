@@ -193,7 +193,10 @@ checksum) or 7 bytes and the key for a delete.
   rules below.
 - A new file is created by writing the header, syncing the file and syncing
   its directory.
-- The writer holds an exclusive lock on the file while it is open.
+- The writer holds an exclusive lock on a lock file next to the database,
+  named after it with `.lock` appended (`shop.sdb` gives `shop.sdb.lock`), while
+  the database is open. The lock file is empty and not part of the format; the
+  data file itself is not locked, so a reader can have several handles to it.
 - One document can be read back without the rest of the file: the index
   records where the operation starts, and the reader verifies that
   operation's own CRC (and kind, key and lengths) before it decodes the BSON.
@@ -340,7 +343,7 @@ appear in the old file, in frames of at most 100 operations and 1 MiB of
 payload (a single larger document gets a frame of its own). Every document is
 verified as it is copied; if one fails, compaction stops and the database file
 is untouched. The new file carries a new database id, different from the old
-one. It is synced, locked, renamed over the old one, and
+one. It is synced, renamed over the old one, and
 the directory is synced where the platform supports it. A crash at any point
 leaves either the old file complete (with a stray `.compact` file that the next
 compaction overwrites) or the new file complete.

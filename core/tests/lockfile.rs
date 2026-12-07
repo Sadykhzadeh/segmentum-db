@@ -1,0 +1,198 @@
+//! The single-process lock lives in `<name>.lock`, not in the data file.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use bson::doc;
+use segmentum_core::{Database, DbError};
+use tempfile::tempdir;
+
+fn lock_of(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap().to_os_string();
+    name.push(".lock");
+    path.with_file_name(name)
+}
+
+fn assert_would_block(result: Result<Database, DbError>) {
+    match result {
+        Err(DbError::Io(e)) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock);
+            assert!(
+                e.to_string().contains("already open"),
+                "the message changed: {e}"
+            );
+        }
+        Err(e) => panic!("unexpected error: {e}"),
+        Ok(_) => panic!("a second open succeeded"),
+    }
+}
+
+#[test]
+fn the_lock_file_is_created_next_to_the_database_and_stays() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("shop.sdb");
+    assert!(!lock_of(&path).exists());
+    let db = Database::open(&path).unwrap();
+    assert_eq!(lock_of(&path), dir.path().join("shop.sdb.lock"));
+    assert!(lock_of(&path).exists());
+    // Nothing is ever written to it.
+    assert_eq!(fs::metadata(lock_of(&path)).unwrap().len(), 0);
+    drop(db);
+    assert!(lock_of(&path).exists(), "the lock file is never deleted");
+    // A closed database can be opened again, with the lock file in place.
+    drop(Database::open(&path).unwrap());
+}
+
+#[test]
+fn a_second_open_is_refused_with_the_same_error_as_before() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let first = Database::open(&path).unwrap();
+    first.insert(doc! { "_id": "a" }).unwrap();
+    assert_would_block(Database::open(&path));
+    // Also after compaction swapped the data file.
+    first.compact().unwrap();
+    assert_would_block(Database::open(&path));
+    drop(first);
+    assert_eq!(Database::open(&path).unwrap().count(), 1);
+}
+
+#[test]
+fn the_data_file_itself_is_not_locked() {
+    // This is what lets every reader have a handle of its own. It also means
+    // that the lock protects only against programs that take it.
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a", "v": 1 }).unwrap();
+
+    // The file can be read by anyone while the database is open...
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(bytes.len() as u64, fs::metadata(&path).unwrap().len());
+    // ...and opened for writing by a program that ignores the lock file.
+    let mut intruder = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    // (Writing nothing: the point is that nothing stops it, not to damage the file.)
+    intruder.write_all(b"").unwrap();
+    drop(intruder);
+
+    assert!(db.find("a").unwrap().is_some());
+    assert!(db.verify().unwrap().is_clean());
+}
+
+#[test]
+fn verify_file_needs_no_lock_file_and_does_not_create_one() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a" }).unwrap();
+    drop(db);
+    // A copy of the data file alone, as from a backup.
+    let copy = dir.path().join("copy.sdb");
+    fs::copy(&path, &copy).unwrap();
+    assert!(Database::verify_file(&copy).unwrap().is_clean());
+    assert!(!lock_of(&copy).exists());
+}
+
+#[test]
+fn verify_file_coexists_with_shared_holders_but_blocks_open() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    drop(Database::open(&path).unwrap());
+    // Shared locks coexist.
+    let first = fs::File::open(lock_of(&path)).unwrap();
+    first.lock_shared().unwrap();
+    assert!(Database::verify_file(&path).unwrap().is_clean());
+    // But an open database needs the exclusive lock, so it is refused.
+    assert_would_block(Database::open(&path));
+    drop(first);
+    drop(Database::open(&path).unwrap());
+}
+
+/// Runs this test binary again with only `test` selected and `SEGMENTUM_LOCK_PATH`
+/// set, so that the test can act as a second process.
+fn child(test: &str, path: &Path) -> Command {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env("SEGMENTUM_LOCK_PATH", path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    cmd
+}
+
+/// Marker the child prints once it has done what the parent waits for.
+const READY: &str = "child-ready";
+
+fn wait_for_ready(child: &mut std::process::Child) {
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    for line in lines.by_ref() {
+        if line.unwrap().contains(READY) {
+            // Keep draining so that the child never blocks on a full pipe.
+            std::thread::spawn(move || for _ in lines {});
+            return;
+        }
+    }
+    panic!("the child exited without getting ready");
+}
+
+#[test]
+fn another_process_cannot_open_a_database_this_process_holds() {
+    if std::env::var_os("SEGMENTUM_LOCK_PATH").is_some() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a" }).unwrap();
+
+    let status = child("child_tries_to_open", &path).status().unwrap();
+    assert!(status.success(), "the child could open a locked database");
+    drop(db);
+}
+
+#[test]
+fn child_tries_to_open() {
+    let Some(path) = std::env::var_os("SEGMENTUM_LOCK_PATH") else {
+        return;
+    };
+    assert_would_block(Database::open(&path));
+}
+
+#[test]
+fn this_process_cannot_open_a_database_another_process_holds() {
+    if std::env::var_os("SEGMENTUM_LOCK_PATH").is_some() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let mut holder = child("child_holds_the_database", &path).spawn().unwrap();
+    wait_for_ready(&mut holder);
+
+    assert_would_block(Database::open(&path));
+    assert!(matches!(
+        Database::verify_file(&path),
+        Err(DbError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock
+    ));
+
+    // Closing the child's stdin tells it to exit and release the lock.
+    drop(holder.stdin.take());
+    assert!(holder.wait().unwrap().success());
+    assert_eq!(Database::open(&path).unwrap().count(), 1);
+}
+
+#[test]
+fn child_holds_the_database() {
+    let Some(path) = std::env::var_os("SEGMENTUM_LOCK_PATH") else {
+        return;
+    };
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "from-child" }).unwrap();
+    println!("{READY}");
+    std::io::stdout().flush().unwrap();
+    // Hold the database until the parent closes our stdin.
+    let mut sink = String::new();
+    let _ = std::io::stdin().read_line(&mut sink);
+    drop(db);
+}

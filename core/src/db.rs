@@ -3,7 +3,7 @@ use std::fs::{File, OpenOptions, TryLockError, remove_file};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{
     Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
 };
@@ -330,23 +330,92 @@ impl CommitError {
     }
 }
 
-/// The two handles of one database file.
+/// The open handles of one database file.
 ///
-/// `data` holds the exclusive lock and does every read and every write, always
-/// at an explicit offset, never through the cursor. `flush` is a second handle
-/// that is only ever used to flush. On Windows a synchronous handle serves one
-/// request at a time, so a read through a handle that is busy flushing waits
-/// for the flush (measured: reads that take 3 microseconds took up to half a
-/// second while another thread flushed); the flush has to go through a handle
-/// no reader uses. Reads and writes cannot go through an unlocked second
-/// handle instead, because Windows enforces the lock against every other
-/// handle, including ones of the same process. Flushing writes the file's
-/// cached data whichever handle did the writing.
+/// `write` does every write, always at an explicit offset, never through the
+/// cursor, and the fsync that follows it. Reads go through `readers`, a small
+/// pool of further handles to the same file, and a thread always uses the same
+/// one (see [`Files::reader`]). The reason is Windows: a synchronous handle
+/// serves one request at a time, so any number of threads reading through one
+/// handle are served one after the other (measured: 175K reads per second with
+/// one reader, 99K with eight), and a read through a handle that is busy
+/// flushing waits for the flush. With a handle each, readers do not wait for
+/// one another or for the writer's flush. This is only possible because the
+/// single-process lock is not on the data file but on a separate lock file
+/// (`lock`): Windows enforces a lock on a file against every other handle,
+/// including those of the same process, and so would forbid the extra
+/// handles.
+///
+/// The handles belong to one file. Compaction builds a new file with its own
+/// set and swaps it in; a reader that took the old `Arc<Files>` keeps reading
+/// the old file through the old handles. All of them hold the lock (shared
+/// through the `Arc`), so the lock lasts as long as anything can still read.
 struct Files {
-    data: File,
-    flush: File,
+    write: File,
+    readers: Vec<File>,
     /// The database id in this file's header (see FORMAT.md).
     id: u64,
+    /// The lock file, locked exclusively: see [`acquire_lock`].
+    _lock: Arc<File>,
+}
+
+impl Files {
+    /// The handle this thread reads through. Threads are numbered in the order
+    /// in which they first read, and number `n` uses handle `n % pool size`,
+    /// so up to as many threads as there are handles never share one.
+    fn reader(&self) -> &File {
+        thread_local! {
+            static SLOT: usize = {
+                static NEXT: AtomicUsize = AtomicUsize::new(0);
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            };
+        }
+        &self.readers[SLOT.with(|slot| *slot) % self.readers.len()]
+    }
+}
+
+/// How many read handles a file gets: the parallelism of the machine, between
+/// 2 and 16. More handles than threads that can run at once buy nothing.
+fn reader_pool_size() -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(2, 16)
+}
+
+/// The lock file of a database file: its name with `.lock` appended.
+fn lock_path(db_path: &Path) -> PathBuf {
+    let mut name = db_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    db_path.with_file_name(name)
+}
+
+/// Takes the single-process lock: an exclusive lock on `<name>.lock`, which is
+/// created if it does not exist and never deleted (deleting it would race with
+/// another process that has just opened it). The data file itself is not
+/// locked. Fails with `WouldBlock` if the lock is held, in this process or in
+/// another.
+fn acquire_lock(db_path: &Path) -> std::io::Result<Arc<File>> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path(db_path))?;
+    lock.try_lock().map_err(|e| match e {
+        TryLockError::WouldBlock => std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "database file is already open in another process or handle",
+        ),
+        TryLockError::Error(e) => e,
+    })?;
+    Ok(Arc::new(lock))
+}
+
+/// Opens the read handles of the file at `path`.
+fn open_readers(path: &Path) -> std::io::Result<Vec<File>> {
+    (0..reader_pool_size())
+        .map(|_| OpenOptions::new().read(true).open(path))
+        .collect()
 }
 
 /// What only the one writer touches, behind the writer mutex.
@@ -471,23 +540,21 @@ impl Database {
     /// Opens or creates a database file at the given path and rebuilds the in-memory index.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let data = OpenOptions::new()
+        let lock = acquire_lock(&path)?;
+        let write = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(&path)?;
-        data.try_lock().map_err(|e| match e {
-            TryLockError::WouldBlock => std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "database file is already open in another process or handle",
-            ),
-            TryLockError::Error(e) => e,
-        })?;
-        let flush = OpenOptions::new().write(true).open(&path)?;
 
-        let (index, len, id, recovery) = recover(&data, &path)?;
-        let files = Arc::new(Files { data, flush, id });
+        let (index, len, id, recovery) = recover(&write, &path)?;
+        let files = Arc::new(Files {
+            readers: open_readers(&path)?,
+            write,
+            id,
+            _lock: lock,
+        });
         Ok(Database {
             path,
             sync_on_write: AtomicBool::new(true),
@@ -581,7 +648,7 @@ impl Database {
     pub fn sync(&self) -> Result<()> {
         self.check_writable()?;
         let files = Arc::clone(&self.read_state().files);
-        if let Err(e) = self.io.sync_data(&files.flush) {
+        if let Err(e) = self.io.sync_data(&files.write) {
             // Which of the earlier commits reached the disk is unknown now.
             self.stop(format!("fsync failed: {e}"));
             return Err(e.into());
@@ -619,16 +686,16 @@ impl Database {
         let start = writer.end;
         let mut cut = CutBack {
             io: &self.io,
-            file: &writer.files.data,
+            file: &writer.files.write,
             to: start,
             stopped: &self.stopped,
             armed: true,
         };
-        self.io.write_all_at(&writer.files.data, frame, start)?;
+        self.io.write_all_at(&writer.files.write, frame, start)?;
         #[cfg(test)]
         self.run_before_sync_hook();
         if self.sync_on_write.load(Ordering::Relaxed)
-            && let Err(e) = self.io.sync_data(&writer.files.flush)
+            && let Err(e) = self.io.sync_data(&writer.files.write)
         {
             self.stop(format!("fsync failed: {e}"));
             return Err(e.into());
@@ -838,7 +905,7 @@ impl Database {
                 None => return Ok(None),
             }
         };
-        read_document(&files.data, id, entry).map(Some)
+        read_document(files.reader(), id, entry).map(Some)
     }
 
     /// Deletes a document by `_id`. Physical bytes remain until compaction.
@@ -1033,7 +1100,7 @@ impl Database {
             let state = self.read_state();
             (Arc::clone(&state.files), state.len)
         };
-        verify_handle(&files.data, len)
+        verify_handle(files.reader(), len)
     }
 
     /// Verifies the database file at `path` the way [`Database::verify`]
@@ -1042,14 +1109,25 @@ impl Database {
     /// locked for reading, so this fails if another handle has it open for
     /// writing.
     pub fn verify_file<P: AsRef<Path>>(path: P) -> Result<VerifyReport> {
+        let path = path.as_ref();
         let file = OpenOptions::new().read(true).open(path)?;
-        file.try_lock_shared().map_err(|e| match e {
-            TryLockError::WouldBlock => std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "database file is already open for writing in another process or handle",
-            ),
-            TryLockError::Error(e) => e,
-        })?;
+        // A shared lock on the lock file keeps a writer from opening the file
+        // while it is read. A database that was never opened has no lock file,
+        // and then there is nothing to wait for.
+        let _guard = match OpenOptions::new().read(true).open(lock_path(path)) {
+            Ok(lock) => {
+                lock.try_lock_shared().map_err(|e| match e {
+                    TryLockError::WouldBlock => std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "database file is already open for writing in another process or handle",
+                    ),
+                    TryLockError::Error(e) => e,
+                })?;
+                Some(lock)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
         let len = file.metadata()?.len();
         verify_handle(&file, len)
     }
@@ -1204,7 +1282,7 @@ impl Iterator for Scan {
 
     fn next(&mut self) -> Option<Self::Item> {
         let (id, entry) = self.entries.next()?;
-        Some(read_document(&self.files.data, &id, entry).map(|doc| (id, doc)))
+        Some(read_document(self.files.reader(), &id, entry).map(|doc| (id, doc)))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -1368,7 +1446,7 @@ fn write_compacted(
     let mut live: Vec<(&String, &IndexEntry)> = state.index.iter().collect();
     live.sort_unstable_by_key(|(_, entry)| entry.offset);
 
-    let mut src = BufReader::with_capacity(COMPACT_BUF, At::new(&state.files.data, 0));
+    let mut src = BufReader::with_capacity(COMPACT_BUF, At::new(state.files.reader(), 0));
     let mut src_pos = 0u64;
     let mut out = BufWriter::with_capacity(COMPACT_BUF, io.writer(&new_file));
     // A compacted file is a different file: every offset has moved. It gets
@@ -1430,13 +1508,14 @@ fn write_compacted(
     // The new file's contents must be on disk before the rename makes it
     // the database.
     io.sync_all(&new_file)?;
-    io.lock(&new_file)?;
-    let flush = io.open(OpenOptions::new().write(true), compact_path)?;
+    io.check("open readers")?;
+    let readers = open_readers(compact_path)?;
     Ok((
         Arc::new(Files {
-            data: new_file,
-            flush,
+            write: new_file,
+            readers,
             id,
+            _lock: Arc::clone(&state.files._lock),
         }),
         new_index,
         out_pos,

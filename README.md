@@ -14,7 +14,7 @@ A lightweight embeddable document database written in Rust, demonstrating log-st
 - **Ordered in-memory index** - Lookup by ID, and prefix scans and ranges of IDs in key order for structured keys like `ws/<repo>/<id>`
 - **Shareable between threads** - `Arc<Database>`: any number of readers while one writer commits; readers never wait for an fsync, and a batch becomes visible all at once
 - **Manual compaction** - Garbage collection to reclaim disk space, crash-safe (temp file, fsync, atomic rename)
-- **One process** - The file is locked while open; a second open fails instead of corrupting the log
+- **One process** - A lock file next to the database is locked while it is open; a second open fails instead of corrupting the log
 - **BSON storage** - Efficient binary serialization
 - **Data validation** - 16MB document limit, 256-byte ID limit; `_id` must be a string or an ObjectId (any other type is an error that names it, the id is never replaced)
 - **Comprehensive error handling** - Detailed error messages with context
@@ -208,7 +208,7 @@ This program is `core/examples/scan_usage.rs`
 
 `Database` is `Send + Sync` and every method takes `&self`, so an
 `Arc<Database>` can be used from as many threads as you like. One process opens
-the file (it is locked); inside it, any number of threads read while one writes.
+the file (a lock file guards it, see [The lock file](#the-lock-file)); inside it, any number of threads read while one writes.
 
 ```rust
 use std::sync::Arc;
@@ -255,10 +255,11 @@ What is guaranteed:
 - **Compaction does not stop readers.** It runs under the writer mutex (writes
   wait), builds the new file while readers go on reading the old one, and then
   swaps the file and the index under the write lock, which is a pointer swap. A
-  scan that is still running keeps its own handle to the old file, which stays
+  scan that is still running keeps its own handles to the old file, which stay
   readable until the scan is dropped, on Linux and on Windows. The old file's
   disk space is freed only then, and a scan that is kept alive also keeps the
-  database file open and locked after the `Database` itself is dropped.
+  lock after the `Database` itself is dropped (the database cannot be opened
+  again until the scan is gone).
 - **A panic does not poison the database.** If a thread panics while it holds
   one of the locks, later calls carry on instead of panicking. That is safe
   because the state under each lock changes all at once: the end of the log
@@ -277,22 +278,62 @@ What is not:
 - **No fairness.** Writers queue on a standard mutex; there is no priority and
   no timeout. A reader that is slow to consume a scan holds only its own
   memory, not a lock.
-- **A reader can wait for a copy into the operating system's cache.** On
-  Windows a handle serves one request at a time, so a lookup can wait for the
-  `write` of a frame that is being appended (a memory copy of the frame, not a
-  flush) on the same handle. The flush runs on a second handle that no reader
-  uses; with it, lookups that took microseconds took up to half a second
-  while another thread flushed.
-- **Reads do not scale with threads on Windows.** Windows serves one request
-  at a time on a synchronous file handle, and the exclusive lock the database
-  holds on its file keeps readers from opening handles of their own, so reads
-  from several threads queue up in the kernel. Measured (release build, same
-  machine, 100,000 documents): 1, 4 and 8 reader threads did 175,000, 99,000
-  and 99,000 lookups per second on Windows 11 and 0.85, 3.2 and 4.8 million on
-  Linux (WSL2). Nothing is ever wrong, and a lookup still never waits for an
-  fsync, but if you need many readers at once, run on Linux.
-- **One process.** The file is locked exclusively. There is no multi-process
-  access, no async API, and a slow caller blocks only its own thread.
+- **Reads scale with threads, on Windows too, because every file has a pool of
+  read handles.** Windows serves one request at a time on a synchronous file
+  handle, so threads that read through one handle queue up in the kernel, and a
+  read through a handle that is busy flushing waits for the flush. Writes and
+  their fsync therefore have a handle of their own, and reads go through a
+  pool of further handles to the same file, sized from the machine's
+  parallelism (between 2 and 16); a thread always uses the same one, so up to
+  that many reader threads never share a handle. This works because the lock
+  is on a separate file: Windows enforces a lock on a file against every other
+  handle, including the process's own. Compaction opens the pool of the new
+  file before it swaps it in; scans and lookups that hold the old file keep
+  its handles. Measured (release build, Windows 11, 12 logical processors,
+  100,000 documents, median of 5 runs, `bench --concurrent`): see the table
+  under [The lock file](#the-lock-file).
+- **One process.** The lock file is held exclusively. There is no
+  multi-process access, no async API, and a slow caller blocks only its own
+  thread.
+
+## The lock file
+
+Opening `shop.sdb` creates `shop.sdb.lock` next to it (empty; it is never
+written to and never deleted) and takes an exclusive lock on it for as long as
+the `Database` lives. A second `Database::open` of the same path, in the same or
+another process, fails with an `Io` error of kind `WouldBlock` ("database file
+is already open in another process or handle"). `Database::verify_file` takes a
+shared lock on the same file, so it refuses a database that is open for writing
+and does not mind other verifiers; a data file without a lock file (a backup
+copy, say) is verified without one, and `verify_file` never creates it. A `Scan`
+that outlives the `Database` keeps the lock until it is dropped.
+
+What this protects against: two openers that use this library, from threads of
+one process or from different processes on the same machine (a lock on a
+local file; do not rely on it on network file systems). What it does not:
+the data file itself is not locked, so a program that ignores the lock file and
+opens `shop.sdb` for writing is not stopped, and neither are a backup tool or
+an editor. Its writes can interleave with the database's and corrupt the log,
+which the checksums will report (open and `find` fail), but not prevent. Copy
+the data file only when the database is closed, or take the copy as a file
+that `verify_file` accepts. Deleting the lock file while the database is open
+lets a second opener create a new one and succeed, so do not. The lock file
+used to be the data file itself (exclusive on Windows, advisory elsewhere); the
+move is what allows several read handles on Windows.
+
+Reads, 1, 4 and 8 reader threads, 100,000 documents, release build, Windows 11
+(AMD Ryzen 5 9600X, 12 logical processors), medians of 5 runs, lookups per
+second; the writer, when present, commits one document at a time with fsync:
+
+| readers | idle, before | idle, after | with writer, before | with writer, after |
+|--------:|-------------:|------------:|--------------------:|-------------------:|
+| 1 | 175K | 166K | 151K | 127K |
+| 4 | 106K | 358K | 95K | 261K |
+| 8 | 105K | 423K | 92K | 289K |
+
+On this machine run-to-run variation of the single-reader figure is larger
+than the difference between the builds (the old build alone measured 162K to
+223K in different runs), see the changelog for the interleaved comparison.
 
 ## Usage
 
@@ -496,7 +537,7 @@ What is not:
 - **The whole index lives in memory** (every key and an offset), and open reads
   and checksums the whole file, so memory and open time grow with the number
   of documents.
-- **Single process.** The file is locked exclusively while a `Database` is
+- **Single process.** The lock file is held exclusively while a `Database` is
   open; threads of that process share it (see [Concurrency](#concurrency)),
   other processes cannot.
 - **No secondary indexes.** Documents are found by `_id`, and by prefix or

@@ -5,7 +5,6 @@
 use std::ops::Bound::{Excluded, Included, Unbounded};
 
 use bson::{Document, doc};
-#[cfg(unix)]
 use segmentum_core::DbError;
 use segmentum_core::{Database, Result, Scan, WriteBatch};
 use tempfile::{TempDir, tempdir};
@@ -296,9 +295,8 @@ fn a_scan_outlives_the_database_value_and_can_cross_threads() {
 }
 
 /// Damage that appears after open must be reported by the scan item it hits,
-/// and only that item. Other handles can only write to the locked file on
-/// platforms where the lock is advisory.
-#[cfg(unix)]
+/// and only that item. The data file is not locked (the lock is a separate
+/// file), so a second handle can damage it, as a failing disk would.
 #[test]
 fn a_damaged_document_is_an_error_item_and_the_scan_goes_on() {
     use std::io::{Seek, SeekFrom, Write};
