@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! cargo run --release -p segmentum-core --example bench -- [--quick] [--runs N] [--dir PATH]
-//!     [--keys | --concurrent | --scans | --recovery]
+//!     [--keys | --concurrent | --scans | --snapshots | --compaction | --starvation | --recovery]
 //! ```
 //!
 //! `--dir` chooses where the scratch databases go (default: the system temp
@@ -13,6 +13,12 @@
 //! without a committing writer), `--scans` (prefix scans) and `--recovery`
 //! (the recovery search on a 1 GB file) run one section only; without a flag
 //! everything but `--recovery` runs. Open times are with a warm page cache.
+//! `--snapshots` measures open with an index snapshot covering all, 99 % and
+//! none of the log, its size and the cost of writing it; `--compaction`
+//! measures how long a compaction holds writers and readers; `--starvation`
+//! measures what a long `ids()` or an unconsumed scan does to a writer. The
+//! plain open-time figures open with the snapshot ignored (`full_walk`), so
+//! they stay the cost of walking the whole log.
 
 use std::fs;
 use std::io::Write;
@@ -22,7 +28,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bson::{Document, doc};
-use segmentum_core::{Database, HEADER_SIZE, WriteBatch};
+use segmentum_core::{Database, HEADER_SIZE, Options, WriteBatch};
 use tempfile::TempDir;
 
 /// A document of about 130 bytes: an id, two numbers and a 64-byte payload.
@@ -83,6 +89,11 @@ unsafe impl GlobalAlloc for Counting {
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
+
+/// Opens by walking the whole log, ignoring any snapshot.
+fn open_full(path: &Path) -> Database {
+    Database::open_with(path, Options::new().full_walk(true)).unwrap()
+}
 
 fn splitmix(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -271,7 +282,7 @@ impl Bench {
             let size = fs::metadata(&path).unwrap().len();
             let secs = measure(self.runs, || {
                 let t = Instant::now();
-                let db = Database::open(&path).unwrap();
+                let db = open_full(&path);
                 let secs = t.elapsed().as_secs_f64();
                 assert_eq!(db.count(), n);
                 secs
@@ -281,11 +292,11 @@ impl Bench {
                 &secs,
             );
 
-            Database::open(&path).unwrap().compact().unwrap();
+            open_full(&path).compact().unwrap();
             let size = fs::metadata(&path).unwrap().len();
             let secs = measure(self.runs, || {
                 let t = Instant::now();
-                let db = Database::open(&path).unwrap();
+                let db = open_full(&path);
                 let secs = t.elapsed().as_secs_f64();
                 assert_eq!(db.count(), n);
                 secs
@@ -441,7 +452,7 @@ impl Bench {
 
         let secs = measure(self.runs, || {
             let t = Instant::now();
-            let db = Database::open(&path).unwrap();
+            let db = open_full(&path);
             let secs = t.elapsed().as_secs_f64();
             assert_eq!(db.count(), total);
             secs
@@ -454,7 +465,7 @@ impl Bench {
         // Heap bytes the open database keeps alive, per key.
         LIVE.store(0, Ordering::SeqCst);
         COUNTING.store(true, Ordering::SeqCst);
-        let db = Database::open(&path).unwrap();
+        let db = open_full(&path);
         COUNTING.store(false, Ordering::SeqCst);
         let held = LIVE.load(Ordering::SeqCst);
         println!(
@@ -606,6 +617,339 @@ impl Bench {
             "writer alone, fsync on",
             1.0 / secs.median
         );
+    }
+
+    /// `n` small documents with sequential or random-looking keys, committed in
+    /// batches of 1000 with fsync off.
+    fn build_keyed(&self, path: &Path, n: usize, random_keys: bool) -> Database {
+        let db = Database::open_with(
+            path,
+            Options::new()
+                .checkpoint_every_bytes(None)
+                .auto_compaction(None),
+        )
+        .unwrap();
+        db.set_sync_on_write(false);
+        self.add_keyed(&db, 0, n, random_keys);
+        db
+    }
+
+    fn add_keyed(&self, db: &Database, from: usize, to: usize, random_keys: bool) {
+        for chunk in (from..to).collect::<Vec<_>>().chunks(1000) {
+            let mut batch = WriteBatch::new();
+            for &i in chunk {
+                let id = if random_keys {
+                    ws_key(i as u64 % 1000, i as u64 / 1000)
+                } else {
+                    format!("doc-{i:08}")
+                };
+                batch.insert(doc! { "_id": id, "n": i as i64 }).unwrap();
+            }
+            db.commit(batch).unwrap();
+        }
+    }
+
+    /// Open time with a snapshot that covers all, 99 % and none of the log; the
+    /// size of a snapshot per key; the time to write one; and what writing it
+    /// does to a reader and a writer running at the same time.
+    fn snapshots(&self) {
+        println!("Index snapshots (small documents, warm cache; opens ignore or use the snapshot)");
+        for n in [self.size(100_000, 20_000), self.size(1_000_000, 100_000)] {
+            for random_keys in [false, true] {
+                let kind = if random_keys {
+                    "random-looking"
+                } else {
+                    "sequential"
+                };
+                let dir = self.scratch();
+                let path = dir.path().join("s.sdb");
+                let db = self.build_keyed(&path, n - n / 100, random_keys);
+                db.checkpoint().unwrap();
+                let at_99 = fs::read(dir.path().join("s.sdb.index")).unwrap();
+                self.add_keyed(&db, n - n / 100, n, random_keys);
+                db.checkpoint().unwrap();
+                let at_all = fs::read(dir.path().join("s.sdb.index")).unwrap();
+                db.sync().unwrap();
+                drop(db);
+                let log = fs::read(&path).unwrap();
+                let key_bytes: usize = if random_keys { 46 } else { 12 };
+                println!(
+                    "  {n} {kind} keys: log {} MB, snapshot {} MB ({:.1} bytes per key, {} bytes of that is the key)",
+                    log.len() / 1_000_000,
+                    at_all.len() / 1_000_000,
+                    at_all.len() as f64 / n as f64,
+                    key_bytes
+                );
+                for (label, snapshot) in [
+                    ("snapshot covers everything", Some(&at_all)),
+                    ("snapshot covers 99 %", Some(&at_99)),
+                    ("no snapshot (full walk)", None),
+                ] {
+                    let secs = measure(self.runs, || {
+                        let run = self.scratch();
+                        fs::write(run.path().join("s.sdb"), &log).unwrap();
+                        if let Some(bytes) = snapshot {
+                            fs::write(run.path().join("s.sdb.index"), bytes).unwrap();
+                        }
+                        let t = Instant::now();
+                        let db = Database::open(run.path().join("s.sdb")).unwrap();
+                        let secs = t.elapsed().as_secs_f64();
+                        assert_eq!(db.count(), n);
+                        assert_eq!(
+                            db.open_report().snapshot_offset.is_some(),
+                            snapshot.is_some()
+                        );
+                        secs
+                    });
+                    time_line(&format!("open, {label}"), &secs);
+                }
+            }
+        }
+
+        // The cost of writing one, and who waits for it.
+        let n = self.size(1_000_000, 100_000);
+        let dir = self.scratch();
+        let path = dir.path().join("w.sdb");
+        let db = Arc::new(self.build_keyed(&path, n, true));
+        db.checkpoint().unwrap();
+        let secs = measure(self.runs, || {
+            let t = Instant::now();
+            db.checkpoint().unwrap();
+            t.elapsed().as_secs_f64()
+        });
+        time_line(
+            &format!("checkpoint of {n} keys, nothing else running"),
+            &secs,
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        // (when the call started in ms, how long it took in us)
+        let reader = {
+            let (db, stop) = (Arc::clone(&db), Arc::clone(&stop));
+            thread::spawn(move || {
+                let mut state = 5u64;
+                let mut samples = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    let i = splitmix(&mut state) % n as u64;
+                    let id = ws_key(i % 1000, i / 1000);
+                    let at = started.elapsed();
+                    let t = Instant::now();
+                    assert!(db.find(&id).unwrap().is_some());
+                    samples.push((at, t.elapsed()));
+                }
+                samples
+            })
+        };
+        let writer = {
+            let (db, stop) = (Arc::clone(&db), Arc::clone(&stop));
+            thread::spawn(move || {
+                let mut samples = Vec::new();
+                let mut i = n;
+                while !stop.load(Ordering::Relaxed) {
+                    let at = started.elapsed();
+                    let t = Instant::now();
+                    db.insert(doc! { "_id": format!("late-{i}"), "n": i as i64 })
+                        .unwrap();
+                    samples.push((at, t.elapsed()));
+                    i += 1;
+                }
+                samples
+            })
+        };
+        db.set_sync_on_write(false);
+        thread::sleep(Duration::from_millis(500));
+        let from = started.elapsed();
+        db.checkpoint().unwrap();
+        let to = started.elapsed();
+        thread::sleep(Duration::from_millis(500));
+        stop.store(true, Ordering::Relaxed);
+        let (reads, writes) = (reader.join().unwrap(), writer.join().unwrap());
+        let worst = |samples: &[(Duration, Duration)], lo: Duration, hi: Duration| {
+            let mut inside: Vec<_> = samples
+                .iter()
+                .filter(|(at, _)| *at >= lo && *at < hi)
+                .map(|(_, d)| d.as_secs_f64() * 1e3)
+                .collect();
+            inside.sort_by(|a, b| a.total_cmp(b));
+            (
+                inside.len(),
+                inside.get(inside.len() / 2).copied().unwrap_or(0.0),
+                inside.last().copied().unwrap_or(0.0),
+            )
+        };
+        println!(
+            "  one checkpoint of {n} keys while a reader and a writer (fsync off) run: it took {:.0} ms",
+            (to - from).as_secs_f64() * 1e3
+        );
+        for (who, samples) in [("reader (find)", &reads), ("writer (insert)", &writes)] {
+            let (bn, bmed, bmax) = worst(samples, Duration::from_millis(100), from);
+            let (cn, cmed, cmax) = worst(samples, from, to);
+            println!(
+                "    {who:<16} before: {bn} calls, median {bmed:.3} ms, worst {bmax:.2} ms   during: {cn} calls, median {cmed:.3} ms, worst {cmax:.2} ms"
+            );
+        }
+    }
+
+    /// How long a compaction holds writers and readers.
+    fn compaction_hold(&self) {
+        println!("Compaction hold (half of the documents deleted first)");
+        for n in [self.size(100_000, 20_000), self.size(1_000_000, 100_000)] {
+            let dir = self.scratch();
+            let path = dir.path().join("c.sdb");
+            let db = Arc::new(self.build_keyed(&path, n, false));
+            for i in (0..n).step_by(2) {
+                db.delete(&format!("doc-{i:08}")).unwrap();
+            }
+            let before = db.info().unwrap().file_size_bytes;
+            let stop = Arc::new(AtomicBool::new(false));
+            let started = Instant::now();
+            let reader = {
+                let (db, stop) = (Arc::clone(&db), Arc::clone(&stop));
+                thread::spawn(move || {
+                    let mut samples = Vec::new();
+                    let mut i = 1;
+                    while !stop.load(Ordering::Relaxed) {
+                        let at = started.elapsed();
+                        let t = Instant::now();
+                        assert!(db.find(&format!("doc-{i:08}")).unwrap().is_some());
+                        samples.push((at, t.elapsed()));
+                        i = (i + 2) % n;
+                    }
+                    samples
+                })
+            };
+            let writer = {
+                let (db, stop) = (Arc::clone(&db), Arc::clone(&stop));
+                thread::spawn(move || {
+                    let mut samples = Vec::new();
+                    let mut i = 0;
+                    while !stop.load(Ordering::Relaxed) {
+                        let at = started.elapsed();
+                        let t = Instant::now();
+                        db.insert(doc! { "_id": format!("late-{i}") }).unwrap();
+                        samples.push((at, t.elapsed()));
+                        i += 1;
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    samples
+                })
+            };
+            thread::sleep(Duration::from_millis(300));
+            let from = started.elapsed();
+            db.compact().unwrap();
+            let to = started.elapsed();
+            thread::sleep(Duration::from_millis(300));
+            stop.store(true, Ordering::Relaxed);
+            let (reads, writes) = (reader.join().unwrap(), writer.join().unwrap());
+            let after = db.info().unwrap().file_size_bytes;
+            println!(
+                "  {n} docs, {} -> {} MB: compaction took {:.0} ms (writers wait this long)",
+                before / 1_000_000,
+                after / 1_000_000,
+                (to - from).as_secs_f64() * 1e3
+            );
+            for (who, samples) in [("reader (find)", &reads), ("writer (insert)", &writes)] {
+                let during: Vec<f64> = samples
+                    .iter()
+                    .filter(|(at, _)| *at >= from && *at < to)
+                    .map(|(_, d)| d.as_secs_f64() * 1e3)
+                    .collect();
+                let outside: Vec<f64> = samples
+                    .iter()
+                    .filter(|(at, _)| *at < from || *at >= to)
+                    .map(|(_, d)| d.as_secs_f64() * 1e3)
+                    .collect();
+                let max = |v: &[f64]| v.iter().copied().fold(0.0, f64::max);
+                println!(
+                    "    {who:<16} calls that started during it: {}, worst {:.2} ms; the rest: {} calls, worst {:.2} ms",
+                    during.len(),
+                    max(&during),
+                    outside.len(),
+                    max(&outside)
+                );
+            }
+            // The compacted file is the database now: its snapshot was written
+            // by the compaction itself.
+            assert!(dir.path().join("c.sdb.index").exists());
+        }
+    }
+
+    /// Can a long `ids()` or a scan that copies a million entries starve a
+    /// writer? A writer commits (fsync off, so the lock is what is measured)
+    /// while other threads take the read lock for as long as they can.
+    fn starvation(&self) {
+        let n = self.size(1_000_000, 100_000);
+        println!("Writer latency under long read-lock holders, {n} keys");
+        let dir = self.scratch();
+        let path = dir.path().join("t.sdb");
+        let db = Arc::new(self.build_keyed(&path, n, true));
+        let window = Duration::from_millis(if self.quick { 500 } else { 3_000 });
+        for (label, holders) in [
+            ("no readers", 0usize),
+            ("1 thread calling ids() in a loop", 1),
+            ("4 threads calling ids() in a loop", 4),
+            ("4 threads opening scan_prefix(\"\") in a loop", 5),
+        ] {
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut handles = Vec::new();
+            for _ in 0..holders.min(4) {
+                let (db, stop) = (Arc::clone(&db), Arc::clone(&stop));
+                handles.push(thread::spawn(move || {
+                    let mut calls = 0u64;
+                    let mut longest = Duration::ZERO;
+                    while !stop.load(Ordering::Relaxed) {
+                        let t = Instant::now();
+                        if holders == 5 {
+                            let scan = db.scan_prefix("");
+                            std::hint::black_box(scan.len());
+                        } else {
+                            std::hint::black_box(db.ids().len());
+                        }
+                        longest = longest.max(t.elapsed());
+                        calls += 1;
+                    }
+                    (calls, longest)
+                }));
+            }
+            let writer = {
+                let (db, stop) = (Arc::clone(&db), Arc::clone(&stop));
+                thread::spawn(move || {
+                    let mut samples = Vec::new();
+                    let mut i = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        let t = Instant::now();
+                        db.insert(doc! { "_id": format!("w-{label}-{i}") }).unwrap();
+                        samples.push(t.elapsed().as_secs_f64() * 1e3);
+                        i += 1;
+                    }
+                    samples
+                })
+            };
+            thread::sleep(window);
+            stop.store(true, Ordering::Relaxed);
+            let mut samples = writer.join().unwrap();
+            let readers: Vec<(u64, Duration)> =
+                handles.into_iter().map(|h| h.join().unwrap()).collect();
+            samples.sort_by(|a, b| a.total_cmp(b));
+            let pick = |q: f64| samples[((samples.len() - 1) as f64 * q) as usize];
+            println!(
+                "  {label:<46} writer: {} commits, median {:.3} ms, p99 {:.2} ms, p99.9 {:.2} ms, worst {:.1} ms{}",
+                samples.len(),
+                pick(0.5),
+                pick(0.99),
+                pick(0.999),
+                pick(1.0),
+                match readers.first() {
+                    Some((calls, longest)) => format!(
+                        "   (per holder: {} calls, longest {:.0} ms)",
+                        calls / readers.len() as u64,
+                        longest.as_secs_f64() * 1e3
+                    ),
+                    None => String::new(),
+                }
+            );
+        }
     }
 
     /// Prefix scans over a database of `ws/<16 hex>/<26 chars>` keys in which
@@ -769,7 +1113,8 @@ fn main() {
         match arg.as_str() {
             "--quick" => bench.quick = true,
             "--recovery" => bench.recovery = true,
-            "--keys" | "--concurrent" | "--scans" => bench.only = Some(arg.clone()),
+            "--keys" | "--concurrent" | "--scans" | "--snapshots" | "--compaction"
+            | "--starvation" => bench.only = Some(arg.clone()),
             "--runs" => bench.runs = it.next().and_then(|v| v.parse().ok()).expect("--runs N"),
             "--dir" => bench.dir = Some(PathBuf::from(it.next().expect("--dir PATH"))),
             other => panic!("unknown argument {other}"),
@@ -784,6 +1129,9 @@ fn main() {
         Some("--keys") => return bench.keys(),
         Some("--concurrent") => return bench.concurrent_reads(),
         Some("--scans") => return bench.scans(),
+        Some("--snapshots") => return bench.snapshots(),
+        Some("--compaction") => return bench.compaction_hold(),
+        Some("--starvation") => return bench.starvation(),
         _ => {}
     }
     if bench.recovery {
@@ -807,4 +1155,10 @@ fn main() {
     bench.concurrent_reads();
     println!();
     bench.scans();
+    println!();
+    bench.snapshots();
+    println!();
+    bench.compaction_hold();
+    println!();
+    bench.starvation();
 }
