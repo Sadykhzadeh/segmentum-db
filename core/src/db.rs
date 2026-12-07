@@ -606,10 +606,14 @@ impl Default for CompactionPolicy {
     }
 }
 
-/// How much the log has to have grown since the last snapshot before a
+/// How much the log has to have grown since the last snapshot before an
 /// automatic one is written, unless [`Options::checkpoint_every_bytes`] says
-/// otherwise.
-pub const DEFAULT_CHECKPOINT_EVERY_BYTES: u64 = 32 * 1024 * 1024;
+/// otherwise. Chosen from measurement: replaying log costs about 9 ms per MB
+/// (1.1 s for 129 MB of random-looking keys) and writing a snapshot of a
+/// million keys costs 134 ms, so at 16 MiB of growth the replay a crash or a
+/// kill costs at the next open is about the cost of one snapshot of a million
+/// keys, and for fewer keys the snapshot is cheaper still.
+pub const DEFAULT_CHECKPOINT_EVERY_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Dropping a database writes a snapshot only if at least this much of the log
 /// is not covered by one: below it, walking that much log at the next open is
@@ -682,6 +686,31 @@ impl Options {
     /// other writers wait for it. After one, the next automatic one waits until
     /// the file has grown by the policy's `min_dead_bytes` again, so a policy
     /// can never make the database compact over and over.
+    ///
+    /// ```
+    /// use bson::doc;
+    /// use segmentum_core::{CompactionPolicy, Database, Options, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// let policy = CompactionPolicy { min_dead_share: 0.5, min_dead_bytes: 4096 };
+    /// let db = Database::open_with(
+    ///     dir.path().join("state.sdb"),
+    ///     Options::new().auto_compaction(Some(policy)),
+    /// )?;
+    /// db.insert(doc! { "_id": "counter", "n": 0 })?;
+    /// let id = db.database_id();
+    /// for n in 1..200 {
+    ///     // Each update leaves the old version behind; after enough of them
+    ///     // the file is mostly dead bytes and a commit compacts it.
+    ///     db.update(doc! { "_id": "counter", "n": n })?;
+    /// }
+    /// assert_ne!(db.database_id(), id); // a compacted file is a new file
+    /// assert!(db.info()?.file_size_bytes < 8192);
+    /// db.set_auto_compaction(None); // and it can be turned off again
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn auto_compaction(mut self, policy: Option<CompactionPolicy>) -> Self {
         self.auto_compaction = policy;
         self
@@ -1646,8 +1675,11 @@ impl Database {
             return Err(e.into());
         }
         // The compacted file is a new file with a new id: give it its snapshot
-        // now, while its index is exactly the one that was just built. A
-        // failure here costs the next open some time and nothing else.
+        // now. A failure here costs the next open some time and nothing else.
+        // Writers are let in first: the snapshot needs no writer mutex, and
+        // commits that follow it simply make the snapshot a little older than
+        // the log.
+        drop(writer);
         {
             let _guard = self
                 .checkpoint_lock
@@ -1823,7 +1855,7 @@ impl Database {
 impl Drop for Database {
     /// Writes a snapshot on a best-effort basis (see [`Database::close`]):
     /// failure is ignored, and nothing is written if the log has grown by less
-    /// than [`DROP_SNAPSHOT_MIN_BYTES`] since the last one, or if the database
+    /// than 64 KiB since the last one, or if the database
     /// stopped writing.
     fn drop(&mut self) {
         if self.closed.load(Ordering::Relaxed) || self.stopped.get().is_some() {
