@@ -735,7 +735,18 @@ The tests cover:
 - Index snapshots: the format is implemented a second time in the tests, from FORMAT.md, and the library's snapshot has to match it byte for byte; every bit flip and every truncation of a snapshot gives the database a full walk gives; stale, foreign, later, past-the-end and mid-frame snapshots are ignored; a crash at every point of writing one leaves the old snapshot or none; every bit of a log with a snapshot next to it is flipped; the model tests checkpoint, close, reopen with and without the snapshot and compare with a `BTreeMap` after every step.
 - Automatic compaction (bounded file size under a hot document, the floor and the share, no thrashing, readers during compaction) and `delete_prefix` / `delete_range` against the model.
 
-The compiled programs in `core/examples/` are built by `cargo test`, and a test checks that the programs shown in this README are the files in `core/examples/`, word for word. Tested with Rust 1.95.0 on Windows 11 and 1.98.1 on Linux. The CLI's `rustyline` dependency does not build on every older toolchain, so no minimum version is claimed.
+The compiled programs in `core/examples/` are built by `cargo test`, and a test checks that the programs shown in this README are the files in `core/examples/`, word for word.
+
+## Minimum supported Rust version
+
+The library, `segmentum`, needs Rust 1.91. The command-line tool, `segmentum-cli`, needs Rust 1.95. Both were measured with the committed `Cargo.lock` (`cargo test --locked`), are declared as `rust-version` in the manifests, and CI tests each at exactly that version. What each toolchain did:
+
+| Toolchain | `segmentum` | `segmentum-cli` |
+|-----------|-------------|-----------------|
+| 1.89, 1.90 | does not build: `str::floor_char_boundary` is not stable yet | does not build (library) |
+| 1.91 | builds, tests pass | does not build: `rustyline` 19 uses `cfg_select!` |
+| 1.94 | not run | does not build: the same |
+| 1.95 | builds, tests pass | builds, tests pass |
 
 ## License
 

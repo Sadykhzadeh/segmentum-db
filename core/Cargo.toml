@@ -2,6 +2,7 @@
 name = "segmentum"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.91"
 description = "An embeddable document database in one append-only file: checksummed atomic commits, ordered keys and prefix scans, readers that never wait for a writer"
 license.workspace = true
 repository.workspace = true
