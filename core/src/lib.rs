@@ -1,60 +1,69 @@
-//! Segmentum DB - A lightweight, embeddable document database
+//! An embeddable document database in one append-only file.
 //!
-//! This crate provides a simple log-structured document database with BSON storage,
-//! in-memory indexing, and manual compaction for garbage collection. Every write is a
-//! checksummed commit frame, and a [`WriteBatch`] commits several operations atomically.
-//! The file format is specified in `FORMAT.md` in the repository.
+//! Segmentum stores BSON documents under string ids. Every write is a checksummed
+//! commit frame, and a [`WriteBatch`] commits several operations atomically: after a
+//! crash all of them are in the database or none of them is. An ordered in-memory
+//! index finds a document by id, and reads everything under a prefix or between two
+//! ids in key order. The file format is specified in `FORMAT.md` in the repository.
 //!
-//! A [`Database`] is `Send + Sync` and all of its methods take `&self`: share it in an
-//! `Arc` and any number of threads can read while one writes. Keys are ordered, so
-//! [`Database::scan_prefix`] and [`Database::range`] read everything under a prefix or
-//! between two ids, as a consistent snapshot.
-//!
-//! ```no_run
-//! use std::sync::Arc;
-//! use bson::doc;
-//! use segmentum::{Database, Result};
-//!
-//! fn main() -> Result<()> {
-//!     let db = Arc::new(Database::open("mydata.sdb")?);
-//!     let reader = {
-//!         let db = Arc::clone(&db);
-//!         std::thread::spawn(move || db.count())
-//!     };
-//!     db.insert(doc! { "_id": "a" })?;
-//!     let _seen = reader.join().unwrap();
-//!     Ok(())
-//! }
-//! ```
+//! A [`Database`] is `Send + Sync` and every method takes `&self`: share it in an
+//! [`Arc`](std::sync::Arc) and any number of threads can read while one writes.
+//! Readers never wait for the writer's fsync, and [`Database::scan_prefix`] and
+//! [`Database::range`] read a consistent snapshot.
 //!
 //! # Example
 //!
-//! ```no_run
-//! use segmentum::{Database, Result};
-//! use bson::doc;
-//!
-//! fn main() -> Result<()> {
-//!     let db = Database::open("mydata.sdb")?;
-//!
-//!     // Insert a document
-//!     let id = db.insert(doc! { "name": "Alice", "age": 30 })?;
-//!
-//!     // Find it
-//!     let doc = db.find(&id)?;
-//!     println!("{:?}", doc);
-//!
-//!     // Update
-//!     db.update(doc! { "_id": &id, "name": "Alice", "age": 31 })?;
-//!
-//!     // Delete
-//!     db.delete(&id)?;
-//!
-//!     // Clean up garbage
-//!     db.compact()?;
-//!
-//!     Ok(())
-//! }
 //! ```
+//! use bson::doc;
+//! use segmentum::{Database, Result, WriteBatch};
+//!
+//! # fn main() -> Result<()> {
+//! # let dir = tempfile::tempdir()?;
+//! # let path = dir.path().join("example.sdb");
+//! let db = Database::open(&path)?;
+//!
+//! // Without an `_id`, a new ObjectId is generated and returned.
+//! let id = db.insert(doc! { "name": "Alice", "age": 30 })?;
+//! assert_eq!(db.find(&id)?.unwrap().get_i32("age").unwrap(), 30);
+//!
+//! // Changes committed together are written, and survive a crash, together.
+//! let mut batch = WriteBatch::new();
+//! batch.insert(doc! { "_id": "user/bob", "age": 25 })?;
+//! batch.insert(doc! { "_id": "user/carol", "age": 35 })?;
+//! batch.update(doc! { "_id": &id, "name": "Alice", "age": 31 });
+//! db.commit(batch)?;
+//!
+//! // Everything under a prefix, in key order.
+//! let ids: Vec<String> = db
+//!     .scan_prefix("user/")
+//!     .map(|item| item.map(|(id, _)| id))
+//!     .collect::<Result<_>>()?;
+//! assert_eq!(ids, ["user/bob", "user/carol"]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # What to know before using it
+//!
+//! - **One process.** A lock file next to the database allows one opener at a time.
+//! - **Every key is in memory.** Open reads the log written since the last index
+//!   snapshot ([`Database::checkpoint`]), or all of it when there is none.
+//! - **Documents are found by id**, or by a prefix or a range of ids. There are no
+//!   secondary indexes and no queries on other fields.
+//! - **Limits:** a document is at most [`MAX_DOCUMENT_SIZE`] bytes of BSON, and its
+//!   `_id` is a string of at most [`MAX_ID_LENGTH`] bytes or an ObjectId.
+//! - **Durability:** by default a write is on stable storage when the call returns.
+//!   [`Database::set_sync_on_write`] turns that off for bulk loads.
+//! - **Damage is reported, not hidden.** A torn write at the end of the file is cut
+//!   off on open (and kept in a `.torn` sidecar, see [`Database::recovery`]);
+//!   damage in the middle of the file makes `open` fail with
+//!   [`DbError::CorruptedData`]. [`Database::verify_file`] checks a file without
+//!   opening it.
+//!
+//! The README in the repository has the guarantees, the measurements and the
+//! limits in full.
+
+#![warn(missing_docs)]
 
 mod batch;
 mod db;

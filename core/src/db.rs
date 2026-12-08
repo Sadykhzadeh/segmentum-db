@@ -256,7 +256,9 @@ pub enum ProblemKind {
 pub struct VerifyProblem {
     /// Offset of the first byte that is not part of a verified frame.
     pub offset: u64,
+    /// Whether the damage looks like an interrupted write or like corruption.
     pub kind: ProblemKind,
+    /// What failed to verify, in words.
     pub reason: String,
 }
 
@@ -279,7 +281,9 @@ pub struct VerifyReport {
     pub frames: u64,
     /// Operations in those frames (`puts` + `deletes`).
     pub operations: u64,
+    /// Inserts and updates among those operations.
     pub puts: u64,
+    /// Deletions among those operations.
     pub deletes: u64,
     /// Bytes covered by the header and the verified frames.
     pub verified_bytes: u64,
@@ -656,6 +660,9 @@ impl Default for Options {
 }
 
 impl Options {
+    /// The default options: use a matching snapshot, write one after every
+    /// [`DEFAULT_CHECKPOINT_EVERY_BYTES`] of log, and compact automatically
+    /// by the default [`CompactionPolicy`].
     pub fn new() -> Self {
         Self::default()
     }
@@ -741,16 +748,27 @@ pub enum SnapshotStatus {
     Absent,
     /// The snapshot is one open would use, and its entries are exactly the
     /// state of the log at the offset it covers.
-    Agrees { covered_offset: u64, entries: usize },
+    Agrees {
+        /// End of the part of the log the snapshot covers.
+        covered_offset: u64,
+        /// Number of entries in the snapshot.
+        entries: usize,
+    },
     /// Open would not use the snapshot (damaged, stale, for another file, not
     /// at a frame boundary of this log, ...). That is normal after a
     /// compaction or a crash and says nothing about the data.
-    Ignored { reason: String },
+    Ignored {
+        /// Why open would not use it.
+        reason: String,
+    },
     /// Open would use the snapshot, but its entries are not the state of the
     /// log at that offset. The log itself verified, so this is a snapshot
     /// that was written wrongly or altered; delete it. It is not corruption
     /// of the data.
-    Disagrees { reason: String },
+    Disagrees {
+        /// Where the snapshot and the log differ.
+        reason: String,
+    },
 }
 
 impl Database {

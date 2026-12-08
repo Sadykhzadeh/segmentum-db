@@ -3,71 +3,133 @@ use thiserror::Error;
 /// Database error type with human-friendly messages and detailed context.
 #[derive(Error, Debug)]
 pub enum DbError {
+    /// A file operation failed.
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// A document could not be encoded or decoded as BSON.
     #[error("BSON error: {0}")]
     Bson(#[from] bson::error::Error),
 
+    /// No document has this id.
     #[error("Document with id '{0}' not found")]
     NotFound(String),
 
+    /// A document given to an update has no `_id`. The command-line tool also
+    /// uses it for a command it cannot parse.
     #[error("Invalid command format")]
     InvalidCommand,
 
+    /// An insert used an id that is already in the database or earlier in
+    /// the same batch.
     #[error("Document with id '{0}' already exists")]
     AlreadyExists(String),
 
+    /// The encoded document is larger than [`MAX_DOCUMENT_SIZE`](crate::MAX_DOCUMENT_SIZE).
     #[error("Document size {size} bytes exceeds maximum allowed size of {max} bytes")]
-    DocumentTooLarge { size: usize, max: u32 },
+    DocumentTooLarge {
+        /// Size of the encoded document in bytes.
+        size: usize,
+        /// The limit in bytes.
+        max: u32,
+    },
 
+    /// The id is longer than [`MAX_ID_LENGTH`](crate::MAX_ID_LENGTH) bytes.
     #[error("Document ID '{id}' is too long ({length} bytes). Maximum length is {max} bytes")]
     IdTooLong {
+        /// The id, in full.
         id: String,
+        /// Its length in bytes.
         length: usize,
+        /// The limit in bytes.
         max: usize,
     },
 
+    /// The id is the empty string.
     #[error("Document ID cannot be empty")]
     EmptyId,
 
+    /// The `_id` of a document is neither a string nor an ObjectId.
     #[error("Document _id has unsupported type {found}; _id must be a String or an ObjectId")]
-    UnsupportedIdType { found: String },
+    UnsupportedIdType {
+        /// The BSON type that was found.
+        found: String,
+    },
 
+    /// The file does not verify at `offset`, and a valid frame follows, so a
+    /// crash cannot be the cause. The file is left as it is.
     #[error("Corrupted data at offset {offset}: {reason}")]
-    CorruptedData { offset: u64, reason: String },
+    CorruptedData {
+        /// Offset of the first byte that does not verify.
+        offset: u64,
+        /// What failed to verify.
+        reason: String,
+    },
 
+    /// A stored document is not valid BSON.
     #[error("Invalid BSON document: {0}")]
     InvalidDocument(String),
 
+    /// The file does not start with the Segmentum signature.
     #[error(
         "Not a segmentum database file (it may be a database from version 0.1, whose file format is no longer supported)"
     )]
     NotADatabase,
 
+    /// The file's format version is not the one this build reads.
     #[error("Unsupported file format version {found}; this build reads format version {supported}")]
-    UnsupportedVersion { found: u32, supported: u32 },
+    UnsupportedVersion {
+        /// The version in the file.
+        found: u32,
+        /// The version this build reads.
+        supported: u32,
+    },
 
+    /// The file's header sets feature flags this build does not implement.
     #[error("The database uses features this build does not support (flags {flags:#010x})")]
-    UnsupportedFeatures { flags: u32 },
+    UnsupportedFeatures {
+        /// The feature flags of the file.
+        flags: u32,
+    },
 
+    /// An operation of a batch failed validation; nothing was written. `index`
+    /// counts from zero in the order the operations were added.
     #[error("Batch operation {index} ({operation}) failed: {source}")]
     BatchOperation {
+        /// Position of the operation in the batch, from zero.
         index: usize,
+        /// The kind of operation: `insert`, `update` or `delete`.
         operation: &'static str,
+        /// Why it failed.
         source: Box<DbError>,
     },
 
+    /// The database stopped accepting writes because the end of its file is
+    /// in an unknown state after an I/O failure. Reads still work; drop the
+    /// database and open it again.
     #[error(
         "The database stopped accepting writes after an I/O failure ({cause}); the end of its file is in an unknown state, so nothing more is written. Reads still work. Drop the database and open it again: opening checks the file and cuts off whatever does not verify"
     )]
-    WriteStopped { cause: String },
+    WriteStopped {
+        /// The failure that stopped the database.
+        cause: String,
+    },
 
+    /// The encoded operations of a batch exceed [`MAX_BATCH_BYTES`](crate::MAX_BATCH_BYTES).
     #[error("Batch is too large: {size} bytes of operations, the maximum is {max} bytes")]
-    BatchTooLarge { size: usize, max: usize },
+    BatchTooLarge {
+        /// Size of the encoded operations in bytes.
+        size: usize,
+        /// The limit in bytes.
+        max: usize,
+    },
 
+    /// A batch has more than [`MAX_BATCH_OPERATIONS`](crate::MAX_BATCH_OPERATIONS) operations.
     #[error("Batch has too many operations, the maximum is {max}")]
-    BatchTooManyOperations { max: usize },
+    BatchTooManyOperations {
+        /// The limit.
+        max: usize,
+    },
 }
 
 /// Result alias used throughout the crate, with [`DbError`] as the error type.
