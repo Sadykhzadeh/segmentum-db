@@ -1,75 +1,135 @@
-# Segmentum DB
+# Segmentum
+
+[![crates.io](https://img.shields.io/crates/v/segmentum.svg)](https://crates.io/crates/segmentum)
+[![docs.rs](https://img.shields.io/docsrs/segmentum)](https://docs.rs/segmentum)
+[![CI](https://github.com/Sadykhzadeh/segmentum-db/actions/workflows/ci.yml/badge.svg)](https://github.com/Sadykhzadeh/segmentum-db/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
 ![Segmentum logo](./segmentum.png)
 
-A lightweight embeddable document database written in Rust, demonstrating log-structured storage architecture inspired by industrial NoSQL systems.
+Segmentum is an embeddable document database for Rust. It stores BSON documents under string ids in one append-only file, and finds them by id or by a prefix or range of ids.
 
-## Features
+Every commit is atomic and checksummed, and with the default settings a crash costs at most the commit that was in flight. One `Database` is shared between threads: any number of readers, one writer at a time, and readers never wait for the writer's fsync.
 
-- **Append-only architecture** - Every write is one commit frame, appended with a single write and (by default) one fsync
-- **Atomic batches** - `WriteBatch` commits any number of inserts, updates and deletes as one frame: after a crash all of it is there or none of it
-- **Checksums everywhere** - A CRC-32C on every operation and every frame; `find` never returns silently corrupted data, and `verify` checks the whole file
-- **Crash recovery** - A torn write at the end of the file is detected on the next open and cut off, but never silently: the bytes are saved to a sidecar file and `Database::recovery()` reports the cut. Damage in the middle of the file is reported, never dropped
-- **Versioned file format** - A signature, a format version and feature flags in a header; specified byte by byte in [FORMAT.md](./FORMAT.md)
-- **Ordered in-memory index** - Lookup by ID, and prefix scans and ranges of IDs in key order for structured keys like `ws/<repo>/<id>`
-- **Shareable between threads** - `Arc<Database>`: any number of readers while one writer commits; readers never wait for an fsync, and a batch becomes visible all at once
-- **Compaction, manual or automatic** - Garbage collection to reclaim disk space, crash-safe (temp file, fsync, atomic rename); a policy can run it after a commit when the file is mostly dead bytes
-- **Fast open** - An index snapshot side file lets open read only the log written since it was taken (1M random-looking keys: 1.1 s to 0.16 s)
-- **Trimming** - `delete_prefix` and `delete_range` remove a key range in bounded atomic frames
-- **One process** - A lock file next to the database is locked while it is open; a second open fails instead of corrupting the log
-- **BSON storage** - Efficient binary serialization
-- **Data validation** - 16MB document limit, 256-byte ID limit; `_id` must be a string or an ObjectId (any other type is an error that names it, the id is never replaced)
-- **Comprehensive error handling** - Detailed error messages with context
+## What it guarantees, and what it does not
 
-## Quick Start
+It guarantees:
 
-Build and run the REPL:
+- A write, or a whole `WriteBatch`, is one commit frame: after a crash all of it is in the database or none of it. By default it is on stable storage when the call returns.
+- Every record carries a CRC-32C. `find` never returns silently corrupted data, `verify` checks the whole file, and damage in the middle of the file is reported, never dropped.
+- A torn write at the end of the file is cut off on the next open, and the bytes are saved to a sidecar file, not thrown away.
+- Ids are ordered, so everything under a prefix or in a range of ids is read in key order, as a consistent snapshot.
+- The file format is versioned and specified byte by byte in [FORMAT.md](./FORMAT.md).
 
-```bash
-cargo build --release
-./target/release/segmentum --file mydata.sdb
-```
+It does not provide:
 
-Execute a script:
+- **Access from more than one process.** A lock file allows one opener at a time. There is no server and no async API.
+- **Keys that do not fit in memory.** The index of every key and its offset is held in memory. Open reads only the log written since the last index snapshot, but it must read all of it when there is no snapshot.
+- **Secondary indexes or queries.** Documents are found by `_id`, and by a prefix or a range of `_id`. There is no query on other fields.
+- **Large documents or other formats.** Documents are BSON, up to 16 MB, with an `_id` that is a string of at most 256 bytes or an ObjectId.
+- **Protection from tampering, encryption or repair.** Checksums detect accidental damage; damaged data is reported, not reconstructed.
 
-```bash
-./target/release/segmentum --file shop.sdb --script examples/ecommerce.sdbl
-```
+<!-- A short "Compared with SQLite" paragraph and a link to compare/ go here. -->
 
-## Using it as a library
+The sections below on [durability](#durability-and-recovery), [concurrency](#concurrency), [snapshots](#index-snapshots-and-fast-open), [compaction](#automatic-compaction-and-trimming), the [lock file](#the-lock-file), the [file format](#file-format) and the [benchmark](#benchmark) say exactly what each of these means and what was measured.
 
-Add both crates to `[dependencies]` in your `Cargo.toml`:
+## Quick start
+
+Add the library and `bson`, which provides the `doc!` macro and the `Document` type, to `Cargo.toml`:
 
 ```toml
 [dependencies]
 bson = "3.1"
-segmentum = "0.2.0"
+segmentum = "0.2"
 ```
+
+Open a database, insert a document, commit a batch and scan a prefix:
 
 ```rust
 use bson::doc;
-use segmentum::{Database, Result};
+use segmentum::{Database, Result, WriteBatch};
 
 fn main() -> Result<()> {
-    let db = Database::open("mydata.sdb")?;
-    let id = db.insert(doc! { "name": "Alice" })?;
-    db.update(doc! { "_id": &id, "name": "Alice", "age": 31 })?;
+    let db = Database::open("quickstart.sdb")?;
+
+    // One document. Without an `_id`, a new ObjectId is generated and returned.
+    let id = db.insert(doc! { "name": "Alice", "age": 30 })?;
+    println!("{:?}", db.find(&id)?);
+
+    // Several changes committed as one frame: after a crash all of them
+    // are in the file or none of them is.
+    let mut batch = WriteBatch::new();
+    batch.insert(doc! { "_id": "user/bob", "age": 25 })?;
+    batch.insert(doc! { "_id": "user/carol", "age": 35 })?;
+    batch.update(doc! { "_id": &id, "name": "Alice", "age": 31 });
+    db.commit(batch)?;
+
+    // Everything whose id starts with a prefix, in key order.
+    for item in db.scan_prefix("user/") {
+        let (id, document) = item?;
+        println!("{id}: {document}");
+    }
+
+    // Remove what this program added, so that it can run again.
+    db.delete_prefix("user/")?;
     db.delete(&id)?;
-    db.compact()?;
     Ok(())
 }
 ```
 
-Every write is flushed to disk before it returns. For a bulk load, either
-commit the documents in batches (one fsync per batch), or call
-`db.set_sync_on_write(false)` first and `db.sync()` once at the end; the
-unsynced writes can be lost on power failure until then.
+This program is `core/examples/quickstart.rs`; run it with `cargo run -p segmentum --example quickstart`. The other programs in `core/examples/` are shown further down: `batch_usage.rs` under [Batches](#batches) and `scan_usage.rs` under [Prefixes and ranges](#prefixes-and-ranges).
 
-Tested with Rust 1.95.0 on Windows 11 and 1.98.1 on Linux. The CLI's
-`rustyline` dependency does not build on every older toolchain, so no minimum
-version is claimed.
+Every write is flushed to disk before it returns. For a bulk load, either commit the documents in batches (one fsync per batch), or call `db.set_sync_on_write(false)` first and `db.sync()` once at the end; the unsynced writes can be lost on power failure until then.
 
-### Batches
+The API reference is on [docs.rs](https://docs.rs/segmentum).
+
+## Command line
+
+The `segmentum-cli` package installs a binary named `segmentum`, a REPL and script runner for a database file:
+
+```bash
+cargo install segmentum-cli --locked
+segmentum --file mydata.sdb                         # interactive
+segmentum --file shop.sdb --script examples/ecommerce.sdbl
+segmentum --file mydata.sdb --verify                # check every checksum and exit
+```
+
+From a checkout, `cargo run --release -p segmentum-cli -- --file mydata.sdb` does the same. A session:
+
+```
+>> insert {"_id": "user-1", "name": "Alice", "age": 30}
+Inserted with id: user-1
+
+>> update user-1 {"name": "Alice", "age": 31}
+Updated doc user-1
+
+>> select user-1
+{ "_id": "user-1", "name": "Alice", "age": 31 }
+
+>> scan user-
+╭────────┬────────────────────────╮
+│ _id    │ fields                 │
+├────────┼────────────────────────┤
+│ user-1 │ age: 31, name: "Alice" │
+╰────────┴────────────────────────╯
+
+Documents: 1
+```
+
+The commands:
+
+- `insert <JSON>`, `update <id> <JSON>`, `delete <id>`
+- `select` shows up to 50 documents in a table, `select *` shows all of them, `select <id>` shows one
+- `scan <prefix>` shows the documents whose id starts with `<prefix>`, in key order (the first 50; `scan <prefix> *` shows all), and `count <prefix>` counts them
+- `info` shows the format version, the number of documents, the file size and the fragmentation; `compact` reclaims the dead space
+- `verify` checks the header and every checksum and changes nothing; `help` lists the commands; `exit` leaves
+
+`--verify` on the command line does the same check without opening the file as a database, so it works on a file that `open` refuses (a damaged middle, a wrong version) and never cuts a torn tail. It prints the report, or the first problem and a non-zero exit code.
+
+A script is a file of the same commands, one per line (`#` starts a comment), run with `--script`; a failing command stops it with a non-zero exit code. `examples/` has ready-to-run ones: `blog.sdbl`, `ecommerce.sdbl`, `fragmentation_demo.sdbl` (fragmentation and compaction) and `error_handling_demo.sdbl` (fails on purpose).
+
+
+## Batches
 
 `insert`, `update` and `delete` are batches of one. To change several
 documents together, collect the operations in a `WriteBatch` and commit it:
@@ -126,7 +186,7 @@ suite.
 - `WriteBatch` is a plain value that does not borrow the database, so you can
   read with `find` while you build one.
 
-### Prefixes and ranges
+## Prefixes and ranges
 
 Keys are ordered bytewise (for UTF-8 that is also code point order), so a
 structured key such as `ws/<repo>/<id>` makes "everything under this prefix" a
@@ -205,6 +265,108 @@ fn main() -> Result<()> {
 This program is `core/examples/scan_usage.rs`
 (`cargo run -p segmentum --example scan_usage`), and
 `Database::scan_prefix` carries a doc test of the same calls.
+
+## Durability and recovery
+
+A log-structured file only grows at its end, so a crash can damage only what was being written. The file is described in [File format](#file-format); this section says what the library promises on top of it.
+
+What is guaranteed:
+
+- **Every write is one frame.** A single insert, update or delete, or a whole
+  `WriteBatch`, is written with one `write` call and, with the default
+  `sync_on_write`, one fsync. When the call returns `Ok` the frame is on stable
+  storage (as far as the operating system and the drive honour fsync).
+- **Batches are atomic.** After a crash or power loss a batch is either
+  completely in the database or completely absent. A frame is applied on open
+  only if its trailer checksum and the checksum of every operation in it
+  verify.
+- **Checksums on every record.** Each operation carries a CRC-32C and each
+  frame a second one over its header and the operation checksums. Reading a
+  document verifies its record, so `find` returns an error and never
+  silently corrupted data. Open verifies every frame, and compaction verifies
+  every document it copies instead of giving damaged data a fresh checksum.
+- **A torn tail is cut off, and kept.** If the last frame was cut short by a
+  crash (a cut header or body, a zero-filled tail, a frame that fails its
+  checksums) and nothing valid follows it, open truncates the file to the last
+  good frame and carries on with every earlier commit. Before it cuts, it
+  writes the bytes it is about to remove to `<file name>.torn` next to the
+  database (replacing an older one; skipped if they are all zero), and if that
+  fails the open fails and the file is not touched. `Database::recovery()`
+  returns what happened: the offset, the number of bytes, whether they were all
+  zero and the sidecar's path.
+- **Damage in the middle is reported, not dropped.** If a valid frame follows
+  a bad one, a crash cannot be the cause. Open fails with a `CorruptedData`
+  error that names the offset and leaves the file alone.
+- **A failed write never leaves garbage in the middle of the log, and a
+  database that cannot be sure of the end of its file stops writing.** If a
+  frame cannot be written, the file is cut back to the last good end and the
+  next commit can try again (a full disk, say). If the cut-back itself fails, or
+  an fsync fails (so that the outcome of the frame is unknown, and after which
+  an operating system may have dropped the data it could not write, which makes
+  a second fsync or a read-back worthless as proof), or the directory sync after
+  a compaction fails, the database stops accepting writes: every later write,
+  `sync` and `compact` returns `DbError::WriteStopped` with the cause, and
+  `Database::stopped()` says why. Reads keep working on what was committed.
+  Drop the database and open it again: open checks the file and keeps or cuts
+  the frame whose outcome was unknown, according to what is really on the disk.
+  The tests make every file operation of a commit and of a compaction fail, one
+  at a time and in neighbouring pairs, with half of a write left behind, and
+  check that readers never see a failed commit, that the database is either
+  fully usable with its file back at the last good end or stopped, and that
+  after a reopen the state is the one before the call or the one after it and
+  nothing else.
+- **The format identifies itself.** Open refuses a file with a wrong signature
+  (including the headerless files of the builds before 0.2, for which there is
+  no converter), a different format version, feature flags it does not
+  implement, or a damaged header.
+- **`verify` checks everything without changing anything.**
+  `Database::verify` and `Database::verify_file` (which works on a file that
+  `open` refuses) walk the file, check every checksum and report the first
+  problem, as a torn tail or as corruption. The CLI has a `verify` command.
+
+What is not:
+
+- **A damaged last frame is indistinguishable from a torn write**, so a
+  flipped bit in the last frame costs that frame from the database (a batch is
+  lost as a whole, never in part). The frame is not lost from the disk: it is in
+  the `.torn` sidecar and `recovery()` reports the cut. Compaction writes frames
+  of at most 100 operations to limit what that can cost. `verify_file` before
+  `open` shows such a tail without cutting it.
+- **The recovery search is bounded, and its cost is measured.** When a frame
+  fails, the rest of the file is searched for a valid frame at every offset.
+  Every frame header carries its own checksum, so an offset that does not start
+  a frame is rejected after twelve bytes, and the search is a sequential pass
+  over the rest of the file. Measured on a 1 GB file of 6.3 million documents
+  in frames of 1000 (release build, warm cache, format before the header
+  checksum): with damage near the start and valid frames behind it, the search
+  ends at the next frame, in under a millisecond; with a valid first frame and
+  1 GB of random bytes, zeros or a repeated byte behind it, so that the whole
+  file is searched, `verify_file` takes 0.3 to 0.5 s; with a bit flipped in
+  every one of the 6,271 frames, 0.5 s. `open` takes longer in those cases only
+  because it then also saves the tail to the sidecar (1 to 7 s for 1 GB). A
+  file crafted to have a valid frame header at every few bytes cannot make the
+  search quadratic: the bytes of such candidates that the search verifies are
+  capped at four times the size of what is left of the file, and past that the
+  file is refused as damaged rather than cut. The tests build several such
+  files at 16 to 72 MiB (a header every 16 bytes, frames that claim the maximum
+  size, frames nested inside each other, a header-shaped pattern at every
+  offset) and check open and `verify_file` against a stated time. `bench
+  --recovery` repeats the measurement.
+- **Unsynced writes.** With `set_sync_on_write(false)` the last commits can be
+  lost on power failure until `sync()` is called, and the operating system may
+  have written a later frame before an earlier one, in which case open reports
+  corruption instead of recovering.
+- **Checksums detect accidental damage**, not tampering. There is no
+  encryption and no repair: damaged data is reported, not reconstructed.
+- **The whole index lives in memory** (every key and an offset), so memory
+  grows with the number of documents (about 108 bytes per `ws/...` key). Open
+  time grows with it, too, but with a snapshot only with the size of the log
+  since the snapshot (see [Index snapshots](#index-snapshots-and-fast-open)).
+  Without one, open reads and checksums the whole file.
+- **Space is reclaimed by compaction**, which the default policy runs only once
+  64 MiB of the file are dead and make up half of it (see [Automatic
+  compaction](#automatic-compaction-and-trimming)); until then, or with the
+  policy off, call `compact()` yourself.
 
 ## Concurrency
 
@@ -464,7 +626,7 @@ remove every key in a prefix or range and return the count, so a growing
 operation journal can be cut by key range:
 
 ```rust
-# let db = segmentum::Database::open("state.sdb")?;
+let db = segmentum::Database::open("state.sdb")?;
 let removed = db.delete_prefix("journal/")?;
 let before_cutoff = db.delete_range("log/".."log/2026-11-03")?;
 ```
@@ -498,9 +660,10 @@ an editor. Its writes can interleave with the database's and corrupt the log,
 which the checksums will report (open and `find` fail), but not prevent. Copy
 the data file only when the database is closed, or take the copy as a file
 that `verify_file` accepts. Deleting the lock file while the database is open
-lets a second opener create a new one and succeed, so do not. The lock file
-used to be the data file itself (exclusive on Windows, advisory elsewhere); the
-move is what allows several read handles on Windows.
+lets a second opener create a new one and succeed, so do not. The data file is
+not the locked file because Windows enforces a lock against every other
+handle, including the process's own, which would rule out a pool of read
+handles on the same file.
 
 Reads, 1, 4 and 8 reader threads, 100,000 documents, release build, Windows 11
 (AMD Ryzen 5 9600X, 12 logical processors), medians of 5 runs, lookups per
@@ -530,275 +693,17 @@ costs nothing there:
 | 4 | 3.02M, 3.29M | 3.36M, 3.04M | 3.09M, 2.96M | 3.26M, 2.72M |
 | 8 | 4.81M, 5.04M | 5.40M, 4.92M | 4.82M, 4.55M | 4.98M, 4.36M |
 
-## Usage
+## File format
 
-### Interactive Mode
+A database is one file: a 32-byte header (signature, format version, feature flags, a random 64-bit database id and a CRC-32C) followed by commit frames, each with its own header checksum. [FORMAT.md](./FORMAT.md) specifies it byte by byte, together with the exact recovery rule and the index snapshot, so that an independent implementation needs only that document. The worked example in it is checked byte for byte by the tests.
 
-```
->> insert {"name": "Alice", "age": 30}
-Inserted with id: 673a8f2b0000000000000001
+The format costs bytes: a one-document frame adds 27 bytes plus the key to the BSON (the 16-byte frame header and trailer, and the operation's kind, lengths and checksum), a document in a batch adds 11 bytes plus the key, and compaction merges documents into frames of up to 100. A snapshot is about the key plus 14 bytes per live document, in a file of its own.
 
->> select 673a8f2b0000000000000001
-{ "name": "Alice", "age": 30, "_id": ObjectId("673a8f2b0000000000000001") }
+Besides the database file, an open database has up to five files next to it, named after it with a suffix: `.lock`, `.index`, `.index.tmp`, `.compact` and `.torn`. None of them holds data that the database file does not.
 
->> update 673a8f2b0000000000000001 {"name": "Alice", "age": 31}
-Updated doc 673a8f2b0000000000000001
+## Benchmark
 
->> delete 673a8f2b0000000000000001
-Deleted doc 673a8f2b0000000000000001
-
->> select
-╭──────────────────────────────┬───────────────────────────────────────────╮
-│ _id                          │ fields                                    │
-├──────────────────────────────┼───────────────────────────────────────────┤
-│ user-1                       │ age: 31, name: "Alice"                    │
-│ user-2                       │ age: 25, name: "Bob"                      │
-│ user-3                       │ age: 35, name: "Charlie"                  │
-│ user-4                       │ age: 28, name: "Diana"                    │
-│ user-5                       │ age: 32, name: "Eve"                      │
-╰──────────────────────────────┴───────────────────────────────────────────╯
-
-Documents: 5
-
->> info
-Database Statistics:
-├─ Format version: 1
-├─ Documents: 5
-├─ File size: 2.34 KB (2400 bytes)
-├─ Estimated size after compact: 1.56 KB (1600 bytes)
-├─ Fragmentation: 33.3%
-└─ 💡 Recommendation: Run 'compact' to reclaim 0.78 KB of space
-
->> compact
-Compaction successful.
-```
-
-### Available Commands
-
-- `insert <JSON>` - Insert a document
-- `select` - Show all documents in tabular format (max 50)
-- `select *` - Show ALL documents without limit
-- `select <id>` - Find and display a specific document
-- `scan <prefix>` - Show the documents whose id starts with `<prefix>`, in key order (first 50; `scan <prefix> *` shows all)
-- `count <prefix>` - Count the documents whose id starts with `<prefix>`
-- `update <id> <JSON>` - Update a document
-- `delete <id>` - Delete a document
-- `info` - Show database statistics, format version and fragmentation
-- `verify` - Check the header and every checksum in the file (changes nothing)
-
-From the shell, `cli --file mydata.sdb --verify` runs the same check without
-opening the file as a database, so it works on a file that `open` refuses (a
-damaged middle, a wrong version) and never cuts a torn tail. It prints the
-report, or the first problem and a non-zero exit code.
-- `compact` - Run garbage collection
-- `help` - Show help message
-
-### Script Mode
-
-Create a script file (e.g., `commands.sdbl`):
-
-```
-insert {"_id": "post-1", "title": "Hello World"}
-select post-1
-compact
-```
-
-Run it:
-
-```bash
-./target/release/segmentum --file blog.sdb --script commands.sdbl
-```
-
-## Examples
-
-See the `examples/` directory for ready-to-run scenarios:
-
-- `blog.sdbl` - Blog post management
-- `ecommerce.sdbl` - E-commerce catalog and orders
-- `fragmentation_demo.sdbl` - Demonstrates fragmentation and compaction
-- `error_handling_demo.sdbl` - Error handling showcase
-
-Run an example:
-
-```bash
-./target/release/segmentum --file demo.sdb --script examples/fragmentation_demo.sdbl
-```
-
-## Architecture
-
-This project demonstrates key concepts of log-structured storage:
-
-- **Append-only writes** - All operations append to the end of the file
-- **Ordered in-memory index** - Fast lookups without scanning the file, and a contiguous run of entries for every prefix
-- **Fragmentation** - Old versions accumulate until compaction
-- **Compaction** - Garbage collection that rewrites only live documents
-- **Persistence** - Index is rebuilt from file on startup
-
-### Durability and the file format
-
-The file is a 32-byte header (signature, format version, feature flags, a random
-64-bit database id, CRC-32C) followed by commit frames, each with its own header
-checksum. [FORMAT.md](./FORMAT.md) specifies it byte
-by byte, together with the exact recovery rule.
-
-What is guaranteed:
-
-- **Every write is one frame.** A single insert, update or delete, or a whole
-  `WriteBatch`, is written with one `write` call and, with the default
-  `sync_on_write`, one fsync. When the call returns `Ok` the frame is on stable
-  storage (as far as the operating system and the drive honour fsync).
-- **Batches are atomic.** After a crash or power loss a batch is either
-  completely in the database or completely absent. A frame is applied on open
-  only if its trailer checksum and the checksum of every operation in it
-  verify.
-- **Checksums on every record.** Each operation carries a CRC-32C and each
-  frame a second one over its header and the operation checksums. Reading a
-  document verifies its record, so `find` returns an error and never
-  silently corrupted data. Open verifies every frame, and compaction verifies
-  every document it copies instead of giving damaged data a fresh checksum.
-- **A torn tail is cut off, and kept.** If the last frame was cut short by a
-  crash (a cut header or body, a zero-filled tail, a frame that fails its
-  checksums) and nothing valid follows it, open truncates the file to the last
-  good frame and carries on with every earlier commit. Before it cuts, it
-  writes the bytes it is about to remove to `<file name>.torn` next to the
-  database (replacing an older one; skipped if they are all zero), and if that
-  fails the open fails and the file is not touched. `Database::recovery()`
-  returns what happened: the offset, the number of bytes, whether they were all
-  zero and the sidecar's path.
-- **Damage in the middle is reported, not dropped.** If a valid frame follows
-  a bad one, a crash cannot be the cause. Open fails with a `CorruptedData`
-  error that names the offset and leaves the file alone.
-- **A failed write never leaves garbage in the middle of the log, and a
-  database that cannot be sure of the end of its file stops writing.** If a
-  frame cannot be written, the file is cut back to the last good end and the
-  next commit can try again (a full disk, say). If the cut-back itself fails, or
-  an fsync fails (so that the outcome of the frame is unknown, and after which
-  an operating system may have dropped the data it could not write, which makes
-  a second fsync or a read-back worthless as proof), or the directory sync after
-  a compaction fails, the database stops accepting writes: every later write,
-  `sync` and `compact` returns `DbError::WriteStopped` with the cause, and
-  `Database::stopped()` says why. Reads keep working on what was committed.
-  Drop the database and open it again: open checks the file and keeps or cuts
-  the frame whose outcome was unknown, according to what is really on the disk.
-  The tests make every file operation of a commit and of a compaction fail, one
-  at a time and in neighbouring pairs, with half of a write left behind, and
-  check that readers never see a failed commit, that the database is either
-  fully usable with its file back at the last good end or stopped, and that
-  after a reopen the state is the one before the call or the one after it and
-  nothing else.
-- **The format identifies itself.** Open refuses a file with a wrong signature
-  (including files written by version 0.1, which have no header and are not
-  readable; there is no converter), a different format version, feature flags it
-  does not implement, or a damaged header.
-- **`verify` checks everything without changing anything.**
-  `Database::verify` and `Database::verify_file` (which works on a file that
-  `open` refuses) walk the file, check every checksum and report the first
-  problem, as a torn tail or as corruption. The CLI has a `verify` command.
-
-What is not:
-
-- **A damaged last frame is indistinguishable from a torn write**, so a
-  flipped bit in the last frame costs that frame from the database (a batch is
-  lost as a whole, never in part). The frame is not lost from the disk: it is in
-  the `.torn` sidecar and `recovery()` reports the cut. Compaction writes frames
-  of at most 100 operations to limit what that can cost. `verify_file` before
-  `open` shows such a tail without cutting it.
-- **The recovery search is bounded, and its cost is measured.** When a frame
-  fails, the rest of the file is searched for a valid frame at every offset.
-  Every frame header carries its own checksum, so an offset that does not start
-  a frame is rejected after twelve bytes, and the search is a sequential pass
-  over the rest of the file. Measured on a 1 GB file of 6.3 million documents
-  in frames of 1000 (release build, warm cache, format before the header
-  checksum): with damage near the start and valid frames behind it, the search
-  ends at the next frame, in under a millisecond; with a valid first frame and
-  1 GB of random bytes, zeros or a repeated byte behind it, so that the whole
-  file is searched, `verify_file` takes 0.3 to 0.5 s; with a bit flipped in
-  every one of the 6,271 frames, 0.5 s. `open` takes longer in those cases only
-  because it then also saves the tail to the sidecar (1 to 7 s for 1 GB). A
-  file crafted to have a valid frame header at every few bytes cannot make the
-  search quadratic: the bytes of such candidates that the search verifies are
-  capped at four times the size of what is left of the file, and past that the
-  file is refused as damaged rather than cut. The tests build several such
-  files at 16 to 72 MiB (a header every 16 bytes, frames that claim the maximum
-  size, frames nested inside each other, a header-shaped pattern at every
-  offset) and check open and `verify_file` against a stated time. `bench
-  --recovery` repeats the measurement.
-- **Unsynced writes.** With `set_sync_on_write(false)` the last commits can be
-  lost on power failure until `sync()` is called, and the operating system may
-  have written a later frame before an earlier one, in which case open reports
-  corruption instead of recovering.
-- **Checksums detect accidental damage**, not tampering. There is no
-  encryption and no repair: damaged data is reported, not reconstructed.
-- **The whole index lives in memory** (every key and an offset), so memory
-  grows with the number of documents (about 108 bytes per `ws/...` key). Open
-  time grows with it, too, but with a snapshot only with the size of the log
-  since the snapshot (see [Index snapshots](#index-snapshots-and-fast-open)).
-  Without one, open reads and checksums the whole file.
-- **Single process.** The lock file is held exclusively while a `Database` is
-  open; threads of that process share it (see [Concurrency](#concurrency)),
-  other processes cannot.
-- **No secondary indexes.** Documents are found by `_id`, and by prefix or
-  range of `_id`; there is no query on other fields.
-- **Space is reclaimed by compaction**, which the default policy runs only once
-  64 MiB of the file are dead and make up half of it (see [Automatic
-  compaction](#automatic-compaction-and-trimming)); until then, or with the
-  policy off, call `compact()` yourself.
-
-The format costs bytes: a one-document frame adds 27 bytes plus the key to the
-BSON (the 16-byte frame header and trailer, and the operation's kind, lengths
-and checksum), a document in a batch adds 11 bytes plus the key, and compaction
-merges documents into frames of up to 100. A snapshot is about the key plus 14
-bytes per live document, in a file of its own.
-
-## Development
-
-Run tests:
-
-```bash
-cargo test --all
-```
-
-Run linter:
-
-```bash
-cargo clippy --all -- -D warnings
-```
-
-Format code:
-
-```bash
-cargo fmt
-```
-
-## Testing
-
-The project includes over 200 tests:
-
-- Unit tests for all modules
-- Integration tests for real-world scenarios
-- Edge case coverage
-- Error handling validation
-- The file header: wrong signature, a 0.1 file, newer versions, unknown feature flags, a damaged checksum, short files
-- Batches: validation errors that leave the file untouched, ordering, empty batches, the size and operation limits
-- Integrity: every single-bit flip, every overwritten byte and every truncation point of a small database is applied to a copy of the file, and the result has to be an error or a state the database really passed through
-- A seeded model test (thousands of random operations, batches, compactions and reopens, compared with a `BTreeMap` after every step, prefix scans and ranges included), and a multi-threaded variant in which several threads run their own sequences against their own prefixes while watchers check an invariant across keys in every snapshot
-- Concurrency: readers against a committing writer with and without compactions, no snapshot ever seeing half of a batch, scans held across compactions, a reader that completes while a writer is stopped inside its fsync, poisoned locks, and the replaced file staying readable
-- Crash recovery, compaction output and failure points, and `verify` on clean and damaged files
-- The worked example in FORMAT.md, byte for byte
-- The recovery search bound: crafted files of 16 to 72 MiB (a valid frame header every 16 bytes, frames that claim the maximum size, frames nested inside one another, a header-shaped pattern at every offset), each opened and verified against a stated time that a quadratic search would miss by hours
-- Fault injection: every file operation of a commit (insert, update, delete, batch), of an explicit sync, of a compaction, of a checkpoint and of a `delete_prefix` fails in turn, alone and in neighbouring pairs, with and without half of a write left behind, and the database has to be fully usable or stopped, never show a failed commit, and reopen to a state the call could have left; a failed automatic compaction does not fail its commit
-- The lock file, including a second process that tries to open a database this one holds and the other way round
-- Index snapshots: the format is implemented a second time in the tests, from FORMAT.md, and the library's snapshot has to match it byte for byte; every bit flip and every truncation of a snapshot gives the database a full walk gives; stale, foreign, later, past-the-end and mid-frame snapshots are ignored; a crash at every point of writing one leaves the old snapshot or none; every bit of a log with a snapshot next to it is flipped (an error, a cut tail, or an index whose reads are right or checksum errors and whose `verify` reports it); the model tests checkpoint, close, reopen with and without the snapshot and compare with a `BTreeMap` after every step
-- Automatic compaction (bounded file size under a hot document, the floor and the share, no thrashing, readers during compaction) and `delete_prefix` / `delete_range` against the model
-
-The benchmark in `core/examples/bench.rs` measures single and batched commits
-(with and without fsync), open time, reads, compaction and file size per
-document, and with `ws/...` keys: open time, memory per key, lookups from 1, 4
-and 8 threads with and without a committing writer (with latencies), prefix
-scans, open with an index snapshot, the cost of writing one, how long a
-compaction holds writers and readers (`--snapshots`, `--compaction`), and what
-long read-lock holders do to a writer (`--starvation`). Every figure is the median of several runs; point `--dir` at the
-disk you care about, because fsync cost is the disk's:
+`core/examples/bench.rs` measures single and batched commits (with and without fsync), open time, reads, compaction and file size per document, and with `ws/...` keys: open time, memory per key, lookups from 1, 4 and 8 threads with and without a committing writer (with latencies), prefix scans, open with an index snapshot, the cost of writing one, how long a compaction holds writers and readers (`--snapshots`, `--compaction`), what long read-lock holders do to a writer (`--starvation`) and the cost of the recovery search (`--recovery`). Every figure is the median of several runs. Point `--dir` at the disk you care about, because fsync cost is the disk's:
 
 ```bash
 cargo run --release -p segmentum --example bench -- --dir /path/on/the/disk
@@ -806,18 +711,32 @@ cargo run --release -p segmentum --example bench -- --quick --runs 3
 cargo run --release -p segmentum --example bench -- --concurrent
 ```
 
-## Educational Value
+The figures in this document were measured on the machines named next to them, with these commands.
 
-This project demonstrates:
+## Building and testing
 
-- Log-structured storage implementation
-- Append-only architecture patterns
-- In-memory indexing strategies
-- Garbage collection via compaction
-- BSON serialization/deserialization
-- Comprehensive testing practices
-- Rust best practices
+```bash
+cargo build --release
+cargo test --all --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo fmt --all -- --check
+```
 
-## Repository
+The tests cover:
 
-[https://github.com/Sadykhzadeh/segmentum-db](https://github.com/Sadykhzadeh/segmentum-db)
+- Every operation, with edge cases and error messages; the file header (wrong signature, a pre-0.2 file, newer versions, unknown feature flags, a damaged checksum, short files); batches (validation errors that leave the file untouched, ordering, the size and operation limits).
+- Integrity: every single-bit flip, every overwritten byte and every truncation point of a small database is applied to a copy of the file, and the result has to be an error or a state the database really passed through.
+- Seeded model tests: thousands of random operations, batches, compactions and reopens, compared with a `BTreeMap` after every step, prefix scans and ranges included, and a multi-threaded variant in which several threads run their own sequences against their own prefixes while watchers check an invariant across keys in every snapshot.
+- Concurrency: readers against a committing writer with and without compactions, no snapshot ever seeing half of a batch, scans held across compactions, a reader that completes while a writer is stopped inside its fsync, poisoned locks, and the replaced file staying readable.
+- Crash recovery, compaction output and failure points, and `verify` on clean and damaged files.
+- The recovery search bound: crafted files of 16 to 72 MiB (a valid frame header every 16 bytes, frames that claim the maximum size, frames nested inside one another, a header-shaped pattern at every offset), each opened and verified against a stated time that a quadratic search would miss by hours.
+- Fault injection: every file operation of a commit (insert, update, delete, batch), of an explicit sync, of a compaction, of a checkpoint and of a `delete_prefix` fails in turn, alone and in neighbouring pairs, with and without half of a write left behind, and the database has to be fully usable or stopped, never show a failed commit, and reopen to a state the call could have left; a failed automatic compaction does not fail its commit.
+- The lock file, including a second process that tries to open a database this one holds and the other way round.
+- Index snapshots: the format is implemented a second time in the tests, from FORMAT.md, and the library's snapshot has to match it byte for byte; every bit flip and every truncation of a snapshot gives the database a full walk gives; stale, foreign, later, past-the-end and mid-frame snapshots are ignored; a crash at every point of writing one leaves the old snapshot or none; every bit of a log with a snapshot next to it is flipped; the model tests checkpoint, close, reopen with and without the snapshot and compare with a `BTreeMap` after every step.
+- Automatic compaction (bounded file size under a hot document, the floor and the share, no thrashing, readers during compaction) and `delete_prefix` / `delete_range` against the model.
+
+The compiled programs in `core/examples/` are built by `cargo test`, and a test checks that the programs shown in this README are the files in `core/examples/`, word for word. Tested with Rust 1.95.0 on Windows 11 and 1.98.1 on Linux. The CLI's `rustyline` dependency does not build on every older toolchain, so no minimum version is claimed.
+
+## License
+
+MIT, see [LICENSE](./LICENSE).
