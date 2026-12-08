@@ -6,146 +6,145 @@ on:
   pull_request:
     branches: [master]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
   CARGO_INCREMENTAL: 0
-  CARGO_PROFILE_DEV_DEBUG: 0
+  RUST_BACKTRACE: 1
 
 jobs:
-  build:
-    name: Build
+  fmt:
+    name: Rustfmt
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: actions/cache@v3
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
-
-      - name: Build (debug)
-        run: cargo build --all --verbose
-
-      - name: Build (release)
-        run: cargo build --release --verbose
-
-      - name: Upload release binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: cli-binary
-          path: target/release/segmentum
-          retention-days: 1
-
-  test:
-    name: Test Suite
-    runs-on: ubuntu-latest
-    needs: build
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: actions/cache@v3
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
-
-      - name: Run tests
-        run: cargo test --all --verbose
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - run: cargo fmt --all -- --check
 
   clippy:
-    name: Clippy (Linter)
+    name: Clippy
     runs-on: ubuntu-latest
-    needs: build
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          components: clippy
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo clippy --all-targets --locked -- -D warnings
 
-      - name: Cache cargo
-        uses: actions/cache@v3
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --all --locked
 
-      - name: Run clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
-
-  fmt:
-    name: Rustfmt (Code Formatting)
+  msrv:
+    name: MSRV (${{ matrix.name }}, Rust ${{ matrix.toolchain }})
     runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The versions are the `rust-version` of each package.
+          - name: library
+            toolchain: "1.91"
+            args: -p segmentum
+          - name: workspace
+            toolchain: "1.95"
+            args: --all
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          components: rustfmt
+          persist-credentials: false
+      - run: rustup toolchain install "${{ matrix.toolchain }}" --profile minimal
+      - run: cargo test ${{ matrix.args }} --locked
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-  test-examples:
-    name: Test Examples
+  examples:
+    name: Example scripts
     runs-on: ubuntu-latest
-    needs: build
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Download CLI binary
-        uses: actions/download-artifact@v4
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          name: cli-binary
-          path: ./target/release/
-
-      - name: Make binary executable
-        run: chmod +x ./target/release/segmentum
-
-      - name: Test blog example
-        run: ./target/release/segmentum --file /tmp/test-blog.sdb --script examples/blog.sdbl
-
-      - name: Test ecommerce example
-        run: ./target/release/segmentum --file /tmp/test-shop.sdb --script examples/ecommerce.sdbl
-
-      - name: Test fragmentation demo
-        run: ./target/release/segmentum --file /tmp/test-frag.sdb --script examples/fragmentation_demo.sdbl
-
-      - name: Test error handling demo (should fail)
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo build --release --locked
+      - name: Run the scripts
         run: |
-          if ./target/release/segmentum --file /tmp/test-errors.sdb --script examples/error_handling_demo.sdbl; then
-            echo "ERROR: Script should have failed but succeeded"
+          dir=$(mktemp -d)
+          for name in blog ecommerce fragmentation_demo; do
+            ./target/release/segmentum --file "$dir/$name.sdb" --script "examples/$name.sdbl"
+          done
+          ./target/release/segmentum --file "$dir/blog.sdb" --verify
+          # This one is meant to fail; the script must stop with a non-zero exit code.
+          if ./target/release/segmentum --file "$dir/errors.sdb" --script examples/error_handling_demo.sdbl; then
+            echo "error_handling_demo.sdbl should have failed" >&2
             exit 1
-          else
-            echo "✓ Script failed as expected (testing error handling)"
-            exit 0
           fi
+
+  docs:
+    name: Documentation
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo doc --no-deps --locked
+
+  package:
+    name: Package
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      # Builds the packaged library from the .crate file, as crates.io users get it.
+      - run: cargo package -p segmentum --locked
+      # The CLI depends on the library by version, which is not on the registry
+      # until the library is published, so only its file list is checked here.
+      - run: cargo package -p segmentum-cli --locked --list

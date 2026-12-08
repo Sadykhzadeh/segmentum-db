@@ -32,6 +32,22 @@ jobs:
       - name: Tests
         run: cargo test --all --locked
 
+      - name: Documentation
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+
+      - name: Package
+        run: |
+          cargo package -p segmentum --locked
+          cargo package -p segmentum-cli --locked --list
+
+      - name: Minimum supported Rust versions
+        run: |
+          # The `rust-version` of each package: the library, then the whole workspace.
+          rustup toolchain install 1.91 --profile minimal
+          cargo +1.91 test -p segmentum --locked
+          rustup toolchain install 1.95 --profile minimal
+          cargo +1.95 test --all --locked
+
       - name: Example scripts
         run: |
           cargo build --release --locked
@@ -39,6 +55,7 @@ jobs:
           for name in blog ecommerce fragmentation_demo; do
             ./target/release/segmentum --file "$dir/$name.sdb" --script "examples/$name.sdbl"
           done
+          ./target/release/segmentum --file "$dir/blog.sdb" --verify
           # This one is meant to fail; the script must stop with a non-zero exit code.
           if ./target/release/segmentum --file "$dir/errors.sdb" --script examples/error_handling_demo.sdbl; then
             echo "error_handling_demo.sdbl should have failed" >&2
