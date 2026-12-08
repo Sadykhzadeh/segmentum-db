@@ -126,7 +126,7 @@ The commands:
 
 `--verify` on the command line does the same check without opening the file as a database, so it works on a file that `open` refuses (a damaged middle, a wrong version) and never cuts a torn tail. It prints the report, or the first problem and a non-zero exit code.
 
-A script is a file of the same commands, one per line (`#` starts a comment), run with `--script`; a failing command stops it with a non-zero exit code. `examples/` has ready-to-run ones: `blog.sdbl`, `ecommerce.sdbl`, `fragmentation_demo.sdbl` (fragmentation and compaction) and `error_handling_demo.sdbl` (fails on purpose).
+A script is a file of the same commands, one per line (`#` starts a comment), run with `--script`; a failing command stops it with a non-zero exit code. `examples/` has ready-to-run ones: `blog.sdbl`, `ecommerce.sdbl`, `fragmentation_demo.sdbl` (fragmentation and compaction) and `error_handling_demo.sdbl` (fails on purpose). The other scripts there are sample data (`analytics_dashboard`, `sales_revenue`, `time_series_sensors`) and rough load scripts (`benchmark`, `bench_*`, `comprehensive_bench`); the figures in this document come from `core/examples/bench.rs`, not from them.
 
 
 ## Batches

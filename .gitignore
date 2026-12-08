@@ -4,6 +4,10 @@
 # Database files
 *.sdb
 *.sdb.compact
+*.sdb.lock
+*.sdb.index
+*.sdb.index.tmp
+*.sdb.torn
 
 # Log files
 *.log
