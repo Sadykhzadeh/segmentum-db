@@ -1,0 +1,62 @@
+# Contributing
+
+Segmentum is a small library, and changes are easiest to review when they are small too. For anything larger than a fix, open an issue first so that we can agree on what the change should do.
+
+## Building and testing
+
+The workspace has two packages: `core/` is the library (`segmentum`) and `cli/` is the command-line tool (`segmentum-cli`, binary `segmentum`).
+
+```bash
+cargo build --all
+cargo test --all --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo fmt --all -- --check
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+```
+
+All of these must pass; CI runs them on Linux, Windows and macOS. The minimum supported Rust version is in the README and in `rust-version` of each package, and CI tests it. Do not use a language or library feature that needs a newer one without raising it, in the same change, and saying so in the CHANGELOG.
+
+The scripts in `examples/` are run through the built binary by CI. To run them yourself:
+
+```bash
+cargo build --release
+./target/release/segmentum --file /tmp/blog.sdb --script examples/blog.sdbl
+```
+
+`examples/error_handling_demo.sdbl` fails on purpose, and the exit code must be non-zero.
+
+### Long-running tests and the benchmark
+
+The seeded model tests, the integrity tests (every bit flip and truncation of a file) and the recovery-bound tests take most of the time of the suite. They are much faster in release mode, which is the way to run them repeatedly:
+
+```bash
+cargo test --release -p segmentum --test model --test concurrent_model --test integrity --test recovery_bound
+```
+
+The benchmark is `core/examples/bench.rs`. Point `--dir` at the disk you care about, because fsync cost is the disk's:
+
+```bash
+cargo run --release -p segmentum --example bench -- --quick --runs 3 --dir /path/on/the/disk
+cargo run --release -p segmentum --example bench -- --concurrent
+```
+
+`--keys`, `--scans`, `--snapshots`, `--compaction`, `--starvation` and `--recovery` run the other measurements. A change that claims to make something faster or slower needs a figure from this benchmark, with the machine and the command, in the pull request. Figures in the README are medians of several runs with their conditions stated; keep it that way.
+
+## What a change needs
+
+- **Tests.** A bug fix has a test that fails without the fix. A new behaviour has tests for it and for its edges. The existing tests that flip every bit of a file, fail every file operation of a commit and compare against a `BTreeMap` model are the model to follow for anything that touches the file or the index.
+- **A line in `CHANGELOG.md`** under the heading of the next release, in the same plain style as the entries there.
+- **Documentation.** Every public item has a doc comment, and the crate builds with `#![warn(missing_docs)]` and the documentation builds without warnings. If you change what the README says (a figure, a guarantee, a limit), change the README.
+- **No new dependency without a reason.** The library has four runtime dependencies and the CLI few more, on purpose. If a change needs another one, say in the pull request why the standard library or an existing dependency does not do it.
+- **Format changes go through [FORMAT.md](./FORMAT.md).** The file format is specified there byte by byte, and the tests check the implementation against that document. A change to what is written to disk starts by changing FORMAT.md, bumps the format version unless the change is compatible both ways, and updates the tests that check the specification.
+- **Formatting and lints.** `cargo fmt` and clippy with `-D warnings`, as above. Match the style of the code around your change.
+
+Commit messages are one plain sentence that says what the commit does, as in `git log --oneline`.
+
+## Reporting a security problem
+
+See [SECURITY.md](./SECURITY.md); do not open a public issue for it.
+
+## Licence
+
+By contributing you agree that your contribution is licensed under the MIT licence of the project.
