@@ -2,7 +2,7 @@
 name = "segmentum"
 version = "0.2.0"
 edition = "2024"
-description = "A lightweight embeddable document database written in Rust, demonstrating log-structured storage architecture inspired by industrial NoSQL systems."
+description = "An embeddable document database in one append-only file: checksummed atomic commits, ordered keys and prefix scans, readers that never wait for a writer"
 license.workspace = true
 repository.workspace = true
 readme = "../README.md"
