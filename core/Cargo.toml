@@ -5,7 +5,10 @@ edition = "2024"
 description = "An embeddable document database in one append-only file: checksummed atomic commits, ordered keys and prefix scans, readers that never wait for a writer"
 license.workspace = true
 repository.workspace = true
-readme = "../README.md"
+readme.workspace = true
+keywords = ["database", "document-database", "embedded", "bson", "append-only"]
+categories = ["database-implementations"]
+include = ["src/**", "examples/**", "tests/**", "LICENSE", "Cargo.toml"]
 
 [dependencies]
 bson = { workspace = true }

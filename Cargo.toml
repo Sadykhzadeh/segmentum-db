@@ -7,6 +7,7 @@ members = [
 
 [workspace.package]
 license = "MIT"
+readme = "README.md"
 repository = "https://github.com/Sadykhzadeh/segmentum-db"
 
 # Shared dependencies for the whole workspace, so that versions stay the same
