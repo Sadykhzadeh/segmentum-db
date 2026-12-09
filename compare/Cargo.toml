@@ -1,0 +1,20 @@
+[package]
+name = "segmentum-compare"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Runs the same workloads on Segmentum and on SQLite"
+
+# A workspace of its own, so that SQLite and its C build never reach the
+# library's dependency tree, its MSRV or its CI.
+[workspace]
+
+[dependencies]
+segmentum = { path = "../core" }
+bson = "3.1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+tempfile = "3"
+
+[profile.release]
+debug = false

@@ -29,7 +29,7 @@ It does not provide:
 - **Large documents or other formats.** Documents are BSON, up to 16 MB, with an `_id` that is a string of at most 256 bytes or an ObjectId.
 - **Protection from tampering, encryption or repair.** Checksums detect accidental damage; damaged data is reported, not reconstructed.
 
-<!-- A short "Compared with SQLite" paragraph and a link to compare/ go here. -->
+**Compared with SQLite.** On the same disk and the same 100,000 documents (SQLite in WAL mode with `synchronous = FULL`, storing the same BSON), Segmentum was 1.4x faster at durable single-document commits, 6.9x faster at loading in batches of 1,000, 2.1x faster at random lookups by id and 6.7x faster at counting a prefix. SQLite was 1.6x faster at scanning a prefix whose ids were written in random order, because it keeps rows in key order and Segmentum's log is in write order. It was 17x faster to open, because it reads pages on demand and Segmentum loads its whole index. SQLite has queries, secondary indexes and access from many processes, which Segmentum does not. The program, the method and the full table are in [compare/](./compare/README.md).
 
 The sections below on [durability](#durability-and-recovery), [concurrency](#concurrency), [snapshots](#index-snapshots-and-fast-open), [compaction](#automatic-compaction-and-trimming), [backups](#online-backup), the [lock file](#the-lock-file), the [file format](#file-format) and the [benchmark](#benchmark) say exactly what each of these means and what was measured.
 

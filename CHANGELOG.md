@@ -13,6 +13,10 @@ The file format is unchanged: files written by 0.2.0 open, and are written, exac
 
 - `Database::subscribe()`: a change feed. The receiver gets, for each commit, the ids it changed (`Changed::Put` / `Changed::Deleted`), after the commit is durable and visible and in commit order; failed commits and compactions send nothing.
 
+### Comparison
+
+- `compare/` runs the same workloads on Segmentum and on SQLite and prints a table; the README now has the measured comparison in place of its placeholder. It is a separate workspace, so the library does not depend on SQLite.
+
 ### Command line
 
 - `put <JSON>` stores a document under its `_id` whether or not it exists, and `backup <path>` writes a consistent copy of the database with its own index snapshot.
