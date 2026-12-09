@@ -1018,6 +1018,59 @@ impl Bench {
                 count.median * 1e3
             );
         }
+
+        // A journal: ids that sort by time, written in that order, as a log
+        // of operations is. Its documents lie next to each other in the file.
+        let n = big as u64;
+        let path = dir.path().join("journal.sdb");
+        let db = Database::open(&path).unwrap();
+        db.set_sync_on_write(false);
+        for chunk in (0..n).collect::<Vec<_>>().chunks(1000) {
+            let mut batch = WriteBatch::new();
+            for &i in chunk {
+                batch
+                    .insert(doc! { "_id": format!("op/{i:012}"), "parent": format!("{i:064x}"), "t": i as i64 })
+                    .unwrap();
+            }
+            db.commit(batch).unwrap();
+        }
+        db.sync().unwrap();
+        for (label, reverse) in [("forward", false), ("reverse", true)] {
+            let secs = measure(self.runs, || {
+                let t = Instant::now();
+                let seen = if reverse {
+                    db.scan_prefix("op/").rev().filter(Result::is_ok).count()
+                } else {
+                    db.scan_prefix("op/").filter(Result::is_ok).count()
+                };
+                assert_eq!(seen as u64, n);
+                t.elapsed().as_secs_f64()
+            });
+            println!(
+                "  journal written in key order, {n} documents, {label}: {:>8.3} ms per scan  {:>10.0} documents/s   (range {:.3} - {:.3} ms)",
+                secs.median * 1e3,
+                n as f64 / secs.median,
+                secs.min * 1e3,
+                secs.max * 1e3
+            );
+        }
+        let last = measure(self.runs, || {
+            let t = Instant::now();
+            for _ in 0..1000 {
+                assert_eq!(db.scan_prefix_last("op/", 30).rev().count(), 30);
+            }
+            t.elapsed().as_secs_f64() / 1000.0
+        });
+        let rev_take = measure(self.runs, || {
+            let t = Instant::now();
+            assert_eq!(db.scan_prefix("op/").rev().take(30).count(), 30);
+            t.elapsed().as_secs_f64()
+        });
+        println!(
+            "  newest 30 of them: scan_prefix_last {:.3} ms, scan_prefix(..).rev().take(30) {:.3} ms",
+            last.median * 1e3,
+            rev_take.median * 1e3
+        );
     }
 
     fn compaction(&self) {
