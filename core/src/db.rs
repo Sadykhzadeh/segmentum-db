@@ -1562,7 +1562,8 @@ impl Database {
     ///
     /// The iterator is double-ended: `.rev()` reads from the last id down. For
     /// the last few ids of a large prefix, [`Database::scan_prefix_last`]
-    /// copies only those.
+    /// copies only those. [`Scan::ids_and_sizes`] turns a scan into the ids
+    /// and document sizes without reading any document.
     ///
     /// ```
     /// use bson::doc;
@@ -2098,6 +2099,35 @@ impl Scan {
             files: Arc::clone(&state.files),
             entries: entries.into_iter(),
         }
+    }
+
+    /// The ids of the documents not yet read, each with the size in bytes of
+    /// its BSON document, in the order the scan would have returned them;
+    /// `.rev()` works here too. No document is read: the sizes are those the
+    /// index holds, and the size is what `find(id)?.to_vec()` would be long.
+    /// The scan's hold on the file is released.
+    ///
+    /// ```
+    /// use bson::doc;
+    /// use segmentum::{Database, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// let db = Database::open(dir.path().join("blobs.sdb"))?;
+    /// db.insert(doc! { "_id": "blob/a", "data": "x".repeat(100) })?;
+    /// db.insert(doc! { "_id": "blob/b", "data": "y".repeat(900) })?;
+    ///
+    /// let sizes: Vec<(String, u32)> = db.scan_prefix("blob/").ids_and_sizes().collect();
+    /// assert_eq!(sizes[0].0, "blob/a");
+    /// let total: u64 = sizes.iter().map(|(_, size)| u64::from(*size)).sum();
+    /// assert!(total > 1000);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn ids_and_sizes(
+        self,
+    ) -> impl DoubleEndedIterator<Item = (String, u32)> + ExactSizeIterator + Send {
+        self.entries.map(|(id, entry)| (id, entry.size))
     }
 }
 

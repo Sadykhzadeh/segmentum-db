@@ -388,7 +388,7 @@ impl Harness {
     }
 
     /// Prefix scans, ranges, id lists and counts against the model, in both
-    /// directions, and with the last-n variants.
+    /// directions, with the last-n variants and with the sizes.
     fn check_scans(&mut self, step: usize) {
         fn read(
             scan: impl Iterator<Item = segmentum::Result<(String, Document)>>,
@@ -404,6 +404,11 @@ impl Harness {
             let mut items = read(scan.rev());
             items.reverse();
             items
+        }
+        fn sizes(want: &[(String, Vec<u8>)]) -> Vec<(String, u32)> {
+            want.iter()
+                .map(|(id, bytes)| (id.clone(), bytes.len() as u32))
+                .collect()
         }
         fn last(want: &[(String, Vec<u8>)], n: usize) -> Vec<(String, Vec<u8>)> {
             want[want.len().saturating_sub(n)..].to_vec()
@@ -431,6 +436,11 @@ impl Harness {
                 "count {prefix:?}, step {step}"
             );
             assert_eq!(read_rev(db.scan_prefix(prefix)), want, "rev {prefix:?}");
+            assert_eq!(
+                db.scan_prefix(prefix).ids_and_sizes().collect::<Vec<_>>(),
+                sizes(&want),
+                "sizes {prefix:?}, step {step}"
+            );
             for n in [0, 1, 3, 100] {
                 assert_eq!(
                     read(db.scan_prefix_last(prefix, n)),
@@ -477,6 +487,13 @@ impl Harness {
                 "range {low:?} {high:?}, step {step}"
             );
             assert_eq!(read_rev(db.range((low, high))), want, "rev range");
+            let mut back: Vec<_> = db.range((low, high)).ids_and_sizes().rev().collect();
+            back.reverse();
+            assert_eq!(
+                back,
+                sizes(&want),
+                "sizes of range {low:?} {high:?}, step {step}"
+            );
             let n = rng.below(5) as usize;
             assert_eq!(
                 read(db.range_last((low, high), n)),

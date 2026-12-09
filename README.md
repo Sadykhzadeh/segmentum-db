@@ -206,6 +206,7 @@ consistent snapshot (see [Concurrency](#concurrency)):
 | `scan_prefix_last(prefix, n)`, `range_last(bounds, n)` | the last `n` documents of a prefix or range, in key order; only those `n` entries are copied, so with ids that sort by time this is "the newest `n`" at a cost that does not grow with the prefix |
 | `ids()`, `ids_with_prefix(prefix)` | the ids only, as a `Vec<String>`; no document is read |
 | `count_prefix(prefix)` | the number of ids with that prefix; no document is read |
+| `scan.ids_and_sizes()` | turns any of the scans above into its ids, each with the size in bytes of its BSON document, in the same order (and `.rev()`); no document is read |
 | `list()`, `get_all_documents()` | all ids, all documents, in key order |
 
 Each scan item is its own `Result`: a document that fails its checksum is an
