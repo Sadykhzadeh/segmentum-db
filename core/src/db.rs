@@ -1630,17 +1630,17 @@ impl Database {
     /// are one consistent snapshot: a batch committed meanwhile is in all of
     /// it or none.
     pub fn ids(&self) -> Vec<String> {
-        self.read_state().index.keys().cloned().collect()
+        // Under the lock the ids are copied into one buffer; each gets its own
+        // allocation after the lock is released.
+        Taken::from_entries(self.read_state().index.iter()).into_ids()
     }
 
     /// The ids that start with `prefix`, in key order. No document is read from
     /// disk. An empty prefix gives every id; a prefix that nothing starts with
     /// gives an empty vector.
     pub fn ids_with_prefix(&self, prefix: &str) -> Vec<String> {
-        let state = self.read_state();
-        prefix_entries(&state.index, prefix)
-            .map(|(id, _)| id.clone())
-            .collect()
+        let taken = Taken::from_entries(prefix_entries(&self.read_state().index, prefix));
+        taken.into_ids()
     }
 
     /// The number of documents whose id starts with `prefix`. Counts index
@@ -1715,9 +1715,7 @@ impl Database {
     /// ```
     pub fn scan_prefix(&self, prefix: &str) -> Scan {
         let state = self.read_state();
-        let entries = prefix_entries(&state.index, prefix)
-            .map(|(id, entry)| (id.clone(), *entry))
-            .collect();
+        let entries = Taken::from_entries(prefix_entries(&state.index, prefix));
         Scan::new(&state, entries)
     }
 
@@ -1769,13 +1767,9 @@ impl Database {
         );
         let state = self.read_state();
         let entries = if range_is_empty(bounds) {
-            Vec::new()
+            Taken::default()
         } else {
-            state
-                .index
-                .range::<str, _>(bounds)
-                .map(|(id, entry)| (id.clone(), *entry))
-                .collect()
+            Taken::from_entries(state.index.range::<str, _>(bounds))
         };
         Scan::new(&state, entries)
     }
@@ -1793,7 +1787,7 @@ impl Database {
         );
         let state = self.read_state();
         let entries = if range_is_empty(bounds) {
-            Vec::new()
+            Taken::default()
         } else {
             last_entries(&state.index, bounds, n)
         };
@@ -2153,19 +2147,11 @@ fn prefix_end(prefix: &str) -> Bound<String> {
 
 /// The last `n` entries within `bounds`, in key order. `bounds` must not be
 /// one that `BTreeMap::range` panics on (see [`range_is_empty`]).
-fn last_entries(
-    index: &Index,
-    bounds: (Bound<&str>, Bound<&str>),
-    n: usize,
-) -> Vec<(String, IndexEntry)> {
-    let mut entries: Vec<(String, IndexEntry)> = index
-        .range::<str, _>(bounds)
-        .rev()
-        .take(n)
-        .map(|(id, entry)| (id.clone(), *entry))
-        .collect();
+fn last_entries(index: &Index, bounds: (Bound<&str>, Bound<&str>), n: usize) -> Taken {
+    let mut entries: Vec<(&String, &IndexEntry)> =
+        index.range::<str, _>(bounds).rev().take(n).collect();
     entries.reverse();
-    entries
+    Taken::from_entries(entries.into_iter())
 }
 
 fn copied_bound<'a>(bound: Bound<&&'a str>) -> Bound<&'a str> {
@@ -2200,15 +2186,127 @@ fn range_is_empty(bounds: (Bound<&str>, Bound<&str>)) -> bool {
 /// back (`.rev()`); both ends can be read from the same scan.
 pub struct Scan {
     files: Arc<Files>,
-    entries: std::vec::IntoIter<(String, IndexEntry)>,
+    entries: Taken,
+    /// The entries not yet returned are `entries.items[front..back]`.
+    front: usize,
+    back: usize,
+    /// Bytes of the file read ahead, starting at `window_start`: documents
+    /// that lie close together in the file are read with one call.
+    window: Vec<u8>,
+    window_start: u64,
+}
+
+/// The most a scan reads ahead in one call.
+const READ_AHEAD: usize = 64 * 1024;
+
+/// The entries a scan took from the index, in key order, with all their ids
+/// in one buffer. Taking them under the read lock is then a copy of the bytes
+/// of the ids, with no allocation per id, and a scan that is dropped early, as
+/// `.rev().take(n)` is, never allocates the ids it did not return.
+#[derive(Default)]
+struct Taken {
+    ids: String,
+    /// Where each id ends in `ids` (it starts where the one before ends), and
+    /// its entry.
+    items: Vec<(usize, IndexEntry)>,
+}
+
+impl Taken {
+    fn from_entries<'a>(entries: impl Iterator<Item = (&'a String, &'a IndexEntry)>) -> Self {
+        let mut taken = Taken::default();
+        for (id, entry) in entries {
+            taken.ids.push_str(id);
+            taken.items.push((taken.ids.len(), *entry));
+        }
+        taken
+    }
+
+    fn id(&self, i: usize) -> &str {
+        let start = if i == 0 { 0 } else { self.items[i - 1].0 };
+        &self.ids[start..self.items[i].0]
+    }
+
+    fn into_ids(self) -> Vec<String> {
+        (0..self.items.len())
+            .map(|i| self.id(i).to_string())
+            .collect()
+    }
+
+    /// The length in the file of the put operation of item `i`.
+    fn op_len(&self, i: usize) -> u64 {
+        put_op_len(self.id(i).len(), self.items[i].1.size as usize) as u64
+    }
 }
 
 impl Scan {
-    fn new(state: &State, entries: Vec<(String, IndexEntry)>) -> Self {
+    fn new(state: &State, entries: Taken) -> Self {
         Scan {
             files: Arc::clone(&state.files),
-            entries: entries.into_iter(),
+            front: 0,
+            back: entries.items.len(),
+            entries,
+            window: Vec::new(),
+            window_start: 0,
         }
+    }
+
+    /// Item `i` as the scan returns it.
+    fn item(&mut self, i: usize, forward: bool) -> Result<(String, Document)> {
+        let id = self.entries.id(i).to_string();
+        let entry = self.entries.items[i].1;
+        self.read(&id, entry, forward).map(|doc| (id, doc))
+    }
+
+    /// Reads the document of `entry`, from the read-ahead window when it is
+    /// there. Otherwise the window is refilled with the span of this entry and
+    /// of the entries that come next in the direction of reading, for as long
+    /// as they are near enough that the span is mostly documents: at most
+    /// [`READ_AHEAD`] bytes, and no more than twice the bytes of the
+    /// documents in it plus 4 KiB. Documents in key order that were written in
+    /// key order are then read many to a call, and documents spread over the
+    /// file cost one read each, as before.
+    fn read(&mut self, id: &str, entry: IndexEntry, forward: bool) -> Result<Document> {
+        let len = put_op_len(id.len(), entry.size as usize) as u64;
+        let in_window = entry.offset >= self.window_start
+            && entry.offset + len <= self.window_start + self.window.len() as u64;
+        if !in_window && !self.fill(entry.offset, len, forward) {
+            return read_document(self.files.reader(), id, entry);
+        }
+        let at = (entry.offset - self.window_start) as usize;
+        parse_document(&self.window[at..at + len as usize], id, entry)
+    }
+
+    /// Plans and reads a new window that holds `[offset, offset + len)`.
+    /// False when the window would hold that document only, or the read
+    /// failed: the document is then read on its own.
+    fn fill(&mut self, offset: u64, len: u64, forward: bool) -> bool {
+        let (mut lo, mut hi, mut useful) = (offset, offset + len, len);
+        let rest = self.front..self.back;
+        let next: Box<dyn Iterator<Item = usize>> = if forward {
+            Box::new(rest)
+        } else {
+            Box::new(rest.rev())
+        };
+        let mut more = false;
+        for i in next {
+            let (len, entry) = (self.entries.op_len(i), self.entries.items[i].1);
+            let (new_lo, new_hi) = (lo.min(entry.offset), hi.max(entry.offset + len));
+            let span = new_hi - new_lo;
+            if span > READ_AHEAD as u64 || span > 2 * (useful + len) + 4096 {
+                break;
+            }
+            (lo, hi, useful, more) = (new_lo, new_hi, useful + len, true);
+        }
+        if !more {
+            return false;
+        }
+        self.window.resize((hi - lo) as usize, 0);
+        if read_exact_at(self.files.reader(), &mut self.window, lo).is_err() {
+            self.window.clear();
+            return false;
+        }
+        self.window_start = lo;
+        true
     }
 
     /// The ids of the documents not yet read, each with the size in bytes of
@@ -2237,7 +2335,13 @@ impl Scan {
     pub fn ids_and_sizes(
         self,
     ) -> impl DoubleEndedIterator<Item = (String, u32)> + ExactSizeIterator + Send {
-        self.entries.map(|(id, entry)| (id, entry.size))
+        let Scan {
+            entries,
+            front,
+            back,
+            ..
+        } = self;
+        (front..back).map(move |i| (entries.id(i).to_string(), entries.items[i].1.size))
     }
 }
 
@@ -2245,19 +2349,26 @@ impl Iterator for Scan {
     type Item = Result<(String, Document)>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let (id, entry) = self.entries.next()?;
-        Some(read_document(self.files.reader(), &id, entry).map(|doc| (id, doc)))
+        if self.front == self.back {
+            return None;
+        }
+        self.front += 1;
+        Some(self.item(self.front - 1, true))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.entries.size_hint()
+        let left = self.back - self.front;
+        (left, Some(left))
     }
 }
 
 impl DoubleEndedIterator for Scan {
     fn next_back(&mut self) -> Option<Self::Item> {
-        let (id, entry) = self.entries.next_back()?;
-        Some(read_document(self.files.reader(), &id, entry).map(|doc| (id, doc)))
+        if self.front == self.back {
+            return None;
+        }
+        self.back -= 1;
+        Some(self.item(self.back, false))
     }
 }
 
@@ -2267,8 +2378,14 @@ impl ExactSizeIterator for Scan {}
 fn read_document(file: &File, id: &str, entry: IndexEntry) -> Result<Document> {
     let mut buf = vec![0u8; put_op_len(id.len(), entry.size as usize)];
     read_exact_at(file, &mut buf, entry.offset)?;
+    parse_document(&buf, id, entry)
+}
+
+/// Verifies the put operation `buf` (the bytes `entry` points to) and decodes
+/// its document.
+fn parse_document(buf: &[u8], id: &str, entry: IndexEntry) -> Result<Document> {
     let doc =
-        check_put_op(&buf, id, entry.size as usize).map_err(|reason| DbError::CorruptedData {
+        check_put_op(buf, id, entry.size as usize).map_err(|reason| DbError::CorruptedData {
             offset: entry.offset,
             reason: format!("{reason} (document '{id}')"),
         })?;

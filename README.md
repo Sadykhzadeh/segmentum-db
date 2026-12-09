@@ -445,9 +445,11 @@ What is not:
 
 - **Snapshots cost time and memory in proportion to their size.** Copying the
   entries of a prefix that matches `k` documents holds the read lock for
-  `O(k)` time and allocates the `k` ids. While it does, a commit that wants to
-  apply its changes waits, and on platforms whose lock prefers a waiting
-  writer, so do new readers. Single lookups hold the lock for a few
+  `O(k)` time: the bytes of the `k` ids are copied into one buffer, with no
+  allocation per id, and an id is allocated only when the scan returns it
+  (`ids()` and `ids_with_prefix` allocate theirs after the lock is released).
+  While it does, a commit that wants to apply its changes waits, and on
+  platforms whose lock prefers a waiting writer, so do new readers. Single lookups hold the lock for a few
   nanoseconds. Ask for a prefix, not for everything, when the daemon is busy,
   and for the last `n` of it (`scan_prefix_last`, `range_last`) when that is
   all you need: those copy `n` entries, whatever the size of the prefix.
@@ -749,7 +751,7 @@ Besides the database file, an open database has up to five files next to it, nam
 
 ## Benchmark
 
-`core/examples/bench.rs` measures single and batched commits (with and without fsync), open time, reads, compaction and file size per document, and with `ws/...` keys: open time, memory per key, lookups from 1, 4 and 8 threads with and without a committing writer (with latencies), prefix scans, open with an index snapshot, the cost of writing one, how long a compaction holds writers and readers (`--snapshots`, `--compaction`), what long read-lock holders do to a writer (`--starvation`) and the cost of the recovery search (`--recovery`). Every figure is the median of several runs. Point `--dir` at the disk you care about, because fsync cost is the disk's:
+`core/examples/bench.rs` measures single and batched commits (with and without fsync), open time, reads, compaction and file size per document, and with `ws/...` keys: open time, memory per key, lookups from 1, 4 and 8 threads with and without a committing writer (with latencies), prefix scans (ids spread over the file, and a journal written in key order, from both ends), open with an index snapshot, the cost of writing one, how long a compaction holds writers and readers (`--snapshots`, `--compaction`), what long read-lock holders do to a writer (`--starvation`) and the cost of the recovery search (`--recovery`). Every figure is the median of several runs. Point `--dir` at the disk you care about, because fsync cost is the disk's:
 
 ```bash
 cargo run --release -p segmentum --example bench -- --dir /path/on/the/disk
