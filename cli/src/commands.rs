@@ -17,9 +17,11 @@ pub fn execute_command(db: &Database, line: &str) -> Result<String, DbError> {
 
     match cmd.as_str() {
         "insert" => handle_insert(db, rest),
+        "put" => handle_put(db, rest),
         "update" => handle_update(db, rest),
         "delete" => handle_delete(db, rest),
         "compact" => handle_compact(db),
+        "backup" => handle_backup(db, rest),
         "select" => handle_select(db, rest),
         "scan" => handle_scan(db, rest),
         "count" => handle_count(db, rest),
@@ -39,6 +41,17 @@ fn handle_insert(db: &Database, args: &str) -> Result<String, DbError> {
         serde_json::from_str(args).map_err(|_| DbError::InvalidCommand)?;
     let id = db.insert(bson_doc)?;
     Ok(format!("Inserted with id: {}", id))
+}
+
+fn handle_put(db: &Database, args: &str) -> Result<String, DbError> {
+    if args.is_empty() {
+        return Err(DbError::InvalidCommand);
+    }
+
+    let bson_doc: bson::Document =
+        serde_json::from_str(args).map_err(|_| DbError::InvalidCommand)?;
+    let id = db.put(bson_doc)?;
+    Ok(format!("Stored with id: {}", id))
 }
 
 fn handle_update(db: &Database, args: &str) -> Result<String, DbError> {
@@ -65,6 +78,14 @@ fn handle_delete(db: &Database, args: &str) -> Result<String, DbError> {
     } else {
         Err(DbError::NotFound(args.to_string()))
     }
+}
+
+fn handle_backup(db: &Database, args: &str) -> Result<String, DbError> {
+    if args.is_empty() {
+        return Err(DbError::InvalidCommand);
+    }
+    let bytes = db.backup(args)?;
+    Ok(format!("Backed up {} bytes to {}", bytes, args))
 }
 
 fn handle_compact(db: &Database) -> Result<String, DbError> {
@@ -344,6 +365,9 @@ fn handle_help() -> Result<String, DbError> {
   insert <JSON>          Insert a new document
                          Example: insert {"name": "Alice", "age": 30}
 
+  put <JSON>             Store a document under its _id, replacing one that exists
+                         Example: put {"_id": "user-123", "name": "Bob"}
+
   update <id> <JSON>     Update an existing document
                          Example: update user-123 {"name": "Bob", "age": 31}
 
@@ -366,6 +390,9 @@ fn handle_help() -> Result<String, DbError> {
                          Displays live documents, file size, and compaction recommendations
 
   compact                Run garbage collection to reclaim space
+
+  backup <path>          Write a consistent copy of the database to <path>
+                         (with its own index snapshot); reads and writes go on
 
   verify                 Check the header and every checksum in the file
                          Reports the first problem found; changes nothing
@@ -610,8 +637,33 @@ mod tests {
     }
 
     #[test]
+    fn test_put_inserts_and_replaces() {
+        let (db, _dir) = create_test_db();
+        let result = execute_command(&db, r#"put {"_id": "k", "v": 1}"#).unwrap();
+        assert_eq!(result, "Stored with id: k");
+        execute_command(&db, r#"put {"_id": "k", "v": 2}"#).unwrap();
+        let shown = execute_command(&db, "select k").unwrap();
+        assert!(shown.contains("\"v\": 2"), "{shown}");
+        assert_eq!(db.count(), 1);
+        assert!(execute_command(&db, "put {not json").is_err());
+    }
+
+    #[test]
+    fn test_backup_writes_a_copy_that_opens() {
+        let (db, dir) = create_test_db();
+        execute_command(&db, r#"insert {"_id": "a", "v": 1}"#).unwrap();
+        let dest = dir.path().join("copy.sdb");
+        let result = execute_command(&db, &format!("backup {}", dest.display())).unwrap();
+        assert!(result.starts_with("Backed up "), "{result}");
+        let copy = Database::open(&dest).unwrap();
+        assert!(copy.find("a").unwrap().is_some());
+    }
+
+    #[test]
     fn test_missing_arguments() {
         let (db, _dir) = create_test_db();
+        assert!(execute_command(&db, "put").is_err());
+        assert!(execute_command(&db, "backup").is_err());
         assert!(execute_command(&db, "insert").is_err());
         assert!(execute_command(&db, "update").is_err());
         assert!(execute_command(&db, "delete").is_err());

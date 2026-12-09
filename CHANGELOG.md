@@ -11,6 +11,10 @@ The file format is unchanged: files written by 0.2.0 open, and are written, exac
 - `Scan::ids_and_sizes` turns any scan into its ids, each with the size in bytes of its BSON document, without reading a document: the sizes come from the index. For counting and budgeting the space under a prefix.
 - `Database::backup(dest)`: a consistent copy of an open database, written without holding up readers or writers (the committed part of an append-only log never changes, so it is copied without a lock), with its own index snapshot so that the copy opens without replaying the log. Written to `<dest>.partial` and renamed into place; refuses a destination that is an open database, itself included. Works on a database that has stopped accepting writes.
 
+### Command line
+
+- `put <JSON>` stores a document under its `_id` whether or not it exists, and `backup <path>` writes a consistent copy of the database with its own index snapshot.
+
 ### Performance
 
 - A scan reads documents that lie close together in the file with one read of up to 64 KiB instead of one read each, in both directions. Documents written in key order, as a journal is, come back about twice as fast (100,000 documents in a database of a million: 82 ms before, 38 ms now, Linux, warm cache, `bench --scans`). Documents spread over the file are still read one at a time; damage still fails only the document it is in.

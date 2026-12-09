@@ -118,10 +118,10 @@ Documents: 1
 
 The commands:
 
-- `insert <JSON>`, `update <id> <JSON>`, `delete <id>`
+- `insert <JSON>`, `update <id> <JSON>`, `delete <id>`, and `put <JSON>`, which stores a document under its `_id` whether or not it exists
 - `select` shows up to 50 documents in a table, `select *` shows all of them, `select <id>` shows one
 - `scan <prefix>` shows the documents whose id starts with `<prefix>`, in key order (the first 50; `scan <prefix> *` shows all), and `count <prefix>` counts them
-- `info` shows the format version, the number of documents, the file size and the fragmentation; `compact` reclaims the dead space
+- `info` shows the format version, the number of documents, the file size and the fragmentation; `compact` reclaims the dead space; `backup <path>` writes a consistent copy (see [Online backup](#online-backup))
 - `verify` checks the header and every checksum and changes nothing; `help` lists the commands; `exit` leaves
 
 `--verify` on the command line does the same check without opening the file as a database, so it works on a file that `open` refuses (a damaged middle, a wrong version) and never cuts a torn tail. It prints the report, or the first problem and a non-zero exit code.
