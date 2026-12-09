@@ -203,6 +203,7 @@ consistent snapshot (see [Concurrency](#concurrency)):
 |------|---------|
 | `scan_prefix(prefix)` | an iterator of `Result<(String, Document)>` in key order; an empty prefix scans everything, a prefix nothing matches is an empty iterator |
 | `range(bounds)` | the same for a range of ids: `"a".."c"`, `"a"..="c"`, `"a"..`, `.."c"`, `..`, or a pair of `Bound`s; a backwards or empty range is empty, never a panic |
+| `scan_prefix_last(prefix, n)`, `range_last(bounds, n)` | the last `n` documents of a prefix or range, in key order; only those `n` entries are copied, so with ids that sort by time this is "the newest `n`" at a cost that does not grow with the prefix |
 | `ids()`, `ids_with_prefix(prefix)` | the ids only, as a `Vec<String>`; no document is read |
 | `count_prefix(prefix)` | the number of ids with that prefix; no document is read |
 | `list()`, `get_all_documents()` | all ids, all documents, in key order |
@@ -210,7 +211,9 @@ consistent snapshot (see [Concurrency](#concurrency)):
 Each scan item is its own `Result`: a document that fails its checksum is an
 `Err` for that item and the iterator goes on, and `collect::<Result<Vec<_>>>()`
 stops at the first one. The iterator owns its snapshot, so it can be moved to
-another thread.
+another thread. It is double-ended: `.rev()` reads the same snapshot from the
+last id down, so `db.scan_prefix_last("op/", 10).rev()` gives the ten newest
+operations, newest first.
 
 ```rust
 use std::sync::Arc;
@@ -444,7 +447,9 @@ What is not:
   `O(k)` time and allocates the `k` ids. While it does, a commit that wants to
   apply its changes waits, and on platforms whose lock prefers a waiting
   writer, so do new readers. Single lookups hold the lock for a few
-  nanoseconds. Ask for a prefix, not for everything, when the daemon is busy.
+  nanoseconds. Ask for a prefix, not for everything, when the daemon is busy,
+  and for the last `n` of it (`scan_prefix_last`, `range_last`) when that is
+  all you need: those copy `n` entries, whatever the size of the prefix.
 - **No fairness.** Writers queue on a standard mutex; there is no priority and
   no timeout. A reader that is slow to consume a scan holds only its own
   memory, not a lock.

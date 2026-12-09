@@ -7,6 +7,7 @@ The file format is unchanged: files written by 0.2.0 open, and are written, exac
 ### API
 
 - `WriteBatch::put` and `Database::put`: an upsert, which stores a document under its `_id` whether or not the id exists, so that a caller does not have to read before every write. The id and size are checked as for an insert; a missing `_id` gets a new ObjectId. It is written as the same put operation as an insert or an update.
+- Reverse scans: `Scan` is a `DoubleEndedIterator`, so `.rev()` reads a prefix or range from the last id down, from the same snapshot. `Database::scan_prefix_last(prefix, n)` and `Database::range_last(bounds, n)` copy only the last `n` entries of a prefix or range, so "the newest `n` operations" costs time in proportion to `n` and not to the size of the prefix.
 
 ## 0.2.0
 

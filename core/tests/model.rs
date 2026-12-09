@@ -387,14 +387,26 @@ impl Harness {
             .collect()
     }
 
-    /// Prefix scans, ranges, id lists and counts against the model.
+    /// Prefix scans, ranges, id lists and counts against the model, in both
+    /// directions, and with the last-n variants.
     fn check_scans(&mut self, step: usize) {
-        fn read(scan: segmentum::Scan) -> Vec<(String, Vec<u8>)> {
+        fn read(
+            scan: impl Iterator<Item = segmentum::Result<(String, Document)>>,
+        ) -> Vec<(String, Vec<u8>)> {
             scan.map(|item| {
                 let (id, doc) = item.unwrap();
                 (id, bytes_of(&doc))
             })
             .collect()
+        }
+        /// Read from the back, and put in key order again for comparing.
+        fn read_rev(scan: segmentum::Scan) -> Vec<(String, Vec<u8>)> {
+            let mut items = read(scan.rev());
+            items.reverse();
+            items
+        }
+        fn last(want: &[(String, Vec<u8>)], n: usize) -> Vec<(String, Vec<u8>)> {
+            want[want.len().saturating_sub(n)..].to_vec()
         }
 
         for prefix in [
@@ -418,6 +430,14 @@ impl Harness {
                 ids.len(),
                 "count {prefix:?}, step {step}"
             );
+            assert_eq!(read_rev(db.scan_prefix(prefix)), want, "rev {prefix:?}");
+            for n in [0, 1, 3, 100] {
+                assert_eq!(
+                    read(db.scan_prefix_last(prefix, n)),
+                    last(&want, n),
+                    "last {n} of {prefix:?}, step {step}"
+                );
+            }
         }
 
         // Ends are ids, near ids, or beyond them; the pair may be backwards. A
@@ -455,6 +475,13 @@ impl Harness {
                 read(db.range((low, high))),
                 want,
                 "range {low:?} {high:?}, step {step}"
+            );
+            assert_eq!(read_rev(db.range((low, high))), want, "rev range");
+            let n = rng.below(5) as usize;
+            assert_eq!(
+                read(db.range_last((low, high), n)),
+                last(&want, n),
+                "last {n} of range {low:?} {high:?}, step {step}"
             );
         }
         let want = self.expected(|id| ("id-1".."id-2").contains(&id));

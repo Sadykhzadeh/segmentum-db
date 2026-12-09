@@ -1560,6 +1560,10 @@ impl Database {
     /// alive keeps the database file it reads open, and locked, even after the
     /// `Database` is dropped.
     ///
+    /// The iterator is double-ended: `.rev()` reads from the last id down. For
+    /// the last few ids of a large prefix, [`Database::scan_prefix_last`]
+    /// copies only those.
+    ///
     /// ```
     /// use bson::doc;
     /// use segmentum::{Database, Result};
@@ -1606,6 +1610,42 @@ impl Database {
         Scan::new(&state, entries)
     }
 
+    /// The last `n` documents whose id starts with `prefix` (fewer if there are
+    /// not that many), in key order; `.rev()` gives them from the last id down.
+    /// Only those `n` entries are copied, so the read lock is held for time in
+    /// proportion to `n` and not to the size of the prefix: with ids that sort
+    /// by time, this is "the newest `n`". Otherwise exactly like
+    /// [`Database::scan_prefix`].
+    ///
+    /// ```
+    /// use bson::doc;
+    /// use segmentum::{Database, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// let db = Database::open(dir.path().join("oplog.sdb"))?;
+    /// for i in 0..1000 {
+    ///     db.insert(doc! { "_id": format!("op/{i:08}"), "step": i })?;
+    /// }
+    /// db.insert(doc! { "_id": "other/1" })?;
+    ///
+    /// // The three newest operations, newest first.
+    /// let newest: Vec<String> = db
+    ///     .scan_prefix_last("op/", 3)
+    ///     .rev()
+    ///     .map(|item| item.map(|(id, _)| id))
+    ///     .collect::<Result<_>>()?;
+    /// assert_eq!(newest, ["op/00000999", "op/00000998", "op/00000997"]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn scan_prefix_last(&self, prefix: &str, n: usize) -> Scan {
+        let end = prefix_end(prefix);
+        let bounds = (Bound::Included(prefix), end.as_ref().map(String::as_str));
+        let state = self.read_state();
+        Scan::new(&state, last_entries(&state.index, bounds, n))
+    }
+
     /// Reads the documents whose id lies in `bounds`, in key order, as one
     /// snapshot exactly like [`Database::scan_prefix`]. Every standard range
     /// form of `&str` works: `"a".."c"`, `"a"..="c"`, `"a"..`, `.."c"`,
@@ -1625,6 +1665,26 @@ impl Database {
                 .range::<str, _>(bounds)
                 .map(|(id, entry)| (id.clone(), *entry))
                 .collect()
+        };
+        Scan::new(&state, entries)
+    }
+
+    /// The last `n` documents whose id lies in `bounds` (fewer if there are not
+    /// that many), in key order; `.rev()` gives them from the last id down.
+    /// Only those `n` entries are copied, as for
+    /// [`Database::scan_prefix_last`]; the bounds are those of
+    /// [`Database::range`], and an empty or backwards range gives an empty
+    /// iterator.
+    pub fn range_last<'a, R: RangeBounds<&'a str>>(&self, bounds: R, n: usize) -> Scan {
+        let bounds = (
+            copied_bound(bounds.start_bound()),
+            copied_bound(bounds.end_bound()),
+        );
+        let state = self.read_state();
+        let entries = if range_is_empty(bounds) {
+            Vec::new()
+        } else {
+            last_entries(&state.index, bounds, n)
         };
         Scan::new(&state, entries)
     }
@@ -1959,6 +2019,44 @@ fn prefix_entries<'a>(
         .take_while(move |(id, _)| id.starts_with(prefix))
 }
 
+/// The smallest string that is greater than every string that starts with
+/// `prefix`, as an exclusive upper bound; unbounded if there is none (an empty
+/// prefix, or one made of `char::MAX` only). Keys compare bytewise, which for
+/// UTF-8 is code point order, so replacing the last character that has a
+/// successor by that successor, and dropping what follows it, gives the bound.
+fn prefix_end(prefix: &str) -> Bound<String> {
+    let mut end = prefix.to_string();
+    while let Some(c) = end.pop() {
+        let next = match c {
+            '\u{D7FF}' => Some('\u{E000}'),
+            char::MAX => None,
+            c => char::from_u32(c as u32 + 1),
+        };
+        if let Some(next) = next {
+            end.push(next);
+            return Bound::Excluded(end);
+        }
+    }
+    Bound::Unbounded
+}
+
+/// The last `n` entries within `bounds`, in key order. `bounds` must not be
+/// one that `BTreeMap::range` panics on (see [`range_is_empty`]).
+fn last_entries(
+    index: &Index,
+    bounds: (Bound<&str>, Bound<&str>),
+    n: usize,
+) -> Vec<(String, IndexEntry)> {
+    let mut entries: Vec<(String, IndexEntry)> = index
+        .range::<str, _>(bounds)
+        .rev()
+        .take(n)
+        .map(|(id, entry)| (id.clone(), *entry))
+        .collect();
+    entries.reverse();
+    entries
+}
+
 fn copied_bound<'a>(bound: Bound<&&'a str>) -> Bound<&'a str> {
     match bound {
         Bound::Included(s) => Bound::Included(*s),
@@ -1981,11 +2079,14 @@ fn range_is_empty(bounds: (Bound<&str>, Bound<&str>)) -> bool {
 }
 
 /// The documents of one snapshot, read lazily. Returned by
-/// [`Database::scan_prefix`] and [`Database::range`].
+/// [`Database::scan_prefix`], [`Database::range`],
+/// [`Database::scan_prefix_last`] and [`Database::range_last`].
 ///
 /// An item is `Ok((id, document))`, or the error for that one document. It
 /// owns everything it needs (the entries and the file they point into), so it
 /// can be moved to another thread and outlives later commits and compactions.
+/// Items come in key order from the front and in reverse key order from the
+/// back (`.rev()`); both ends can be read from the same scan.
 pub struct Scan {
     files: Arc<Files>,
     entries: std::vec::IntoIter<(String, IndexEntry)>,
@@ -2010,6 +2111,13 @@ impl Iterator for Scan {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.entries.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for Scan {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let (id, entry) = self.entries.next_back()?;
+        Some(read_document(self.files.reader(), &id, entry).map(|doc| (id, doc)))
     }
 }
 
