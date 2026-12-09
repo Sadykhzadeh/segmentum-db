@@ -488,10 +488,11 @@ commits, with a worst commit of 3 ms, 302 ms, 343 ms and 729 ms. A call to
 at once; opening a scan takes 560 ms to 1.25 s under that load. So the worst
 delay of one commit is about one such call, and four threads that do nothing but
 open full scans leave a writer on Windows with a few commits per second.
-  The index was not redesigned for this (a persistent or copy-on-write
-  structure would remove the wait); ask for a prefix, not for everything, and do
-  not scan everything in a loop on several threads while a writer has to keep
-  up.
+The index was not redesigned for this (a persistent or copy-on-write
+structure would remove the wait); ask for a prefix, not for everything, and do
+not scan everything in a loop on several threads while a writer has to keep
+up.
+
 - **One process.** The lock file is held exclusively. There is no
   multi-process access, no async API, and a slow caller blocks only its own
   thread.
@@ -713,10 +714,6 @@ lets a second opener create a new one and succeed, so do not. The data file is
 not the locked file because Windows enforces a lock against every other
 handle, including the process's own, which would rule out a pool of read
 handles on the same file.
-
-Reads, 1, 4 and 8 reader threads, 100,000 documents, release build, Windows 11
-(AMD Ryzen 5 9600X, 12 logical processors), medians of 5 runs, lookups per
-second; the writer, when present, commits one document at a time with fsync:
 
 Lookups per second, 100,000 documents, release build, median of 7 runs, two
 rounds of each build run alternately on the same machine (AMD Ryzen 5 9600X, 12
