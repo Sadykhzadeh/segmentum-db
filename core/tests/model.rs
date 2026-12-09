@@ -1,5 +1,5 @@
 //! Model test: a deterministic pseudo-random sequence of inserts, updates,
-//! deletes, batches (valid and invalid), compactions and reopens, mirrored in
+//! puts, deletes, batches (valid and invalid), compactions and reopens, mirrored in
 //! a `BTreeMap` and compared after every step.
 
 mod common;
@@ -28,6 +28,9 @@ struct Harness {
     /// separately from `rng` so that the operation sequence of each seed is
     /// the one the model test always had.
     snap_rng: Rng,
+    /// Decides which inserts and updates are made as puts instead, on its own
+    /// for the same reason.
+    put_rng: Rng,
 }
 
 impl Harness {
@@ -45,6 +48,7 @@ impl Harness {
             counter: 0,
             sync,
             snap_rng: Rng::new(seed ^ 0x5EED_5EED),
+            put_rng: Rng::new(seed ^ 0x0BAD_CAFE),
         }
     }
 
@@ -97,9 +101,23 @@ impl Harness {
         }
     }
 
+    /// One time in four, an insert or an update is made as a put.
+    fn as_put(&mut self) -> bool {
+        self.put_rng.below(4) == 0
+    }
+
+    /// A put never fails: the model gets the document whether the id existed.
+    fn put(&mut self, id: String, doc: Document) {
+        assert_eq!(self.db().put(doc.clone()).unwrap(), id);
+        self.model.insert(id, bytes_of(&doc));
+    }
+
     fn insert(&mut self) {
         let id = self.pick_id();
         let doc = self.make_doc(&id);
+        if self.as_put() {
+            return self.put(id, doc);
+        }
         let len = self.file_len();
         let result = self.db().insert(doc.clone());
         match self.model.entry(id.clone()) {
@@ -129,6 +147,9 @@ impl Harness {
     fn update(&mut self) {
         let id = self.pick_id();
         let doc = self.make_doc(&id);
+        if self.as_put() {
+            return self.put(id, doc);
+        }
         let len = self.file_len();
         let result = self.db().update(doc.clone());
         match self.model.entry(id) {
@@ -161,7 +182,17 @@ impl Harness {
         for index in 0..count {
             let id = self.pick_id();
             let exists = after.contains_key(&id);
-            match self.rng.below(3) {
+            let kind = self.rng.below(3);
+            if kind < 2 && self.as_put() {
+                let doc = self.make_doc(&id);
+                batch.put(doc.clone()).unwrap();
+                if first_error.is_none() {
+                    after.insert(id.clone(), bytes_of(&doc));
+                }
+                plan.push(format!("put {id}"));
+                continue;
+            }
+            match kind {
                 0 => {
                     let doc = self.make_doc(&id);
                     batch.insert(doc.clone()).unwrap();

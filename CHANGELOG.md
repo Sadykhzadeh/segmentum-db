@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+The file format is unchanged: files written by 0.2.0 open, and are written, exactly as before.
+
+### API
+
+- `WriteBatch::put` and `Database::put`: an upsert, which stores a document under its `_id` whether or not the id exists, so that a caller does not have to read before every write. The id and size are checked as for an insert; a missing `_id` gets a new ObjectId. It is written as the same put operation as an insert or an update.
+
 ## 0.2.0
 
 The first public release of Segmentum, an embeddable document database for Rust: BSON documents under string ids in one append-only file, with checksummed atomic commits, an ordered index and prefix scans, and a `Database` that many threads share.

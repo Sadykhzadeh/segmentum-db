@@ -1257,6 +1257,19 @@ impl Database {
                     put: Some((offset, data.len() as u32)),
                 });
             }
+            BatchOp::Put { id, doc } => {
+                self.validate_id(&id)?;
+                let data = serialize(&doc)?;
+                self.validate_document_size(&data)?;
+                let offset = frame.push_put(&id, &data)?;
+                if track {
+                    seen.insert(id.clone(), true);
+                }
+                changes.push(Change {
+                    key: id,
+                    put: Some((offset, data.len() as u32)),
+                });
+            }
             BatchOp::Delete(id) => {
                 if !exists(&id, seen) {
                     return Err(DbError::NotFound(id));
@@ -1342,9 +1355,9 @@ impl Database {
         Ok(())
     }
 
-    /// Commits a batch of inserts, updates and deletes as one frame: after a
-    /// crash either all of its operations are in the database or none, and a
-    /// concurrent reader sees either all of them or none.
+    /// Commits a batch of inserts, updates, puts and deletes as one frame:
+    /// after a crash either all of its operations are in the database or none,
+    /// and a concurrent reader sees either all of them or none.
     ///
     /// The whole batch is validated first, against the database and the
     /// batch's own earlier operations. If any operation is invalid the error
@@ -1391,6 +1404,34 @@ impl Database {
         let mut batch = WriteBatch::new();
         batch.update(doc);
         self.commit_ops(batch.ops).map_err(CommitError::into_single)
+    }
+
+    /// Stores a document under its `_id`, inserting it if the id is new and
+    /// replacing the document if it exists, and returns the id. One frame,
+    /// like [`Database::insert`] and [`Database::update`], but without the
+    /// check that the id is absent or present, so no read is needed first. A
+    /// missing `_id` gets a new ObjectId. See [`WriteBatch::put`].
+    ///
+    /// ```
+    /// use bson::doc;
+    /// use segmentum::{Database, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// let db = Database::open(dir.path().join("state.sdb"))?;
+    /// db.put(doc! { "_id": "repo/main/head", "op": 1 })?; // inserts
+    /// db.put(doc! { "_id": "repo/main/head", "op": 2 })?; // replaces
+    /// assert_eq!(db.find("repo/main/head")?.unwrap().get_i32("op").unwrap(), 2);
+    /// assert_eq!(db.count(), 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn put(&self, doc: Document) -> Result<String> {
+        let mut batch = WriteBatch::new();
+        let id = batch.put(doc)?;
+        self.commit_ops(batch.ops)
+            .map_err(CommitError::into_single)?;
+        Ok(id)
     }
 
     /// Finds a document by `_id`. The record's checksum is verified on every

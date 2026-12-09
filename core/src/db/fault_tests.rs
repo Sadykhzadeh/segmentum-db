@@ -227,6 +227,16 @@ fn every_point_of_a_delete() {
 }
 
 #[test]
+fn every_point_of_a_put() {
+    walk_commit("put of a new id", |db| {
+        db.put(doc! { "_id": "fresh", "v": 1 }).map(|_| ())
+    });
+    walk_commit("put of an existing id", |db| {
+        db.put(doc! { "_id": "k3", "v": 333 }).map(|_| ())
+    });
+}
+
+#[test]
 fn every_point_of_a_batch() {
     walk_commit("batch", |db| {
         let mut batch = WriteBatch::new();

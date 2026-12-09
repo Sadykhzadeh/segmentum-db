@@ -8,6 +8,7 @@ use crate::index::document_id;
 pub(crate) enum BatchOp {
     Insert { id: String, doc: Document },
     Update(Document),
+    Put { id: String, doc: Document },
     Delete(String),
 }
 
@@ -17,12 +18,13 @@ impl BatchOp {
         match self {
             BatchOp::Insert { .. } => "insert",
             BatchOp::Update(_) => "update",
+            BatchOp::Put { .. } => "put",
             BatchOp::Delete(_) => "delete",
         }
     }
 }
 
-/// A list of inserts, updates and deletes that [`Database::commit`] writes as
+/// A list of inserts, updates, puts and deletes that [`Database::commit`] writes as
 /// one unit: after a crash either all of them are in the database or none.
 ///
 /// Nothing is checked while the batch is built; `commit` validates the whole
@@ -49,15 +51,27 @@ impl WriteBatch {
     ///
     /// [`Database::insert`]: crate::Database::insert
     pub fn insert(&mut self, mut doc: Document) -> Result<String> {
-        let id = match document_id(&doc)? {
-            Some(id) => id,
-            None => {
-                let oid = ObjectId::new();
-                doc.insert("_id", oid);
-                oid.to_hex()
-            }
-        };
+        let id = id_or_new(&mut doc)?;
         self.ops.push(BatchOp::Insert {
+            id: id.clone(),
+            doc,
+        });
+        Ok(id)
+    }
+
+    /// Queues a put: the document is stored under its `_id` whether or not
+    /// that id exists, replacing the document that is there, so a caller does
+    /// not have to read before it writes. Returns the id. A missing `_id` gets
+    /// a new ObjectId, as for [`WriteBatch::insert`], and an `_id` that is
+    /// neither a string nor an ObjectId is an error that names its type; the
+    /// batch is left as it was.
+    ///
+    /// A put is written exactly like an insert or an update (the file format
+    /// has one kind of operation for all three); only the check against the
+    /// database before the write is left out.
+    pub fn put(&mut self, mut doc: Document) -> Result<String> {
+        let id = id_or_new(&mut doc)?;
+        self.ops.push(BatchOp::Put {
             id: id.clone(),
             doc,
         });
@@ -89,4 +103,17 @@ impl WriteBatch {
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()
     }
+}
+
+/// The `_id` of `doc` as a key, after giving the document a new ObjectId if it
+/// has none.
+fn id_or_new(doc: &mut Document) -> Result<String> {
+    Ok(match document_id(doc)? {
+        Some(id) => id,
+        None => {
+            let oid = ObjectId::new();
+            doc.insert("_id", oid);
+            oid.to_hex()
+        }
+    })
 }

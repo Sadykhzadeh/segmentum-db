@@ -131,7 +131,7 @@ A script is a file of the same commands, one per line (`#` starts a comment), ru
 
 ## Batches
 
-`insert`, `update` and `delete` are batches of one. To change several
+`insert`, `update`, `put` and `delete` are batches of one. To change several
 documents together, collect the operations in a `WriteBatch` and commit it:
 
 ```rust
@@ -177,10 +177,16 @@ suite.
   written and the database is unchanged.
 - Operations apply in the order they were added, so an insert, an update and a
   delete of the same id may share a batch.
+- `put` (on `WriteBatch` and on `Database`) is an upsert: it stores the
+  document under its `_id` whether or not the id exists, so a caller does not
+  have to read before it writes. It is checked like an insert (the id and the
+  size) but never fails because of what is in the database. In the file it is
+  the same operation as an insert or an update.
 - An empty batch writes nothing.
-- `WriteBatch::insert` returns `Result<String>`: an `_id` that is neither a
-  string nor an ObjectId is refused on the spot, naming its type, and the batch
-  is left as it was. The same `_id` in an `update` fails the commit.
+- `WriteBatch::insert` and `WriteBatch::put` return `Result<String>`: an
+  `_id` that is neither a string nor an ObjectId is refused on the spot, naming
+  its type, and the batch is left as it was. The same `_id` in an `update`
+  fails the commit.
 - A batch is limited to 64 MiB of encoded operations (`MAX_BATCH_BYTES`) and
   1,048,576 operations (`MAX_BATCH_OPERATIONS`).
 - `WriteBatch` is a plain value that does not borrow the database, so you can
