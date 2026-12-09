@@ -1,0 +1,197 @@
+//! Online backup: a consistent copy of an open database, with its own snapshot.
+
+mod common;
+
+use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+
+use bson::doc;
+use common::{State, state_of};
+use segmentum::{Database, Options, SnapshotStatus, WriteBatch};
+use tempfile::tempdir;
+
+#[test]
+fn a_backup_is_the_committed_state_and_opens_from_its_own_snapshot() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let copy = dir.path().join("copy.sdb");
+    let mut db = Database::open(&path).unwrap();
+    for i in 0..300 {
+        db.insert(doc! { "_id": format!("k/{i:04}"), "v": i })
+            .unwrap();
+    }
+    db.delete_prefix("k/01").unwrap();
+    db.put(doc! { "_id": "k/0005", "v": "replaced" }).unwrap();
+    let state = state_of(&mut db);
+
+    let len = db.backup(&copy).unwrap();
+    assert_eq!(len, fs::metadata(&path).unwrap().len());
+    assert_eq!(fs::read(&copy).unwrap(), fs::read(&path).unwrap());
+    assert!(!dir.path().join("copy.sdb.partial").exists());
+    assert!(!dir.path().join("copy.sdb.index.tmp").exists());
+
+    let report = Database::verify_file(&copy).unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    assert!(
+        matches!(report.snapshot, SnapshotStatus::Agrees { .. }),
+        "{:?}",
+        report.snapshot
+    );
+
+    // The source is unchanged and still writes.
+    db.insert(doc! { "_id": "after" }).unwrap();
+    let mut opened = Database::open(&copy).unwrap();
+    assert_eq!(opened.open_report().snapshot_offset, Some(len));
+    assert_eq!(opened.open_report().frames_replayed, 0);
+    assert_eq!(opened.database_id(), db.database_id());
+    assert_eq!(state_of(&mut opened), state);
+    drop(opened);
+    let mut walked = Database::open_with(&copy, Options::new().full_walk(true)).unwrap();
+    assert_eq!(state_of(&mut walked), state);
+}
+
+#[test]
+fn a_backup_replaces_an_older_one_and_the_copy_is_a_working_database() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
+    let copy = dir.path().join("copy.sdb");
+    db.insert(doc! { "_id": "a" }).unwrap();
+    db.backup(&copy).unwrap();
+    db.insert(doc! { "_id": "b" }).unwrap();
+    db.compact().unwrap(); // a new file with a new id
+    db.insert(doc! { "_id": "c" }).unwrap();
+    db.backup(&copy).unwrap();
+
+    let opened = Database::open(&copy).unwrap();
+    assert_eq!(opened.ids(), ["a", "b", "c"]);
+    assert_eq!(opened.database_id(), db.database_id());
+    assert_eq!(opened.open_report().frames_replayed, 0);
+    // The copy is a database of its own: it writes without touching the source.
+    opened.insert(doc! { "_id": "only-in-copy" }).unwrap();
+    assert!(db.find("only-in-copy").unwrap().is_none());
+}
+
+#[test]
+fn a_backup_of_an_empty_database() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
+    let copy = dir.path().join("copy.sdb");
+    assert_eq!(db.backup(&copy).unwrap(), segmentum::HEADER_SIZE as u64);
+    let opened = Database::open(&copy).unwrap();
+    assert_eq!(opened.count(), 0);
+}
+
+#[test]
+fn a_backup_never_overwrites_an_open_database() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a" }).unwrap();
+    let bytes = fs::read(&path).unwrap();
+
+    // Not itself, under its own name or another spelling of it.
+    for target in [path.clone(), dir.path().join(".").join("db.sdb")] {
+        let err = db.backup(&target).unwrap_err();
+        assert!(
+            matches!(&err, segmentum::DbError::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "{err:?}"
+        );
+    }
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    db.insert(doc! { "_id": "b" }).unwrap();
+
+    // Not another open database either.
+    let other_path = dir.path().join("other.sdb");
+    let other = Database::open(&other_path).unwrap();
+    other.insert(doc! { "_id": "mine" }).unwrap();
+    assert!(db.backup(&other_path).is_err());
+    assert_eq!(other.ids(), ["mine"]);
+    drop(other);
+    // Once it is closed, a backup may replace it.
+    db.backup(&other_path).unwrap();
+    assert_eq!(Database::open(&other_path).unwrap().ids(), ["a", "b"]);
+}
+
+#[test]
+fn a_backup_into_a_missing_directory_is_an_error_and_changes_nothing() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
+    db.insert(doc! { "_id": "a" }).unwrap();
+    assert!(
+        db.backup(dir.path().join("no-such-dir").join("copy.sdb"))
+            .is_err()
+    );
+    assert!(db.stopped().is_none());
+    db.insert(doc! { "_id": "b" }).unwrap();
+}
+
+/// Backups taken while a writer commits and compacts are each a state the
+/// database passed through: the writer commits `n/0`, `n/1`, ... one at a
+/// time, and every copy holds `n/0` to `n/(m-1)` for some `m` and nothing else,
+/// with each batch of two (`pair/i/a`, `pair/i/b`) whole or absent.
+#[test]
+fn backups_during_commits_and_compactions_are_consistent() {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(Database::open(dir.path().join("db.sdb")).unwrap());
+    db.set_sync_on_write(false);
+    let done = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let db = Arc::clone(&db);
+        let done = Arc::clone(&done);
+        thread::spawn(move || {
+            let mut i = 0u32;
+            while !done.load(Ordering::Relaxed) || i < 50 {
+                let mut batch = WriteBatch::new();
+                batch.insert(doc! { "_id": format!("n/{i:06}") }).unwrap();
+                batch
+                    .insert(doc! { "_id": format!("pair/{i:06}/a") })
+                    .unwrap();
+                batch
+                    .insert(doc! { "_id": format!("pair/{i:06}/b") })
+                    .unwrap();
+                db.commit(batch).unwrap();
+                if i.is_multiple_of(3) {
+                    let mut batch = WriteBatch::new();
+                    batch.delete(format!("pair/{i:06}/a"));
+                    batch.delete(format!("pair/{i:06}/b"));
+                    db.commit(batch).unwrap();
+                }
+                if i % 40 == 39 {
+                    db.compact().unwrap();
+                }
+                i += 1;
+            }
+            i
+        })
+    };
+
+    let mut sizes = Vec::new();
+    for round in 0..30 {
+        let copy = dir.path().join(format!("copy-{}.sdb", round % 3));
+        db.backup(&copy).unwrap();
+        let mut opened = Database::open(&copy).unwrap();
+        let state: State = state_of(&mut opened);
+        let ns: Vec<&String> = state.keys().filter(|k| k.starts_with("n/")).collect();
+        for (i, id) in ns.iter().enumerate() {
+            assert_eq!(**id, format!("n/{i:06}"), "round {round}: a gap");
+        }
+        for i in 0..ns.len() {
+            let a = state.contains_key(&format!("pair/{i:06}/a"));
+            let b = state.contains_key(&format!("pair/{i:06}/b"));
+            assert_eq!(a, b, "round {round}: half of a batch");
+        }
+        assert_eq!(
+            state.len() - ns.len(),
+            2 * state.keys().filter(|k| k.ends_with("/a")).count()
+        );
+        sizes.push(ns.len());
+        drop(opened);
+        assert!(Database::verify_file(&copy).unwrap().is_clean());
+    }
+    done.store(true, Ordering::Relaxed);
+    let total = writer.join().unwrap();
+    assert!(sizes.windows(2).all(|w| w[0] <= w[1]), "{sizes:?}");
+    assert!(*sizes.last().unwrap() as u32 <= total);
+}

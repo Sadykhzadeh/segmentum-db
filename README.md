@@ -31,7 +31,7 @@ It does not provide:
 
 <!-- A short "Compared with SQLite" paragraph and a link to compare/ go here. -->
 
-The sections below on [durability](#durability-and-recovery), [concurrency](#concurrency), [snapshots](#index-snapshots-and-fast-open), [compaction](#automatic-compaction-and-trimming), the [lock file](#the-lock-file), the [file format](#file-format) and the [benchmark](#benchmark) say exactly what each of these means and what was measured.
+The sections below on [durability](#durability-and-recovery), [concurrency](#concurrency), [snapshots](#index-snapshots-and-fast-open), [compaction](#automatic-compaction-and-trimming), [backups](#online-backup), the [lock file](#the-lock-file), the [file format](#file-format) and the [benchmark](#benchmark) say exactly what each of these means and what was measured.
 
 ## Quick start
 
@@ -651,6 +651,43 @@ whole call is therefore not atomic: after a crash or an error the first frames
 the job. Readers see each frame appear whole. The disk space comes back at the
 next compaction, which the policy will run.
 
+## Online backup
+
+`Database::backup(dest)` writes a consistent copy of the database to another
+path while it stays open, and returns the length of the copy:
+
+```rust
+let db = segmentum::Database::open("state.sdb")?;
+db.backup("backups/state-2026-11-29.sdb")?;
+```
+
+- **What is in it.** Exactly what was committed when the call started: a batch
+  whole or not at all, nothing committed meanwhile. The copy is an ordinary
+  database file; open it, or check it with `Database::verify_file`.
+- **What it holds up.** Nothing but the copy of the index. The log is
+  append-only, so its committed bytes never change and are copied without a
+  lock while commits go on appending behind them; a compaction that replaces
+  the file meanwhile leaves the backup reading the old one. The index is
+  serialised under the shared lock, as for a checkpoint, to give the copy its
+  own snapshot.
+- **The side files.** The copy gets its own `<dest>.index`, which describes it
+  exactly, so opening the copy reads no frame. Copy nothing else: the
+  database's own `.index` may describe a later state of the log, and the other
+  side files hold nothing the copy needs.
+- **Crash safety.** The copy goes to `<dest>.partial`, is synced and renamed
+  over `dest`, then its snapshot the same way: a crash leaves the old backup
+  (or none) or the complete new one. A failure after the rename leaves the new
+  copy next to an older snapshot or none, which open checks and ignores if it
+  does not fit.
+- **It never overwrites an open database.** The call holds the lock of
+  `dest` while it writes (and leaves `<dest>.lock` behind), so a destination
+  that is open, this database included, fails with `WouldBlock`.
+- A database that has stopped accepting writes can still be backed up.
+- The tests make every file operation of a backup fail in turn, with and
+  without an older backup in place, and take backups from a thread while
+  another commits and compacts: every copy is a state the database passed
+  through.
+
 ## The lock file
 
 Opening `shop.sdb` creates `shop.sdb.lock` next to it (empty; it is never
@@ -670,8 +707,8 @@ the data file itself is not locked, so a program that ignores the lock file and
 opens `shop.sdb` for writing is not stopped, and neither are a backup tool or
 an editor. Its writes can interleave with the database's and corrupt the log,
 which the checksums will report (open and `find` fail), but not prevent. Copy
-the data file only when the database is closed, or take the copy as a file
-that `verify_file` accepts. Deleting the lock file while the database is open
+the data file only when the database is closed, or use
+[`backup`](#online-backup) while it is open. Deleting the lock file while the database is open
 lets a second opener create a new one and succeed, so do not. The data file is
 not the locked file because Windows enforces a lock against every other
 handle, including the process's own, which would rule out a pool of read
@@ -742,7 +779,7 @@ The tests cover:
 - Concurrency: readers against a committing writer with and without compactions, no snapshot ever seeing half of a batch, scans held across compactions, a reader that completes while a writer is stopped inside its fsync, poisoned locks, and the replaced file staying readable.
 - Crash recovery, compaction output and failure points, and `verify` on clean and damaged files.
 - The recovery search bound: crafted files of 16 to 72 MiB (a valid frame header every 16 bytes, frames that claim the maximum size, frames nested inside one another, a header-shaped pattern at every offset), each opened and verified against a stated time that a quadratic search would miss by hours.
-- Fault injection: every file operation of a commit (insert, update, delete, batch), of an explicit sync, of a compaction, of a checkpoint and of a `delete_prefix` fails in turn, alone and in neighbouring pairs, with and without half of a write left behind, and the database has to be fully usable or stopped, never show a failed commit, and reopen to a state the call could have left; a failed automatic compaction does not fail its commit.
+- Fault injection: every file operation of a commit (insert, update, put, delete, batch), of an explicit sync, of a compaction, of a checkpoint, of a `delete_prefix` and of a backup fails in turn, alone and in neighbouring pairs, with and without half of a write left behind, and the database has to be fully usable or stopped, never show a failed commit, and reopen to a state the call could have left; a failed automatic compaction does not fail its commit.
 - The lock file, including a second process that tries to open a database this one holds and the other way round.
 - Index snapshots: the format is implemented a second time in the tests, from FORMAT.md, and the library's snapshot has to match it byte for byte; every bit flip and every truncation of a snapshot gives the database a full walk gives; stale, foreign, later, past-the-end and mid-frame snapshots are ignored; a crash at every point of writing one leaves the old snapshot or none; every bit of a log with a snapshot next to it is flipped; the model tests checkpoint, close, reopen with and without the snapshot and compare with a `BTreeMap` after every step.
 - Automatic compaction (bounded file size under a hot document, the floor and the share, no thrashing, readers during compaction) and `delete_prefix` / `delete_range` against the model.

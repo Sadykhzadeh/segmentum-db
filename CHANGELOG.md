@@ -9,6 +9,7 @@ The file format is unchanged: files written by 0.2.0 open, and are written, exac
 - `WriteBatch::put` and `Database::put`: an upsert, which stores a document under its `_id` whether or not the id exists, so that a caller does not have to read before every write. The id and size are checked as for an insert; a missing `_id` gets a new ObjectId. It is written as the same put operation as an insert or an update.
 - Reverse scans: `Scan` is a `DoubleEndedIterator`, so `.rev()` reads a prefix or range from the last id down, from the same snapshot. `Database::scan_prefix_last(prefix, n)` and `Database::range_last(bounds, n)` copy only the last `n` entries of a prefix or range, so "the newest `n` operations" costs time in proportion to `n` and not to the size of the prefix.
 - `Scan::ids_and_sizes` turns any scan into its ids, each with the size in bytes of its BSON document, without reading a document: the sizes come from the index. For counting and budgeting the space under a prefix.
+- `Database::backup(dest)`: a consistent copy of an open database, written without holding up readers or writers (the committed part of an append-only log never changes, so it is copied without a lock), with its own index snapshot so that the copy opens without replaying the log. Written to `<dest>.partial` and renamed into place; refuses a destination that is an open database, itself included. Works on a database that has stopped accepting writes.
 
 ## 0.2.0
 

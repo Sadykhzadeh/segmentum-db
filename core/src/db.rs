@@ -1062,6 +1062,116 @@ impl Database {
         self.write_snapshot()
     }
 
+    /// Writes a consistent copy of the database to `dest` while it stays open,
+    /// and returns the length of the copy in bytes. The copy is a database
+    /// file like any other: open it, or check it with
+    /// [`Database::verify_file`].
+    ///
+    /// The copy holds exactly what was committed at one moment, the moment the
+    /// call starts: a batch is in it whole or not at all, and commits that
+    /// finish meanwhile are not in it. Readers and writers are not held up:
+    /// the log is append-only, so the committed bytes of the file never change
+    /// and are copied without any lock, while commits go on appending behind
+    /// them and a compaction that replaces the file leaves this call reading
+    /// the old one. Only the index is copied under the shared lock readers
+    /// use, as for [`Database::checkpoint`], to write the copy's index snapshot.
+    /// A database that has stopped accepting writes (see
+    /// [`Database::stopped`]) can still be backed up.
+    ///
+    /// The side files are taken care of: the copy gets its own index snapshot,
+    /// `<dest>.index`, which describes the copy exactly, so that opening it
+    /// reads no frame. Do not copy the database's own `.index` (it may describe
+    /// a later state of the log, and is then ignored) or any other side file.
+    ///
+    /// The copy is written to `<dest>.partial`, synced and renamed over `dest`,
+    /// and then the snapshot the same way, so a crash or an error leaves the
+    /// old `dest` (or none) or the complete new copy, never a part of one; a
+    /// stray `.partial` may remain. A failure after the copy is in place
+    /// leaves it with the snapshot that was there before, or none, which open
+    /// checks against the copy like any snapshot and ignores if it does not
+    /// describe it: that costs time at open and nothing else. While it writes,
+    /// the call holds the lock of `dest` (its `.lock` file, which stays behind
+    /// as for any database), so it fails with `WouldBlock` if a database is
+    /// open at `dest`, this one included, instead of overwriting it.
+    ///
+    /// ```
+    /// use bson::doc;
+    /// use segmentum::{Database, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// # let path = dir.path().join("state.sdb");
+    /// # let backup_path = dir.path().join("state-backup.sdb");
+    /// let db = Database::open(&path)?;
+    /// db.insert(doc! { "_id": "repo/1", "name": "main" })?;
+    /// db.backup(&backup_path)?;
+    /// db.insert(doc! { "_id": "repo/2", "name": "later" })?; // not in the copy
+    ///
+    /// assert!(Database::verify_file(&backup_path)?.is_clean());
+    /// let copy = Database::open(&backup_path)?;
+    /// assert_eq!(copy.ids(), ["repo/1"]);
+    /// assert_eq!(copy.open_report().frames_replayed, 0); // from its snapshot
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn backup<P: AsRef<Path>>(&self, dest: P) -> Result<u64> {
+        let dest = dest.as_ref();
+        let _lock = acquire_lock(dest).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "the backup destination is a database that is open",
+                )
+            } else {
+                e
+            }
+        })?;
+        let (files, len, snapshot) = {
+            let state = self.read_state();
+            (
+                Arc::clone(&state.files),
+                state.len,
+                snapshot::encode(state.files.id, state.len, state.tail, &state.index),
+            )
+        };
+        let mut partial_name = dest.file_name().unwrap_or_default().to_os_string();
+        partial_name.push(".partial");
+        let partial = dest.with_file_name(partial_name);
+        let snapshot_temp = snapshot::temp_path_of(dest);
+        let result = (|| -> Result<u64> {
+            let file = self.io.open(
+                OpenOptions::new().create(true).write(true).truncate(true),
+                &partial,
+            )?;
+            let mut out = BufWriter::with_capacity(COMPACT_BUF, self.io.writer(&file));
+            let copied = std::io::copy(&mut At::new(files.reader(), 0).take(len), &mut out)?;
+            out.flush()?;
+            drop(out);
+            if copied != len {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
+            self.io.sync_all(&file)?;
+            drop(file);
+            self.io.rename(&partial, dest)?;
+
+            let file = self.io.open(
+                OpenOptions::new().create(true).write(true).truncate(true),
+                &snapshot_temp,
+            )?;
+            self.io.write_snapshot(&file, &snapshot)?;
+            self.io.sync_all(&file)?;
+            drop(file);
+            self.io.rename(&snapshot_temp, &snapshot::path_of(dest))?;
+            self.io.sync_dir(dest)?;
+            Ok(len)
+        })();
+        if result.is_err() {
+            let _ = remove_file(&partial);
+            let _ = remove_file(&snapshot_temp);
+        }
+        result
+    }
+
     /// Why the database no longer accepts writes, or `None` while it does.
     ///
     /// A database stops when an I/O failure leaves the end of the file in a

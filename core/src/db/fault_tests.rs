@@ -507,6 +507,121 @@ fn every_point_of_a_checkpoint() {
     }
 }
 
+/// Every point of a backup fails in turn, with and without an older backup at
+/// the destination. The database is never stopped or changed by it and goes on
+/// writing; what is left at the destination at each point (what a crash there
+/// would leave) is the old copy, or none, or the complete new one, never part
+/// of one, and opens to the state that copy holds, with or without its
+/// snapshot; and the next backup succeeds.
+#[test]
+fn every_point_of_a_backup() {
+    for with_old in [false, true] {
+        let base = base(true);
+        let setup = |db: &Database, dest: &Path| {
+            if with_old {
+                db.backup(dest).unwrap();
+            }
+            db.insert(doc! { "_id": "after-old-backup", "v": 1 })
+                .unwrap();
+        };
+        let opened_state = |dir: &Path| -> State {
+            let crash = tempdir().unwrap();
+            fs::copy(dir.join("copy.sdb"), crash.path().join("copy.sdb")).unwrap();
+            if dir.join("copy.sdb.index").exists() {
+                fs::copy(
+                    dir.join("copy.sdb.index"),
+                    crash.path().join("copy.sdb.index"),
+                )
+                .unwrap();
+            }
+            let walked = {
+                let walk = tempdir().unwrap();
+                fs::copy(dir.join("copy.sdb"), walk.path().join("copy.sdb")).unwrap();
+                let db = Database::open_with(
+                    walk.path().join("copy.sdb"),
+                    Options::new().full_walk(true),
+                )
+                .unwrap();
+                state_of(&db)
+            };
+            let db = Database::open(crash.path().join("copy.sdb")).unwrap();
+            assert_eq!(state_of(&db), walked);
+            walked
+        };
+
+        // The faultless run.
+        let (dir, _path, db) = base.fresh(true);
+        let dest = dir.path().join("copy.sdb");
+        setup(&db, &dest);
+        let old_state = with_old.then(|| opened_state(dir.path()));
+        let old_bytes = fs::read(&dest).ok();
+        db.io.reset();
+        db.backup(&dest).unwrap();
+        let n = db.io.seen();
+        let ok_log = db.io.log();
+        let new_bytes = fs::read(&dest).unwrap();
+        let new_state = state_of(&db);
+        assert_eq!(opened_state(dir.path()), new_state);
+        assert_ne!(old_state.as_ref(), Some(&new_state));
+        drop(db);
+
+        let mut runs = 0;
+        for (set, partial) in fault_plans(n) {
+            let what = format!("backup (old: {with_old}) fail {set:?} partial {partial}");
+            let (dir, path, db) = base.fresh(true);
+            let dest = dir.path().join("copy.sdb");
+            setup(&db, &dest);
+            let source_bytes = fs::read(&path).unwrap();
+            db.io.reset();
+            db.io.fail_at(&set, partial);
+            let result = db.backup(&dest);
+            db.io.stop_failing();
+            assert!(result.is_err(), "{what}: the failure was swallowed");
+            assert!(
+                db.stopped().is_none(),
+                "{what}: a backup stopped the database"
+            );
+            assert_eq!(fs::read(&path).unwrap(), source_bytes, "{what}");
+            assert_eq!(state_of(&db), new_state, "{what}");
+
+            if dest.exists() {
+                let bytes = fs::read(&dest).unwrap();
+                if bytes == new_bytes {
+                    assert_eq!(opened_state(dir.path()), new_state, "{what}");
+                } else {
+                    assert_eq!(Some(&bytes), old_bytes.as_ref(), "{what}: a partial copy");
+                    assert_eq!(Some(opened_state(dir.path())), old_state, "{what}");
+                }
+            } else {
+                assert!(!with_old, "{what}: the old backup disappeared");
+            }
+
+            db.insert(doc! { "_id": "still-writes" }).unwrap();
+            db.backup(&dest).unwrap();
+            assert_eq!(opened_state(dir.path()), state_of(&db), "{what}");
+            runs += 1;
+        }
+        println!("backup (old: {with_old}): {n} points {ok_log:?}, {runs} fault runs");
+    }
+}
+
+/// A database that stopped accepting writes can still be backed up, and the
+/// copy holds everything that was committed.
+#[test]
+fn a_stopped_database_can_be_backed_up() {
+    let base = base(true);
+    let (dir, _path, db) = base.fresh(true);
+    db.io.reset();
+    db.io.fail_at(&[1], false); // the fsync of the next commit
+    assert!(db.insert(doc! { "_id": "lost" }).is_err());
+    db.io.stop_failing();
+    assert!(db.stopped().is_some());
+    let dest = dir.path().join("copy.sdb");
+    db.backup(&dest).unwrap();
+    let copy = Database::open(&dest).unwrap();
+    assert_eq!(state_of(&copy), base.state);
+}
+
 /// While a snapshot is being written (after the index has been copied), readers
 /// and writers are not held up: no lock is held.
 #[test]
