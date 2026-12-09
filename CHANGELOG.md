@@ -19,6 +19,8 @@ The file format is unchanged: files written by 0.2.0 open, and are written, exac
 
 ### Performance
 
+- Durable commits no longer grow the file one frame at a time. The writer extends the file with zeros a step ahead of the log (an eighth of it, 64 KiB to 16 MiB) and a commit overwrites them, so its fsync has only data to flush. A durable single-document commit went from about 6 ms to under 1 ms on ext4 under WSL2. `close` and drop cut the zeros off; after a crash open cuts them like any zero-filled tail, without a sidecar. The file format is unchanged.
+
 - A scan reads documents that lie close together in the file with one read of up to 64 KiB instead of one read each, in both directions. Documents written in key order, as a journal is, come back about twice as fast (100,000 documents in a database of a million: 82 ms before, 38 ms now, Linux, warm cache, `bench --scans`). Documents spread over the file are still read one at a time; damage still fails only the document it is in.
 - A scan, `ids()` and `ids_with_prefix` copy the ids they take under the read lock into one buffer instead of allocating each one, so the lock is held for less time, and a scan allocates an id only when it returns it. `scan_prefix(..).rev().take(30)` over 100,000 ids went from 22 ms to 3 ms (`scan_prefix_last` remains the cheap way: 0.01 ms), and opening a scan of a million ids from 165 ms to 116 ms.
 

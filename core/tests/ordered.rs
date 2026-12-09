@@ -305,7 +305,7 @@ fn a_damaged_document_is_an_error_item_and_the_scan_goes_on() {
     let path = dir.path().join("db.sdb");
     let db = Database::open(&path).unwrap();
     db.insert(doc! { "_id": "a", "v": 1 }).unwrap();
-    let second_frame = std::fs::metadata(&path).unwrap().len();
+    let second_frame = db.info().unwrap().file_size_bytes;
     db.insert(doc! { "_id": "b", "v": 2 }).unwrap();
     db.insert(doc! { "_id": "c", "v": 3 }).unwrap();
 

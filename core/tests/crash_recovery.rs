@@ -23,7 +23,7 @@ fn build_log(path: &Path) -> Vec<(u64, State)> {
     let mut db = Database::open(path).unwrap();
     let mut points = vec![(0u64, State::new())];
     let mut mark = |db: &mut Database| {
-        let len = fs::metadata(path).unwrap().len();
+        let len = db.info().unwrap().file_size_bytes;
         points.push((len, state_of(db)));
     };
 

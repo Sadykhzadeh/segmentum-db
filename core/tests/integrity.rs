@@ -44,7 +44,7 @@ fn record(
     let mut ends = vec![HEADER_SIZE as u64];
     let mut states = vec![State::new()];
     let mut mark = |db: &mut Database| {
-        ends.push(fs::metadata(&path).unwrap().len());
+        ends.push(db.info().unwrap().file_size_bytes);
         states.push(state_of(db));
     };
     commits(&mut db, &mut mark);

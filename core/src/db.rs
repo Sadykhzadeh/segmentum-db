@@ -446,6 +446,9 @@ struct Writer {
     files: Arc<Files>,
     /// Where the next frame goes: the end of the last durable frame.
     end: u64,
+    /// How far the file has been extended with zeros, at least `end`: see
+    /// [`Database::preallocate`].
+    allocated: u64,
 }
 
 /// What readers look at, behind the read-state lock.
@@ -638,6 +641,13 @@ pub const DEFAULT_CHECKPOINT_EVERY_BYTES: u64 = 16 * 1024 * 1024;
 /// faster than writing and syncing a snapshot now. [`Database::close`] and
 /// [`Database::checkpoint`] write one whatever the size.
 const DROP_SNAPSHOT_MIN_BYTES: u64 = 64 * 1024;
+
+/// How far ahead of the log a durable writer extends the file with zeros: an
+/// eighth of the log, between 64 KiB and 16 MiB. A small database stays small,
+/// and a commit that has to extend the file comes once per that many bytes.
+fn preallocation_step(end: u64) -> u64 {
+    (end / 8).clamp(64 << 10, 16 << 20)
+}
 
 /// Settings for [`Database::open_with`]. More can be added later; build one
 /// with [`Options::new`] and the methods below.
@@ -840,6 +850,7 @@ impl Database {
             writer: Mutex::new(Writer {
                 files: Arc::clone(&files),
                 end: len,
+                allocated: len,
             }),
             state: RwLock::new(State::new(index, files, len, tail)),
             recovery,
@@ -1068,6 +1079,7 @@ impl Database {
     pub fn close(self) -> Result<()> {
         self.closed.store(true, Ordering::Relaxed);
         self.check_writable()?;
+        self.trim_preallocation();
         let _guard = self
             .checkpoint_lock
             .lock()
@@ -1301,6 +1313,13 @@ impl Database {
     /// say, may have been cleared).
     fn append(&self, writer: &mut Writer, frame: &[u8]) -> Result<u64> {
         let start = writer.end;
+        let sync = self.sync_on_write.load(Ordering::Relaxed);
+        if sync {
+            Self::preallocate(writer, start + frame.len() as u64);
+        }
+        // A failed frame is cut back to `start`, zeros and all: until the frame
+        // is durable, nothing past `start` counts as written.
+        let allocated = std::mem::replace(&mut writer.allocated, start);
         let mut cut = CutBack {
             io: &self.io,
             file: &writer.files.write,
@@ -1311,15 +1330,51 @@ impl Database {
         self.io.write_all_at(&writer.files.write, frame, start)?;
         #[cfg(test)]
         self.run_before_sync_hook();
-        if self.sync_on_write.load(Ordering::Relaxed)
-            && let Err(e) = self.io.sync_data(&writer.files.write)
-        {
+        if sync && let Err(e) = self.io.sync_data(&writer.files.write) {
             self.stop(format!("fsync failed: {e}"));
             return Err(e.into());
         }
         cut.armed = false;
         writer.end = start + frame.len() as u64;
+        writer.allocated = allocated.max(writer.end);
         Ok(start)
+    }
+
+    /// Makes sure the file is written, with zeros, up to at least `need`, a
+    /// step ahead of it. A frame then overwrites bytes that already exist, and
+    /// its fsync has the data to flush and not also the file's new size and
+    /// blocks: on ext4 that is the difference between about 1 ms and 6 ms a
+    /// commit. The extension is a plain write of zeros (not `set_len` or
+    /// `fallocate`, which leave blocks the first real write must still
+    /// convert) and is synced with the frame that needed it.
+    ///
+    /// It is best effort: if it fails (a full disk, say), the frame is
+    /// written as it would have been without it. Zeros past the end of the
+    /// log are what a torn tail of zeros is: open cuts them off, and
+    /// [`Database::close`] and dropping the database cut them first. A failed
+    /// frame is cut back with the zeros after it.
+    fn preallocate(writer: &mut Writer, need: u64) {
+        if need <= writer.allocated {
+            return;
+        }
+        let from = writer.allocated.max(writer.end);
+        let to = need + preallocation_step(writer.end);
+        let zeros = vec![0u8; (to - from) as usize];
+        if write_all_at(&writer.files.write, &zeros, from).is_ok() {
+            writer.allocated = to;
+        }
+    }
+
+    /// Cuts the zeros that [`Database::preallocate`] wrote past the end of
+    /// the log, so that a closed database file ends where its log ends.
+    fn trim_preallocation(&self) {
+        let mut writer = self.lock_writer();
+        if writer.allocated > writer.end
+            && self.stopped.get().is_none()
+            && writer.files.write.set_len(writer.end).is_ok()
+        {
+            writer.allocated = writer.end;
+        }
     }
 
     #[cfg(test)]
@@ -1968,6 +2023,7 @@ impl Database {
         drop(old_state);
         writer.files = new_files;
         writer.end = new_len;
+        writer.allocated = new_len;
         // A snapshot of the old file describes offsets that no longer exist.
         self.snapshot_covered.store(0, Ordering::Relaxed);
         // The rename has to survive a crash too. If this fails the swap has
@@ -2169,6 +2225,7 @@ impl Drop for Database {
         if self.closed.load(Ordering::Relaxed) || self.stopped.get().is_some() {
             return;
         }
+        self.trim_preallocation();
         let len = self.read_state().len;
         if len.saturating_sub(self.snapshot_covered.load(Ordering::Relaxed))
             < DROP_SNAPSHOT_MIN_BYTES

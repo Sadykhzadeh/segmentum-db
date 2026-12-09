@@ -130,7 +130,8 @@ fn a_panic_inside_a_commit_leaves_no_frame_and_later_calls_still_work() {
     let path = dir.path().join("db.sdb");
     let db = Database::open(&path).unwrap();
     db.insert(doc! { "_id": "kept", "v": 1 }).unwrap();
-    let len = std::fs::metadata(&path).unwrap().len();
+    // The end of the log; the file is longer while zeros are preallocated.
+    let len = db.read_state().len;
 
     // Panic after the frame is written and before it is synced, with the
     // writer mutex held.
@@ -274,6 +275,9 @@ fn the_replaced_file_stays_readable_through_a_handle_taken_before_compaction() {
         )
     };
     let expected = db.find("a").unwrap().unwrap();
+    // The log ends at `old_len`; the file can be longer, by preallocated zeros.
+    let old_file_len = old_files.write.metadata().unwrap().len();
+    assert!(old_file_len >= old_len);
 
     db.compact().unwrap();
 
@@ -282,7 +286,7 @@ fn the_replaced_file_stays_readable_through_a_handle_taken_before_compaction() {
     assert!(new_len < old_len);
     assert!(!Arc::ptr_eq(&old_files, &db.read_state().files));
     // ...the old handle still reads the old file, the old bytes in full...
-    assert_eq!(old_files.write.metadata().unwrap().len(), old_len);
+    assert_eq!(old_files.write.metadata().unwrap().len(), old_file_len);
     assert_eq!(
         read_document(old_files.reader(), "a", old_entry).unwrap(),
         expected
@@ -294,7 +298,7 @@ fn the_replaced_file_stays_readable_through_a_handle_taken_before_compaction() {
     );
     // ...and new writes go to the new file only.
     db.insert(doc! { "_id": "c" }).unwrap();
-    assert_eq!(old_files.write.metadata().unwrap().len(), old_len);
+    assert_eq!(old_files.write.metadata().unwrap().len(), old_file_len);
     assert!(std::fs::metadata(&path).unwrap().len() > new_len);
 
     // The database stays locked.
@@ -304,7 +308,7 @@ fn the_replaced_file_stays_readable_through_a_handle_taken_before_compaction() {
     // not change with the data file): the path can be opened again once the
     // last of them is gone.
     assert!(Database::open(&path).is_err());
-    assert_eq!(old_files.write.metadata().unwrap().len(), old_len);
+    assert_eq!(old_files.write.metadata().unwrap().len(), old_file_len);
     drop(old_files);
     let reopened = Database::open(&path).unwrap();
     assert_eq!(reopened.count(), 3);

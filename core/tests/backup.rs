@@ -27,8 +27,11 @@ fn a_backup_is_the_committed_state_and_opens_from_its_own_snapshot() {
     let state = state_of(&mut db);
 
     let len = db.backup(&copy).unwrap();
-    assert_eq!(len, fs::metadata(&path).unwrap().len());
-    assert_eq!(fs::read(&copy).unwrap(), fs::read(&path).unwrap());
+    // The copy is the log; the live file may go on with preallocated zeros.
+    assert_eq!(len, db.info().unwrap().file_size_bytes);
+    let live = fs::read(&path).unwrap();
+    assert_eq!(fs::read(&copy).unwrap(), live[..len as usize]);
+    assert!(live[len as usize..].iter().all(|&b| b == 0));
     assert!(!dir.path().join("copy.sdb.partial").exists());
     assert!(!dir.path().join("copy.sdb.index.tmp").exists());
 

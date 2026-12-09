@@ -17,7 +17,7 @@ fn build(dir: &Path) -> (PathBuf, Vec<u64>) {
     let path = dir.join("db.sdb");
     let db = Database::open(&path).unwrap();
     let mut ends = vec![HEADER_SIZE as u64];
-    let mut mark = || ends.push(fs::metadata(&path).unwrap().len());
+    let mut mark = || ends.push(db.info().unwrap().file_size_bytes);
 
     db.insert(doc! { "_id": "a", "v": 1 }).unwrap();
     mark();

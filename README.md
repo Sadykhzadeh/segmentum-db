@@ -304,6 +304,16 @@ What is guaranteed:
   fails the open fails and the file is not touched. `Database::recovery()`
   returns what happened: the offset, the number of bytes, whether they were all
   zero and the sidecar's path.
+- **The file runs ahead of the log, in zeros, while it is open.** A durable
+  writer extends the file with zeros a step ahead of the log (an eighth of
+  it, between 64 KiB and 16 MiB), so that a commit overwrites bytes that are
+  already there and its fsync flushes the data only, not also a new file size
+  and new blocks: on ext4 under WSL2 a durable single-document commit went
+  from about 6 ms to under 1 ms. `close` and dropping the database cut the
+  zeros off again. After a crash they are a zero-filled tail like any other:
+  open cuts them, writes no sidecar, and `Database::recovery()` says so
+  (`all_zero`). The log's own length is `Database::info().file_size_bytes`,
+  and a backup copies the log only.
 - **Damage in the middle is reported, not dropped.** If a valid frame follows
   a bad one, a crash cannot be the cause. Open fails with a `CorruptedData`
   error that names the offset and leaves the file alone.
