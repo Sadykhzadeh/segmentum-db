@@ -76,8 +76,8 @@ mod snapshot;
 
 pub use batch::WriteBatch;
 pub use db::{
-    CompactionPolicy, DEFAULT_CHECKPOINT_EVERY_BYTES, Database, DbInfo, OpenReport, Options,
-    ProblemKind, Recovery, Scan, SnapshotStatus, VerifyProblem, VerifyReport,
+    Changed, CompactionPolicy, DEFAULT_CHECKPOINT_EVERY_BYTES, Database, DbInfo, OpenReport,
+    Options, ProblemKind, Recovery, Scan, SnapshotStatus, VerifyProblem, VerifyReport,
 };
 pub use error::{DbError, Result};
 pub use format::{

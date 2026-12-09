@@ -11,6 +11,8 @@ The file format is unchanged: files written by 0.2.0 open, and are written, exac
 - `Scan::ids_and_sizes` turns any scan into its ids, each with the size in bytes of its BSON document, without reading a document: the sizes come from the index. For counting and budgeting the space under a prefix.
 - `Database::backup(dest)`: a consistent copy of an open database, written without holding up readers or writers (the committed part of an append-only log never changes, so it is copied without a lock), with its own index snapshot so that the copy opens without replaying the log. Written to `<dest>.partial` and renamed into place; refuses a destination that is an open database, itself included. Works on a database that has stopped accepting writes.
 
+- `Database::subscribe()`: a change feed. The receiver gets, for each commit, the ids it changed (`Changed::Put` / `Changed::Deleted`), after the commit is durable and visible and in commit order; failed commits and compactions send nothing.
+
 ### Command line
 
 - `put <JSON>` stores a document under its `_id` whether or not it exists, and `backup <path>` writes a consistent copy of the database with its own index snapshot.

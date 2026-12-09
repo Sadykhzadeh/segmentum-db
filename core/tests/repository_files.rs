@@ -25,7 +25,7 @@ fn the_programs_in_the_readme_are_the_example_files() {
     };
     let readme = normalize(&readme);
 
-    for name in ["quickstart", "batch_usage", "scan_usage"] {
+    for name in ["quickstart", "batch_usage", "scan_usage", "feed_usage"] {
         let path = manifest.join("examples").join(format!("{name}.rs"));
         let source = normalize(&fs::read_to_string(&path).unwrap());
         assert!(

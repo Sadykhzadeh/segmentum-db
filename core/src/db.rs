@@ -5,7 +5,7 @@ use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{
-    Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc,
 };
 
 use bson::Document;
@@ -299,6 +299,16 @@ impl VerifyReport {
 }
 
 /// An index change that is applied once its frame is on disk.
+/// One change of a commit, as the change feed reports it: see
+/// [`Database::subscribe`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Changed {
+    /// A document was stored under this id (an insert, an update or a put).
+    Put(String),
+    /// The document with this id was deleted.
+    Deleted(String),
+}
+
 struct Change {
     key: String,
     /// Offset from the frame start and document size of a put; `None` for a delete.
@@ -579,6 +589,10 @@ pub struct Database {
     compacted_len: AtomicU64,
     /// Most deletions in one frame of `delete_prefix` / `delete_range`.
     delete_chunk: AtomicUsize,
+    /// The receivers of the change feed; `feed_open` is true while there is
+    /// at least one, so that a commit without subscribers takes no lock.
+    feed: Mutex<Vec<mpsc::Sender<Vec<Changed>>>>,
+    feed_open: AtomicBool,
 }
 
 /// Most deletions that `delete_prefix` and `delete_range` put in one frame. A
@@ -843,6 +857,8 @@ impl Database {
             compaction_running: AtomicBool::new(false),
             compacted_len: AtomicU64::new(0),
             delete_chunk: AtomicUsize::new(DELETE_CHUNK_OPS),
+            feed: Mutex::new(Vec::new()),
+            feed_open: AtomicBool::new(false),
         })
     }
 
@@ -1443,6 +1459,16 @@ impl Database {
         let anchor = u32::from_le_bytes(frame[frame.len() - 4..].try_into().unwrap());
         let start = self.append(writer, &frame).map_err(CommitError::Write)?;
 
+        let event: Option<Vec<Changed>> = self.feed_open.load(Ordering::Acquire).then(|| {
+            changes
+                .iter()
+                .map(|change| match change.put {
+                    Some(_) => Changed::Put(change.key.clone()),
+                    None => Changed::Deleted(change.key.clone()),
+                })
+                .collect()
+        });
+
         // The frame is durable; make it visible, all of it at once.
         let mut state = self.write_state();
         for change in changes {
@@ -1462,7 +1488,65 @@ impl Database {
             frame_start: start,
             anchor,
         };
+        drop(state);
+        // Still under the writer mutex, so subscribers get commits in the
+        // order in which they were made.
+        if let Some(event) = event {
+            self.publish(event);
+        }
         Ok(())
+    }
+
+    /// Sends one commit's changes to every subscriber, and forgets those
+    /// whose receiver is gone.
+    fn publish(&self, event: Vec<Changed>) {
+        let mut feed = self.feed.lock().unwrap_or_else(PoisonError::into_inner);
+        feed.retain(|tx| tx.send(event.clone()).is_ok());
+        if feed.is_empty() {
+            self.feed_open.store(false, Ordering::Release);
+        }
+    }
+
+    /// Subscribes to the change feed: the receiver gets, for every commit
+    /// from now on, the ids it changed, in the order of the commit's
+    /// operations. A commit is sent after it is durable (written, if
+    /// [`Database::set_sync_on_write`] is off) and visible, so a `find` made
+    /// on receiving it sees the change; commits arrive in the order in which
+    /// they were made. Batches, single writes, `delete_prefix` and
+    /// `delete_range` (one message per frame) are all reported; a commit that
+    /// fails is not, and neither is a compaction, which changes no document.
+    ///
+    /// The channel is unbounded and a commit never waits for a subscriber,
+    /// so a receiver that is not read keeps every message in memory. Drop it
+    /// to unsubscribe. Messages carry ids, not documents: read the documents
+    /// that are still needed with `find`.
+    ///
+    /// ```
+    /// use bson::doc;
+    /// use segmentum::{Changed, Database, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// let db = Database::open(dir.path().join("feed.sdb"))?;
+    /// let feed = db.subscribe();
+    /// db.insert(doc! { "_id": "a" })?;
+    /// db.delete("a")?;
+    /// assert_eq!(feed.recv().unwrap(), [Changed::Put("a".into())]);
+    /// assert_eq!(feed.recv().unwrap(), [Changed::Deleted("a".into())]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn subscribe(&self) -> mpsc::Receiver<Vec<Changed>> {
+        let (tx, rx) = mpsc::channel();
+        // The writer mutex orders this against commits: one that is applying
+        // its changes either sees the new subscriber or has already sent.
+        let _writer = self.lock_writer();
+        self.feed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(tx);
+        self.feed_open.store(true, Ordering::Release);
+        rx
     }
 
     /// Commits a batch of inserts, updates, puts and deletes as one frame:

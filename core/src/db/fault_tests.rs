@@ -176,8 +176,13 @@ fn walk_commit(name: &str, op: impl Fn(&Database) -> Result<()>) {
         // The run without faults: how many points there are, and what the
         // state is afterwards.
         let (_dir, _path, db) = base.fresh(sync);
+        let feed = db.subscribe();
         db.io.reset();
         op(&db).unwrap();
+        assert!(
+            feed.try_recv().is_ok(),
+            "{name}: the commit was not reported"
+        );
         let n = db.io.seen();
         let ok_log = db.io.log();
         let after = state_of(&db);
@@ -190,12 +195,18 @@ fn walk_commit(name: &str, op: impl Fn(&Database) -> Result<()>) {
             let what = format!("{name} (sync {sync}) fail {set:?} partial {partial}");
             let (dir, path, db) = base.fresh(sync);
             let len_before = fs::metadata(&path).unwrap().len();
+            let feed = db.subscribe();
             db.io.reset();
             db.io.fail_at(&set, partial);
             let result = op(&db);
             db.io.stop_failing();
             let log = db.io.log();
             assert!(result.is_err(), "{what}: the failure was swallowed");
+            // A failed commit is never reported to the change feed.
+            assert!(
+                feed.try_recv().is_err(),
+                "{what}: a failed commit was reported"
+            );
 
             // The database stops iff an fsync failed, or a cut-back did.
             let failed = names_at(&log, &set);

@@ -691,6 +691,32 @@ db.backup("backups/state-2026-11-29.sdb")?;
   another commits and compacts: every copy is a state the database passed
   through.
 
+## Change feed
+
+`Database::subscribe()` returns a channel that receives, for every commit from then on, the ids it changed: `Changed::Put(id)` for an insert, update or put and `Changed::Deleted(id)` for a delete, in the order of the commit's operations.
+
+```rust
+use bson::doc;
+use segmentum::{Changed, Database, Result};
+
+fn main() -> Result<()> {
+    let db = Database::open("feed.sdb")?;
+    let feed = db.subscribe();
+    db.insert(doc! { "_id": "task/1", "state": "open" })?;
+    for change in feed.recv().unwrap() {
+        if let Changed::Put(id) = change {
+            let _doc = db.find(&id)?; // already visible
+        }
+    }
+    Ok(())
+}
+```
+
+- **When.** A commit is sent after it is durable (written, with `set_sync_on_write(false)`) and visible, so a `find` made on receiving it sees the change. Commits arrive in the order in which they were made, from every thread.
+- **What.** Single writes, batches (one message for the whole batch), and `delete_prefix` / `delete_range` (one message per frame of at most 1,000 deletions). A commit that fails sends nothing; the fault-injection tests check that at every file operation of every kind of commit. Compaction changes no document and sends nothing.
+- **Cost.** A commit with no subscriber pays one atomic load. The channel is unbounded and a commit never waits for a subscriber, so a receiver that is never read keeps every message; drop it to unsubscribe. Messages carry ids only: read the documents you need with `find`.
+- **Scope.** The feed covers this `Database` value from the moment of `subscribe`, not commits made before, and not a restart: after a crash, compare what you saw with the database rather than replaying the feed.
+
 ## The lock file
 
 Opening `shop.sdb` creates `shop.sdb.lock` next to it (empty; it is never
