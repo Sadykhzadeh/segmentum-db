@@ -310,7 +310,9 @@ What is guaranteed:
   it, between 64 KiB and 16 MiB), so that a commit overwrites bytes that are
   already there and its fsync flushes the data only, not also a new file size
   and new blocks: on ext4 under WSL2 a durable single-document commit went
-  from about 6 ms to under 1 ms. `close` and dropping the database cut the
+  from about 6 ms to under 1 ms. A frame at least as large as a step is
+  written without it, since its fsync is bound by its bytes. `close` and
+  dropping the database cut the
   zeros off again. After a crash they are a zero-filled tail like any other:
   open cuts them, writes no sidecar, and `Database::recovery()` says so
   (`all_zero`). The log's own length is `Database::info().file_size_bytes`,

@@ -1314,7 +1314,9 @@ impl Database {
     fn append(&self, writer: &mut Writer, frame: &[u8]) -> Result<u64> {
         let start = writer.end;
         let sync = self.sync_on_write.load(Ordering::Relaxed);
-        if sync {
+        // A frame as large as a step is bound by its bytes, not by the
+        // metadata of its fsync, and is written as it is.
+        if sync && (frame.len() as u64) < preallocation_step(start) {
             Self::preallocate(writer, start + frame.len() as u64);
         }
         // A failed frame is cut back to `start`, zeros and all: until the frame
@@ -1357,7 +1359,8 @@ impl Database {
         if need <= writer.allocated {
             return;
         }
-        let from = writer.allocated.max(writer.end);
+        // Zeros only past the frame, which writes its own bytes.
+        let from = writer.allocated.max(need);
         let to = need + preallocation_step(writer.end);
         let zeros = vec![0u8; (to - from) as usize];
         if write_all_at(&writer.files.write, &zeros, from).is_ok() {

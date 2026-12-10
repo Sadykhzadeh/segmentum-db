@@ -1166,8 +1166,8 @@ fn main() {
         match arg.as_str() {
             "--quick" => bench.quick = true,
             "--recovery" => bench.recovery = true,
-            "--keys" | "--concurrent" | "--scans" | "--snapshots" | "--compaction"
-            | "--starvation" => bench.only = Some(arg.clone()),
+            "--commits" | "--keys" | "--concurrent" | "--scans" | "--snapshots"
+            | "--compaction" | "--starvation" => bench.only = Some(arg.clone()),
             "--runs" => bench.runs = it.next().and_then(|v| v.parse().ok()).expect("--runs N"),
             "--dir" => bench.dir = Some(PathBuf::from(it.next().expect("--dir PATH"))),
             other => panic!("unknown argument {other}"),
@@ -1179,6 +1179,11 @@ fn main() {
         bench.runs
     );
     match bench.only.as_deref() {
+        Some("--commits") => {
+            bench.single_inserts();
+            println!();
+            return bench.commit_granularity();
+        }
         Some("--keys") => return bench.keys(),
         Some("--concurrent") => return bench.concurrent_reads(),
         Some("--scans") => return bench.scans(),
