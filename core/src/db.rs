@@ -2795,12 +2795,10 @@ fn write_compacted(
         compact_path,
     )?;
 
-    // Copy live records in file order so the source is read sequentially.
-    let mut live: Vec<(&String, &IndexEntry)> = state.index.iter().collect();
-    live.sort_unstable_by_key(|(_, entry)| entry.offset);
-
-    let mut src = BufReader::with_capacity(COMPACT_BUF, At::new(state.files.reader(), 0));
-    let mut src_pos = 0u64;
+    // Copy live records in key order, so that in the new file the documents
+    // of a prefix or a range lie next to each other and a scan reads them
+    // many to a call. The source is read with a positional read per record.
+    let src = state.files.reader();
     let mut out = BufWriter::with_capacity(COMPACT_BUF, io.writer(&new_file));
     // A compacted file is a different file: every offset has moved. It gets
     // its own id, never the old one.
@@ -2820,13 +2818,11 @@ fn write_compacted(
     let mut frame = FrameBuilder::new();
     // Documents of the frame being built: key, offset in the frame, size.
     let mut pending: Vec<(&String, usize, u32)> = Vec::new();
-    for (id, entry) in live {
+    for (id, entry) in &state.index {
         let op_len = put_op_len(id.len(), entry.size as usize);
         io.check("compaction read")?;
-        src.seek_relative(entry.offset as i64 - src_pos as i64)?;
         op.resize(op_len, 0);
-        src.read_exact(&mut op)?;
-        src_pos = entry.offset + op_len as u64;
+        read_exact_at(src, &mut op, entry.offset)?;
         // Never copy a record that does not verify: re-framing it would
         // give damaged data a fresh, valid checksum.
         check_put_op(&op, id, entry.size as usize).map_err(|reason| {
@@ -2866,7 +2862,6 @@ fn write_compacted(
     }
     out.flush()?;
     drop(out);
-    drop(src);
 
     // The new file's contents must be on disk before the rename makes it
     // the database.
