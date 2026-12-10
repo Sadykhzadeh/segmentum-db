@@ -1,35 +1,5 @@
 # Changelog
 
-## Unreleased
-
-The file format is unchanged: files written by 0.2.0 open, and are written, exactly as before.
-
-### API
-
-- `WriteBatch::put` and `Database::put`: an upsert, which stores a document under its `_id` whether or not the id exists, so that a caller does not have to read before every write. The id and size are checked as for an insert; a missing `_id` gets a new ObjectId. It is written as the same put operation as an insert or an update.
-- Reverse scans: `Scan` is a `DoubleEndedIterator`, so `.rev()` reads a prefix or range from the last id down, from the same snapshot. `Database::scan_prefix_last(prefix, n)` and `Database::range_last(bounds, n)` copy only the last `n` entries of a prefix or range, so "the newest `n` operations" costs time in proportion to `n` and not to the size of the prefix.
-- `Scan::ids_and_sizes` turns any scan into its ids, each with the size in bytes of its BSON document, without reading a document: the sizes come from the index. For counting and budgeting the space under a prefix.
-- `Database::backup(dest)`: a consistent copy of an open database, written without holding up readers or writers (the committed part of an append-only log never changes, so it is copied without a lock), with its own index snapshot so that the copy opens without replaying the log. Written to `<dest>.partial` and renamed into place; refuses a destination that is an open database, itself included. Works on a database that has stopped accepting writes.
-
-- `Database::subscribe()`: a change feed. The receiver gets, for each commit, the ids it changed (`Changed::Put` / `Changed::Deleted`), after the commit is durable and visible and in commit order; failed commits and compactions send nothing.
-
-### Comparison
-
-- `compare/` runs the same workloads on Segmentum and on SQLite and prints a table; the README now has the measured comparison in place of its placeholder. It is a separate workspace, so the library does not depend on SQLite.
-
-### Command line
-
-- `put <JSON>` stores a document under its `_id` whether or not it exists, and `backup <path>` writes a consistent copy of the database with its own index snapshot.
-
-### Performance
-
-- A large index snapshot (64Ki entries and up) is decoded on several threads, with the same checks and, for a damaged snapshot, the same reason as before, and its entries go into the tree without being copied again. Opening a million keys from a snapshot went from about 60 ms to 33 ms with 12-byte keys and from 64 ms to 41 ms with 46-byte keys; 100,000 keys from 4.9 ms to 3.3 ms (WSL2, warm cache, `bench --snapshots`).
-- Compaction writes the live documents in key order instead of file order, so a compacted file has the documents of each prefix next to each other and scans read them many to a call. A 100,000-document prefix of a million documents written in random order: about 65 ms to scan after a compaction before, 31 ms now; the compaction itself 1.8 s before, 1.2 s now (WSL2, warm cache). With a cold cache the old file is read at random rather than front to back.
-- Durable commits no longer grow the file one frame at a time. The writer extends the file with zeros a step ahead of the log (an eighth of it, 64 KiB to 16 MiB) and a commit overwrites them, so its fsync has only data to flush. A durable single-document commit went from about 6 ms to under 1 ms on ext4 under WSL2. A frame at least as large as a step is written without preallocation. `bench --commits` runs only the commit measurements. `close` and drop cut the zeros off; after a crash open cuts them like any zero-filled tail, without a sidecar. The file format is unchanged.
-
-- A scan reads documents that lie close together in the file with one read of up to 64 KiB instead of one read each, in both directions. Documents written in key order, as a journal is, come back about twice as fast (100,000 documents in a database of a million: 82 ms before, 38 ms now, Linux, warm cache, `bench --scans`). Documents spread over the file are still read one at a time; damage still fails only the document it is in.
-- A scan, `ids()` and `ids_with_prefix` copy the ids they take under the read lock into one buffer instead of allocating each one, so the lock is held for less time, and a scan allocates an id only when it returns it. `scan_prefix(..).rev().take(30)` over 100,000 ids went from 22 ms to 3 ms (`scan_prefix_last` remains the cheap way: 0.01 ms), and opening a scan of a million ids from 165 ms to 116 ms.
-
 ## 0.2.0
 
 The first public release of Segmentum, an embeddable document database for Rust: BSON documents under string ids in one append-only file, with checksummed atomic commits, an ordered index and prefix scans, and a `Database` that many threads share.
@@ -57,6 +27,14 @@ Minimum supported Rust versions, measured: 1.91 for the library (`segmentum`) an
 - `Database::delete_prefix` and `Database::delete_range` remove every key in a prefix or range in frames of at most 1,000 deletions, for trimming a journal.
 - `Database::database_id()`, `Database::stopped()`, `Database::info()` (with the format version) and the `DbError` variants `NotADatabase`, `UnsupportedVersion`, `UnsupportedFeatures`, `BatchOperation`, `BatchTooLarge`, `BatchTooManyOperations` and `WriteStopped`.
 - Every public item is documented, and the documentation is built with warnings denied.
+- `WriteBatch::put` and `Database::put`: an upsert, which stores a document under its `_id` whether or not the id exists, so that a caller does not have to read before every write. The id and size are checked as for an insert; a missing `_id` gets a new ObjectId. It is written as the same put operation as an insert or an update.
+- Reverse scans: `Scan` is a `DoubleEndedIterator`, so `.rev()` reads a prefix or range from the last id down, from the same snapshot. `Database::scan_prefix_last(prefix, n)` and `Database::range_last(bounds, n)` copy only the last `n` entries of a prefix or range, so "the newest `n` operations" costs time in proportion to `n` and not to the size of the prefix.
+- `Scan::ids_and_sizes` turns any scan into its ids, each with the size in bytes of its BSON document, without reading a document: the sizes come from the index. For counting and budgeting the space under a prefix.
+- `Database::backup(dest)`: a consistent copy of an open database, written without holding up readers or writers (the committed part of an append-only log never changes, so it is copied without a lock), with its own index snapshot so that the copy opens without replaying the log. Written to `<dest>.partial` and renamed into place; refuses a destination that is an open database, itself included. Works on a database that has stopped accepting writes.
+- `Database::subscribe()`: a change feed. The receiver gets, for each commit, the ids it changed (`Changed::Put` / `Changed::Deleted`), after the commit is durable and visible and in commit order; failed commits and compactions send nothing.
+- `WriteBatch::remove`: a delete that does not mind a missing id. It writes a delete if the id is there and nothing if it is not, so a caller that wants an id gone does not have to read first. `WriteBatch::delete` still rejects the batch for a missing id.
+- The crate re-exports `bson` (`segmentum::bson`), the version it is built against, so that a caller can name `Document` and use `doc!` without keeping a dependency of its own in step.
+- `DbError` and the report types (`Recovery`, `DbInfo`, `VerifyReport`, `VerifyProblem`, `ProblemKind`, `OpenReport`, `SnapshotStatus`, `Changed`) are `#[non_exhaustive]`, so that a later release can add a variant or a field without breaking callers. An update of a document without an `_id` is the error `DbError::MissingId`.
 
 ### Concurrency
 
@@ -76,6 +54,19 @@ Minimum supported Rust versions, measured: 1.91 for the library (`segmentum`) an
 - `segmentum --file <path>` is a REPL; `--script <path>` runs a script of the same commands and stops with a non-zero exit code at the first error. Commands: `insert`, `update`, `delete`, `select`, `scan <prefix>`, `count <prefix>`, `info`, `verify`, `compact`.
 - `segmentum --file <path> --verify` checks a file with `Database::verify_file` instead of opening it, so it works on a file that `open` refuses.
 - `select` cuts a long string on a character boundary.
+- `put <JSON>` stores a document under its `_id` whether or not it exists, and `backup <path>` writes a consistent copy of the database with its own index snapshot.
+
+### Performance
+
+- A large index snapshot (64Ki entries and up) is decoded on several threads, with the same checks and, for a damaged snapshot, the same reason as before, and its entries go into the tree without being copied again. Opening a million keys from a snapshot went from about 60 ms to 33 ms with 12-byte keys and from 64 ms to 41 ms with 46-byte keys; 100,000 keys from 4.9 ms to 3.3 ms (WSL2, warm cache, `bench --snapshots`).
+- Compaction writes the live documents in key order instead of file order, so a compacted file has the documents of each prefix next to each other and scans read them many to a call. A 100,000-document prefix of a million documents written in random order: about 65 ms to scan after a compaction before, 31 ms now; the compaction itself 1.8 s before, 1.2 s now (WSL2, warm cache). With a cold cache the old file is read at random rather than front to back.
+- Durable commits no longer grow the file one frame at a time. The writer extends the file with zeros a step ahead of the log (an eighth of it, 64 KiB to 16 MiB) and a commit overwrites them, so its fsync has only data to flush. A durable single-document commit went from about 6 ms to under 1 ms on ext4 under WSL2. A frame at least as large as a step is written without preallocation. `bench --commits` runs only the commit measurements. `close` and drop cut the zeros off; after a crash open cuts them like any zero-filled tail, without a sidecar. The file format is unchanged.
+- A scan reads documents that lie close together in the file with one read of up to 64 KiB instead of one read each, in both directions. Documents written in key order, as a journal is, come back about twice as fast (100,000 documents in a database of a million: 82 ms before, 38 ms now, Linux, warm cache, `bench --scans`). Documents spread over the file are still read one at a time; damage still fails only the document it is in.
+- A scan, `ids()` and `ids_with_prefix` copy the ids they take under the read lock into one buffer instead of allocating each one, so the lock is held for less time, and a scan allocates an id only when it returns it. `scan_prefix(..).rev().take(30)` over 100,000 ids went from 22 ms to 3 ms (`scan_prefix_last` remains the cheap way: 0.01 ms), and opening a scan of a million ids from 165 ms to 116 ms.
+
+### Comparison with SQLite
+
+- `compare/` runs the same workloads on Segmentum and on SQLite and prints a table; the README now has the measured comparison in place of its placeholder. It is a separate workspace, so the library does not depend on SQLite.
 
 ### Tests and tooling
 
