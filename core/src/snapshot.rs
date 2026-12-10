@@ -153,9 +153,64 @@ pub fn decode(bytes: &[u8]) -> Result<Snapshot, &'static str> {
         return Err("snapshot's last frame does not fit its covered end");
     }
 
-    let mut entries: Vec<(String, IndexEntry)> = Vec::with_capacity(count as usize);
-    let mut pos = HEADER_LEN;
-    for _ in 0..count {
+    let count = count as usize;
+    let threads = if count >= PARALLEL_ENTRIES {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+    } else {
+        1
+    };
+    // A snapshot that fails on several threads is decoded again on one, so
+    // that the reason given is always that of its first bad entry.
+    let runs = if threads > 1 {
+        decode_parallel(bytes, body_end, covered, count, threads)
+            .or_else(|_| decode_run(bytes, body_end, covered, HEADER_LEN, count).map(|r| vec![r]))?
+    } else {
+        vec![decode_run(bytes, body_end, covered, HEADER_LEN, count)?]
+    };
+    let end = runs.last().map_or(HEADER_LEN, |(_, end)| *end);
+    if end != body_end {
+        return Err("snapshot has bytes after its last entry");
+    }
+    // The keys are sorted and distinct, which `BTreeMap::from_iter` notices
+    // and builds the tree from in one pass.
+    Ok(Snapshot {
+        id,
+        covered,
+        tail,
+        index: concat(runs).into_iter().collect(),
+    })
+}
+
+/// Snapshots of at least this many entries are decoded on several threads:
+/// most of the time goes into allocating the keys, and that scales.
+const PARALLEL_ENTRIES: usize = 64 * 1024;
+
+type Run = (Vec<(String, IndexEntry)>, usize);
+
+/// The entries of all runs in one vector, which `BTreeMap::from_iter` then
+/// takes over without copying it again.
+fn concat(mut runs: Vec<Run>) -> Vec<(String, IndexEntry)> {
+    if runs.len() == 1 {
+        return runs.pop().map(|(entries, _)| entries).unwrap_or_default();
+    }
+    let mut all = Vec::with_capacity(runs.iter().map(|(entries, _)| entries.len()).sum());
+    for (entries, _) in runs {
+        all.extend(entries);
+    }
+    all
+}
+
+/// Decodes and checks `n` entries starting at `pos`, and returns them with
+/// the position after the last one. The keys have to increase within the run.
+fn decode_run(
+    bytes: &[u8],
+    body_end: usize,
+    covered: u64,
+    mut pos: usize,
+    n: usize,
+) -> Result<Run, &'static str> {
+    let mut entries: Vec<(String, IndexEntry)> = Vec::with_capacity(n);
+    for _ in 0..n {
         if body_end - pos < ENTRY_OVERHEAD {
             return Err("snapshot entry is cut short");
         }
@@ -185,17 +240,61 @@ pub fn decode(bytes: &[u8]) -> Result<Snapshot, &'static str> {
         entries.push((key.to_string(), IndexEntry { offset, size }));
         pos = at + 12;
     }
-    if pos != body_end {
-        return Err("snapshot has bytes after its last entry");
+    Ok((entries, pos))
+}
+
+/// [`decode_run`] on `threads` threads. A first pass reads only the key
+/// lengths, with the same bounds checks, to find where each thread's share of
+/// the entries starts; the runs are then decoded at once, and the order is
+/// checked where one run meets the next.
+fn decode_parallel(
+    bytes: &[u8],
+    body_end: usize,
+    covered: u64,
+    count: usize,
+    threads: usize,
+) -> Result<Vec<Run>, &'static str> {
+    let per = count.div_ceil(threads);
+    let mut starts = Vec::with_capacity(threads);
+    let mut pos = HEADER_LEN;
+    for i in 0..count {
+        if i % per == 0 {
+            starts.push(pos);
+        }
+        if body_end - pos < ENTRY_OVERHEAD {
+            return Err("snapshot entry is cut short");
+        }
+        let key_len = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if body_end - pos < ENTRY_OVERHEAD + key_len {
+            return Err("snapshot key length out of range");
+        }
+        pos += ENTRY_OVERHEAD + key_len;
     }
-    // The keys are sorted and distinct, which `BTreeMap::from_iter` notices
-    // and builds the tree from in one pass.
-    Ok(Snapshot {
-        id,
-        covered,
-        tail,
-        index: entries.into_iter().collect(),
-    })
+    let runs: Vec<Result<Run, &'static str>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = starts
+            .iter()
+            .enumerate()
+            .map(|(k, &start)| {
+                let n = per.min(count - k * per);
+                scope.spawn(move || decode_run(bytes, body_end, covered, start, n))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(Err("snapshot decoding failed")))
+            .collect()
+    });
+    let runs = runs.into_iter().collect::<Result<Vec<Run>, _>>()?;
+    for pair in runs.windows(2) {
+        let last = pair[0].0.last().map(|(key, _)| key);
+        let first = pair[1].0.first().map(|(key, _)| key);
+        if let (Some(last), Some(first)) = (last, first)
+            && last >= first
+        {
+            return Err("snapshot keys are not in strictly increasing order");
+        }
+    }
+    Ok(runs)
 }
 
 #[cfg(test)]
@@ -259,5 +358,92 @@ mod tests {
         let bytes = encode(1, HEADER_SIZE as u64, tail, &Index::new());
         assert_eq!(bytes.len(), HEADER_LEN + TRAILER_LEN);
         assert!(decode(&bytes).unwrap().index.is_empty());
+    }
+
+    /// An index big enough to be decoded on several threads; every key is
+    /// 9 bytes long, so an entry is 23 bytes.
+    fn large() -> (Index, Vec<u8>) {
+        let n = PARALLEL_ENTRIES + 4321;
+        let index: Index = (0..n)
+            .map(|i| {
+                let entry = IndexEntry {
+                    offset: 32 + i as u64 * 40,
+                    size: 20,
+                };
+                (format!("k{i:08}"), entry)
+            })
+            .collect();
+        let tail = Tail {
+            frame_start: 32,
+            anchor: 9,
+        };
+        let covered = 32 + n as u64 * 40 + 100;
+        let bytes = encode(3, covered, tail, &index);
+        (index, bytes)
+    }
+
+    fn entry_at(i: usize) -> usize {
+        HEADER_LEN + i * (ENTRY_OVERHEAD + 9)
+    }
+
+    /// The body checksum, made right again after an edit.
+    fn reseal(bytes: &mut [u8]) {
+        let body_end = bytes.len() - TRAILER_LEN;
+        let crc = crc32c(&bytes[..body_end]);
+        bytes[body_end..].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    #[test]
+    fn a_large_snapshot_decodes_to_the_same_index() {
+        let (index, bytes) = large();
+        let snap = decode(&bytes).unwrap();
+        assert_eq!(snap.index, index);
+        let body_end = bytes.len() - TRAILER_LEN;
+        let (one, end) =
+            decode_run(&bytes, body_end, snap.covered, HEADER_LEN, index.len()).unwrap();
+        assert_eq!(end, body_end);
+        assert_eq!(one.into_iter().collect::<Index>(), index);
+    }
+
+    #[test]
+    fn keys_out_of_order_where_two_threads_meet_are_refused() {
+        let (index, good) = large();
+        let n = index.len();
+        // Wherever one thread's share ends, for any number of threads.
+        for threads in 2..=8 {
+            let per = n.div_ceil(threads);
+            let (a, b) = (entry_at(per - 1), entry_at(per));
+            let mut bad = good.clone();
+            let first = bad[a..b].to_vec();
+            let len = b - a;
+            bad.copy_within(b..b + len, a);
+            bad[b..b + len].copy_from_slice(&first);
+            reseal(&mut bad);
+            assert_eq!(
+                decode(&bad).err(),
+                Some("snapshot keys are not in strictly increasing order"),
+                "{threads} threads"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bad_entry_deep_in_a_large_snapshot_gives_the_first_reason() {
+        let (index, good) = large();
+        // A document size out of range near the end, and a key that is not
+        // UTF-8 earlier: the earlier one is the reason.
+        let mut bad = good.clone();
+        let late = entry_at(index.len() - 10) + 2 + 9 + 8;
+        bad[late..late + 4].copy_from_slice(&0u32.to_le_bytes());
+        let early = entry_at(1000) + 3;
+        bad[early] = 0xFF;
+        reseal(&mut bad);
+        assert_eq!(decode(&bad).err(), Some("snapshot key is not valid UTF-8"));
+        // A key length that runs past the end.
+        let mut bad = good;
+        let at = entry_at(index.len() / 2);
+        bad[at..at + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+        reseal(&mut bad);
+        assert!(decode(&bad).is_err());
     }
 }

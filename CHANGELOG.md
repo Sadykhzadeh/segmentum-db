@@ -23,6 +23,7 @@ The file format is unchanged: files written by 0.2.0 open, and are written, exac
 
 ### Performance
 
+- A large index snapshot (64Ki entries and up) is decoded on several threads, with the same checks and, for a damaged snapshot, the same reason as before, and its entries go into the tree without being copied again. Opening a million keys from a snapshot went from about 60 ms to 33 ms with 12-byte keys and from 64 ms to 41 ms with 46-byte keys; 100,000 keys from 4.9 ms to 3.3 ms (WSL2, warm cache, `bench --snapshots`).
 - Compaction writes the live documents in key order instead of file order, so a compacted file has the documents of each prefix next to each other and scans read them many to a call. A 100,000-document prefix of a million documents written in random order: about 65 ms to scan after a compaction before, 31 ms now; the compaction itself 1.8 s before, 1.2 s now (WSL2, warm cache). With a cold cache the old file is read at random rather than front to back.
 - Durable commits no longer grow the file one frame at a time. The writer extends the file with zeros a step ahead of the log (an eighth of it, 64 KiB to 16 MiB) and a commit overwrites them, so its fsync has only data to flush. A durable single-document commit went from about 6 ms to under 1 ms on ext4 under WSL2. `close` and drop cut the zeros off; after a crash open cuts them like any zero-filled tail, without a sidecar. The file format is unchanged.
 
