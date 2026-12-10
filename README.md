@@ -184,6 +184,10 @@ suite.
   have to read before it writes. It is checked like an insert (the id and the
   size) but never fails because of what is in the database. In the file it is
   the same operation as an insert or an update.
+- `remove` is a delete that does not mind a missing id: it writes a delete if
+  the id is there and nothing if it is not, so a caller that wants an id gone
+  does not have to read first. A batch of removals that find nothing writes
+  nothing. `delete` still fails the batch for a missing id.
 - An empty batch writes nothing.
 - `WriteBatch::insert` and `WriteBatch::put` return `Result<String>`: an
   `_id` that is neither a string nor an ObjectId is refused on the spot, naming

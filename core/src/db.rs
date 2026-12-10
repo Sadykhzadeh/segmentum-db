@@ -1472,6 +1472,15 @@ impl Database {
                 }
                 changes.push(Change { key: id, put: None });
             }
+            BatchOp::Remove(id) => {
+                if exists(&id, seen) {
+                    frame.push_delete(&id)?;
+                    if track {
+                        seen.insert(id.clone(), false);
+                    }
+                    changes.push(Change { key: id, put: None });
+                }
+            }
         }
         Ok(())
     }
@@ -1521,6 +1530,10 @@ impl Database {
             }
         }
 
+        if changes.is_empty() {
+            // Only removals of ids that are not there: nothing to write.
+            return Ok(());
+        }
         let frame = frame.finish();
         let anchor = u32::from_le_bytes(frame[frame.len() - 4..].try_into().unwrap());
         let start = self.append(writer, &frame).map_err(CommitError::Write)?;

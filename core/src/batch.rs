@@ -10,6 +10,7 @@ pub(crate) enum BatchOp {
     Update(Document),
     Put { id: String, doc: Document },
     Delete(String),
+    Remove(String),
 }
 
 impl BatchOp {
@@ -20,11 +21,12 @@ impl BatchOp {
             BatchOp::Update(_) => "update",
             BatchOp::Put { .. } => "put",
             BatchOp::Delete(_) => "delete",
+            BatchOp::Remove(_) => "remove",
         }
     }
 }
 
-/// A list of inserts, updates, puts and deletes that [`Database::commit`] writes as
+/// A list of inserts, updates, puts, deletes and removals that [`Database::commit`] writes as
 /// one unit: after a crash either all of them are in the database or none.
 ///
 /// Nothing is checked while the batch is built; `commit` validates the whole
@@ -91,6 +93,15 @@ impl WriteBatch {
     /// [`Database::delete`]: crate::Database::delete
     pub fn delete(&mut self, id: impl Into<String>) -> &mut Self {
         self.ops.push(BatchOp::Delete(id.into()));
+        self
+    }
+
+    /// Queues the removal of a document that may not exist: like
+    /// [`WriteBatch::delete`], except that a missing id is not an error and
+    /// writes nothing. For a caller that wants the id gone and would
+    /// otherwise have to read first to find out whether it is there.
+    pub fn remove(&mut self, id: impl Into<String>) -> &mut Self {
+        self.ops.push(BatchOp::Remove(id.into()));
         self
     }
 

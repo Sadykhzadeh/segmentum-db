@@ -99,7 +99,7 @@ pub enum DbError {
     BatchOperation {
         /// Position of the operation in the batch, from zero.
         index: usize,
-        /// The kind of operation: `insert`, `update`, `put` or `delete`.
+        /// The kind of operation: `insert`, `update`, `put`, `delete` or `remove`.
         operation: &'static str,
         /// Why it failed.
         source: Box<DbError>,
