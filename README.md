@@ -283,7 +283,8 @@ A log-structured file only grows at its end, so a crash can damage only what was
 What is guaranteed:
 
 - **Every write is one frame.** A single insert, update or delete, or a whole
-  `WriteBatch`, is written with one `write` call and, with the default
+  `WriteBatch`, is written with one `write` call (plus, now and then, one that
+  extends the file with zeros, see below) and, with the default
   `sync_on_write`, one fsync. When the call returns `Ok` the frame is on stable
   storage (as far as the operating system and the drive honour fsync).
 - **Batches are atomic.** After a crash or power loss a batch is either
@@ -602,14 +603,8 @@ open with `Options::full_walk(true)`, or run `verify()` after open.
 ## Automatic compaction and trimming
 
 A log-structured file only grows: every update and delete leaves the old bytes
-behind until compaction rewrites the live documents. It writes them in key
-order, so that afterwards the documents of a prefix or a range lie next to each
-other and a scan reads them many to a call: on a million documents written in
-random order (WSL2, warm cache), a scan of a 100,000-document prefix took about
-65 ms after a file-order compaction and 31 ms after a key-order one, and the
-compaction itself took 1.2 s instead of 1.8 s. With a cold cache the old file
-is read at random rather than front to back. `Database::compact()` does that on
-request, and a **policy** can do it for you after a commit:
+behind until compaction rewrites the live documents. `Database::compact()` does
+that on request, and a **policy** can do it for you after a commit:
 
 ```rust
 use segmentum::{CompactionPolicy, Database, Options};
@@ -623,6 +618,14 @@ let db = Database::open_with(
 )?;
 db.set_auto_compaction(None); // or change it later; None turns it off
 ```
+
+Compaction writes the live documents in key order, so that afterwards the
+documents of a prefix or a range lie next to each other and a scan reads them
+many to a call. On a million documents written in random order (WSL2, warm
+cache), a scan of a 100,000-document prefix took about 65 ms after a compaction
+in file order and 31 ms after one in key order, and the compaction itself took
+1.2 s instead of 1.8 s. With a cold cache the old file is read at random rather
+than front to back.
 
 The defaults are the ones shown: with half of the file dead, a compaction copies
 no more bytes than were written since the last one, so writes pay a bounded
