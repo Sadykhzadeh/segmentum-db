@@ -43,6 +43,8 @@ bson = "3.1"
 segmentum = "0.2"
 ```
 
+The library also re-exports the `bson` it is built against as `segmentum::bson`, for a program that would rather not keep the two versions in step itself.
+
 Open a database, insert a document, commit a batch and scan a prefix:
 
 ```rust

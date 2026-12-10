@@ -74,6 +74,11 @@ mod index;
 mod io;
 mod snapshot;
 
+/// The `bson` crate this library is built against, so that a caller can name
+/// [`bson::Document`] and use `bson::doc!` without depending on a matching
+/// version of its own.
+pub use bson;
+
 pub use batch::WriteBatch;
 pub use db::{
     Changed, CompactionPolicy, DEFAULT_CHECKPOINT_EVERY_BYTES, Database, DbInfo, OpenReport,
