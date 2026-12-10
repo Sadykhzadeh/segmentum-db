@@ -20,18 +20,21 @@ cargo run --release -- --dir /path/on/the/disk --docs 100000 --runs 3
 
 | workload | Segmentum | SQLite (WAL) | |
 |---|---:|---:|---|
-| insert, one per durable commit | 1.77 ms | 2.55 ms | Segmentum 1.4x faster |
-| load 100,000, 1,000 per durable commit | 363 ms | 2,520 ms | Segmentum 6.9x faster |
-| lookup by id, random | 1.43 us | 2.98 us | Segmentum 2.1x faster |
-| prefix scan of 10,000 documents | 13.3 ms | 8.1 ms | SQLite 1.6x faster |
-| count a prefix | 0.064 ms | 0.429 ms | Segmentum 6.7x faster |
-| open, then one lookup | 4.32 ms | 0.26 ms | SQLite 17x faster |
+| insert, one per durable commit | 1.02 ms | 4.92 ms | Segmentum 4.8x faster |
+| load 100,000, 1,000 per durable commit | 932 ms | 3,771 ms | Segmentum 4.0x faster |
+| lookup by id, random | 1.51 us | 2.39 us | Segmentum 1.6x faster |
+| prefix scan of 10,000 documents | 10.1 ms | 7.5 ms | SQLite 1.3x faster |
+| count a prefix | 0.047 ms | 0.470 ms | Segmentum 10x faster |
+| open, then one lookup | 3.76 ms | 0.19 ms | SQLite 20x faster |
+| prefix scan of 10,000, after `compact` / `VACUUM` | 7.9 ms | 8.2 ms | about the same |
 
-On disk: Segmentum 22.0 MB of log and a 3.5 MB index snapshot, SQLite 26.0 MB.
+The two durable rows move with the disk from run to run: an earlier run of the same program gave 1.77 ms against 2.55 ms (Segmentum 1.4x faster) for single commits and 363 ms against 2,520 ms (6.9x) for the load. The other rows were within 30 % between runs.
+
+On disk: Segmentum 22.0 MB of log and a 3.5 MB index snapshot, SQLite 22.8 MB after `VACUUM`.
 
 Where SQLite wins, and why:
 
-- **Prefix scans of ids written in random order.** SQLite keeps rows in key order in its B-tree, so a prefix is a run of pages. Segmentum's log is in write order, so the 10,000 documents of one prefix are spread over the whole file and are read one at a time. Written in key order, as a journal is, they are read many to a call (see `bench --scans` in the main README).
+- **Prefix scans of ids written in random order.** SQLite keeps rows in key order in its B-tree, so a prefix is a run of pages. Segmentum's log is in write order, so the 10,000 documents of one prefix are spread over the whole file and are read one at a time. A compaction writes them in key order, and after it the two are level. Ids written in key order, as a journal's are, are read many to a call from the start (see `bench --scans` in the main README).
 - **Open.** SQLite reads nothing until it is asked. Segmentum loads every key and offset from its snapshot, about 35 ns per key, and then a lookup costs no disk read at all.
 
 Durable commits depend on the disk more than on either library: these are the figures of one virtual disk, and fsync on another machine can be ten times slower or faster. Run the program on the disk you care about.

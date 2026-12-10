@@ -312,6 +312,43 @@ fn main() {
     });
     row("open, then one lookup", seg, sql, "ms");
 
+    // After a compaction, which writes Segmentum's documents in key order;
+    // SQLite after VACUUM, which rebuilds its file the same way.
+    let db = Database::open(&seg_path).unwrap();
+    db.compact().unwrap();
+    let conn = Connection::open(&sql_path).unwrap();
+    conn.execute_batch("VACUUM").unwrap();
+    let seg = median(args.runs, || {
+        let t = Instant::now();
+        let k = db.scan_prefix("ws/3/").filter(Result::is_ok).count();
+        assert_eq!(k, prefix_len);
+        t.elapsed().as_secs_f64() * 1e3
+    });
+    let sql = median(args.runs, || {
+        let mut stmt = conn
+            .prepare_cached("SELECT id, doc FROM docs WHERE id >= ?1 AND id < ?2 ORDER BY id")
+            .unwrap();
+        let t = Instant::now();
+        let mut rows = stmt.query(params!["ws/3/", "ws/30"]).unwrap();
+        let mut k = 0;
+        while let Some(r) = rows.next().unwrap() {
+            let _id: String = r.get(0).unwrap();
+            let bytes: Vec<u8> = r.get(1).unwrap();
+            Document::from_reader(&bytes[..]).unwrap();
+            k += 1;
+        }
+        assert_eq!(k, prefix_len);
+        t.elapsed().as_secs_f64() * 1e3
+    });
+    row(
+        &format!("prefix scan of {prefix_len}, after compact / VACUUM"),
+        seg,
+        sql,
+        "ms",
+    );
+    drop(db);
+    drop(conn);
+
     let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     let wal = sql_path.with_extension("db-wal");
     let index = PathBuf::from(format!("{}.index", seg_path.display()));
