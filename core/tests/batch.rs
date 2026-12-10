@@ -318,7 +318,7 @@ fn invalid_documents_and_ids_reject_the_whole_batch() {
     batch.insert(doc! { "_id": "ok" }).unwrap();
     batch.update(doc! { "v": 1 });
     let err = assert_rejected(&mut db, &path, batch, 1, "update");
-    assert!(matches!(inner(&err), DbError::InvalidCommand));
+    assert!(matches!(inner(&err), DbError::MissingId));
 
     // A key of exactly the maximum length is fine.
     let mut batch = WriteBatch::new();

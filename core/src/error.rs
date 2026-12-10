@@ -2,6 +2,7 @@ use thiserror::Error;
 
 /// Database error type with human-friendly messages and detailed context.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum DbError {
     /// A file operation failed.
     #[error("IO error: {0}")]
@@ -15,10 +16,10 @@ pub enum DbError {
     #[error("Document with id '{0}' not found")]
     NotFound(String),
 
-    /// A document given to an update has no `_id`. The command-line tool also
-    /// uses it for a command it cannot parse.
-    #[error("Invalid command format")]
-    InvalidCommand,
+    /// A document given to an update has no `_id`, so there is nothing to say
+    /// which document it replaces.
+    #[error("Document has no _id")]
+    MissingId,
 
     /// An insert used an id that is already in the database or earlier in
     /// the same batch.
@@ -98,7 +99,7 @@ pub enum DbError {
     BatchOperation {
         /// Position of the operation in the batch, from zero.
         index: usize,
-        /// The kind of operation: `insert`, `update` or `delete`.
+        /// The kind of operation: `insert`, `update`, `put` or `delete`.
         operation: &'static str,
         /// Why it failed.
         source: Box<DbError>,

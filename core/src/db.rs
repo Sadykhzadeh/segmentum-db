@@ -178,6 +178,7 @@ fn ambiguous_reason(reason: &str) -> String {
 /// What `open` did to the end of a file whose last bytes did not verify. See
 /// [`Database::recovery`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Recovery {
     /// Offset the file was cut at: the end of the last frame that verified.
     pub offset: u64,
@@ -226,6 +227,7 @@ fn save_range(file: &File, from: u64, to: u64, target: &Path) -> std::io::Result
 
 /// Database statistics information.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DbInfo {
     /// File format version of the database file.
     pub format_version: u32,
@@ -241,6 +243,7 @@ pub struct DbInfo {
 
 /// What kind of damage [`Database::verify`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ProblemKind {
     /// Data that did not verify runs to the end of the file and nothing valid
     /// follows it: what an interrupted write leaves behind. `open` would cut
@@ -253,6 +256,7 @@ pub enum ProblemKind {
 
 /// The first place where a file stopped verifying.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct VerifyProblem {
     /// Offset of the first byte that is not part of a verified frame.
     pub offset: u64,
@@ -264,6 +268,7 @@ pub struct VerifyProblem {
 
 /// Result of [`Database::verify`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct VerifyReport {
     /// Format version of the file; 0 if the header did not verify.
     pub format_version: u32,
@@ -298,10 +303,10 @@ impl VerifyReport {
     }
 }
 
-/// An index change that is applied once its frame is on disk.
 /// One change of a commit, as the change feed reports it: see
 /// [`Database::subscribe`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Changed {
     /// A document was stored under this id (an insert, an update or a put).
     Put(String),
@@ -309,6 +314,7 @@ pub enum Changed {
     Deleted(String),
 }
 
+/// An index change that is applied once its frame is on disk.
 struct Change {
     key: String,
     /// Offset from the frame start and document size of a put; `None` for a delete.
@@ -750,6 +756,7 @@ impl Options {
 
 /// How [`Database::open`] built the index. See [`Database::open_report`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OpenReport {
     /// End of the part of the log the snapshot covered, if one was used: only
     /// the frames after it were read.
@@ -767,6 +774,7 @@ pub struct OpenReport {
 
 /// What [`Database::verify`] found out about the snapshot file.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SnapshotStatus {
     /// There is no snapshot file.
     Absent,
@@ -1428,7 +1436,7 @@ impl Database {
                 });
             }
             BatchOp::Update(doc) => {
-                let id = document_id(&doc)?.ok_or(DbError::InvalidCommand)?;
+                let id = document_id(&doc)?.ok_or(DbError::MissingId)?;
                 self.validate_id(&id)?;
                 if !exists(&id, seen) {
                     return Err(DbError::NotFound(id));

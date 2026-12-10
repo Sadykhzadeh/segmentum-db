@@ -3,11 +3,37 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use tabled::{Table, Tabled, settings::Style};
 
+/// Why a command line was not carried out.
+#[derive(Debug)]
+pub enum CommandError {
+    /// The line is not a command, or its arguments cannot be read.
+    Invalid,
+    /// The database refused the command.
+    Db(DbError),
+}
+
+impl std::fmt::Display for CommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CommandError::Invalid => f.write_str("Invalid command format"),
+            CommandError::Db(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for CommandError {}
+
+impl From<DbError> for CommandError {
+    fn from(e: DbError) -> Self {
+        CommandError::Db(e)
+    }
+}
+
 /// Parses and executes a single command line.
-pub fn execute_command(db: &Database, line: &str) -> Result<String, DbError> {
+pub fn execute_command(db: &Database, line: &str) -> Result<String, CommandError> {
     let line = line.trim();
     if line.is_empty() {
-        return Err(DbError::InvalidCommand);
+        return Err(CommandError::Invalid);
     }
 
     let (cmd, rest) = match line.split_once(char::is_whitespace) {
@@ -28,39 +54,37 @@ pub fn execute_command(db: &Database, line: &str) -> Result<String, DbError> {
         "info" => handle_info(db),
         "verify" => handle_verify(db),
         "help" => handle_help(),
-        _ => Err(DbError::InvalidCommand),
+        _ => Err(CommandError::Invalid),
     }
 }
 
-fn handle_insert(db: &Database, args: &str) -> Result<String, DbError> {
+fn handle_insert(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
-        return Err(DbError::InvalidCommand);
+        return Err(CommandError::Invalid);
     }
 
-    let bson_doc: bson::Document =
-        serde_json::from_str(args).map_err(|_| DbError::InvalidCommand)?;
+    let bson_doc: bson::Document = serde_json::from_str(args).map_err(|_| CommandError::Invalid)?;
     let id = db.insert(bson_doc)?;
     Ok(format!("Inserted with id: {}", id))
 }
 
-fn handle_put(db: &Database, args: &str) -> Result<String, DbError> {
+fn handle_put(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
-        return Err(DbError::InvalidCommand);
+        return Err(CommandError::Invalid);
     }
 
-    let bson_doc: bson::Document =
-        serde_json::from_str(args).map_err(|_| DbError::InvalidCommand)?;
+    let bson_doc: bson::Document = serde_json::from_str(args).map_err(|_| CommandError::Invalid)?;
     let id = db.put(bson_doc)?;
     Ok(format!("Stored with id: {}", id))
 }
 
-fn handle_update(db: &Database, args: &str) -> Result<String, DbError> {
+fn handle_update(db: &Database, args: &str) -> Result<String, CommandError> {
     let (id, json) = args
         .split_once(char::is_whitespace)
-        .ok_or(DbError::InvalidCommand)?;
+        .ok_or(CommandError::Invalid)?;
 
     let mut doc: bson::Document =
-        serde_json::from_str(json.trim()).map_err(|_| DbError::InvalidCommand)?;
+        serde_json::from_str(json.trim()).map_err(|_| CommandError::Invalid)?;
 
     // Ensure _id matches provided id
     doc.insert("_id", id);
@@ -68,32 +92,32 @@ fn handle_update(db: &Database, args: &str) -> Result<String, DbError> {
     Ok(format!("Updated doc {}", id))
 }
 
-fn handle_delete(db: &Database, args: &str) -> Result<String, DbError> {
+fn handle_delete(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
-        return Err(DbError::InvalidCommand);
+        return Err(CommandError::Invalid);
     }
 
     if db.delete(args)? {
         Ok(format!("Deleted doc {}", args))
     } else {
-        Err(DbError::NotFound(args.to_string()))
+        Err(DbError::NotFound(args.to_string()).into())
     }
 }
 
-fn handle_backup(db: &Database, args: &str) -> Result<String, DbError> {
+fn handle_backup(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
-        return Err(DbError::InvalidCommand);
+        return Err(CommandError::Invalid);
     }
     let bytes = db.backup(args)?;
     Ok(format!("Backed up {} bytes to {}", bytes, args))
 }
 
-fn handle_compact(db: &Database) -> Result<String, DbError> {
+fn handle_compact(db: &Database) -> Result<String, CommandError> {
     db.compact()?;
     Ok("Compaction successful.".to_string())
 }
 
-fn handle_select(db: &Database, args: &str) -> Result<String, DbError> {
+fn handle_select(db: &Database, args: &str) -> Result<String, CommandError> {
     const DEFAULT_LIMIT: usize = 50;
 
     let args = args.trim();
@@ -102,7 +126,7 @@ fn handle_select(db: &Database, args: &str) -> Result<String, DbError> {
     if !args.is_empty() && args != "*" {
         match db.find(args)? {
             Some(doc) => return Ok(format!("{}", doc)),
-            None => return Err(DbError::NotFound(args.to_string())),
+            None => return Err(DbError::NotFound(args.to_string()).into()),
         }
     }
 
@@ -140,7 +164,7 @@ fn handle_select(db: &Database, args: &str) -> Result<String, DbError> {
 /// `scan <prefix>`: the documents whose id starts with the prefix, in key
 /// order, as a table of the first 50. A trailing ` *` shows all of them. Only
 /// the documents that are shown are read.
-fn handle_scan(db: &Database, args: &str) -> Result<String, DbError> {
+fn handle_scan(db: &Database, args: &str) -> Result<String, CommandError> {
     const DEFAULT_LIMIT: usize = 50;
 
     let args = args.trim();
@@ -149,7 +173,7 @@ fn handle_scan(db: &Database, args: &str) -> Result<String, DbError> {
         _ => (args, false),
     };
     if prefix.is_empty() {
-        return Err(DbError::InvalidCommand);
+        return Err(CommandError::Invalid);
     }
 
     let total = db.count_prefix(prefix);
@@ -179,10 +203,10 @@ fn handle_scan(db: &Database, args: &str) -> Result<String, DbError> {
 }
 
 /// `count <prefix>`: how many documents have an id that starts with the prefix.
-fn handle_count(db: &Database, args: &str) -> Result<String, DbError> {
+fn handle_count(db: &Database, args: &str) -> Result<String, CommandError> {
     let prefix = args.trim();
     if prefix.is_empty() {
-        return Err(DbError::InvalidCommand);
+        return Err(CommandError::Invalid);
     }
     let count = db.count_prefix(prefix);
     Ok(format!(
@@ -280,7 +304,7 @@ fn format_bson_value(value: &bson::Bson) -> String {
     }
 }
 
-fn handle_info(db: &Database) -> Result<String, DbError> {
+fn handle_info(db: &Database) -> Result<String, CommandError> {
     let info = db.info()?;
     let size_kb = info.file_size_bytes as f64 / 1024.0;
     let compacted_kb = info.estimated_compacted_size as f64 / 1024.0;
@@ -315,18 +339,18 @@ fn handle_info(db: &Database) -> Result<String, DbError> {
     Ok(output)
 }
 
-fn handle_verify(db: &Database) -> Result<String, DbError> {
+fn handle_verify(db: &Database) -> Result<String, CommandError> {
     describe_report(db.verify()?)
 }
 
 /// Checks the database file at `path` without opening it as a database, so it
 /// also works on a file that `open` refuses. Nothing is repaired or cut off.
-pub fn verify_path(path: &Path) -> Result<String, DbError> {
+pub fn verify_path(path: &Path) -> Result<String, CommandError> {
     describe_report(Database::verify_file(path)?)
 }
 
 /// The report as text, or the first problem as an error.
-fn describe_report(report: VerifyReport) -> Result<String, DbError> {
+fn describe_report(report: VerifyReport) -> Result<String, CommandError> {
     if let Some(problem) = report.problem {
         let reason = match problem.kind {
             ProblemKind::TornTail => {
@@ -338,11 +362,13 @@ fn describe_report(report: VerifyReport) -> Result<String, DbError> {
                     problem.reason
                 )
             }
+            _ => problem.reason,
         };
         return Err(DbError::CorruptedData {
             offset: problem.offset,
             reason,
-        });
+        }
+        .into());
     }
     Ok(format!(
         "Verification:
@@ -360,7 +386,7 @@ fn describe_report(report: VerifyReport) -> Result<String, DbError> {
     ))
 }
 
-fn handle_help() -> Result<String, DbError> {
+fn handle_help() -> Result<String, CommandError> {
     Ok(r#"Available commands:
   insert <JSON>          Insert a new document
                          Example: insert {"name": "Alice", "age": 30}
@@ -433,7 +459,7 @@ mod tests {
         let (db, _dir) = create_test_db();
         let result = execute_command(&db, "insert {invalid json}");
         assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), DbError::InvalidCommand));
+        assert!(matches!(result.unwrap_err(), CommandError::Invalid));
     }
 
     #[test]
@@ -734,11 +760,11 @@ mod tests {
         let (db, _dir) = create_test_db();
         assert!(matches!(
             execute_command(&db, "scan"),
-            Err(DbError::InvalidCommand)
+            Err(CommandError::Invalid)
         ));
         assert!(matches!(
             execute_command(&db, "count"),
-            Err(DbError::InvalidCommand)
+            Err(CommandError::Invalid)
         ));
     }
 

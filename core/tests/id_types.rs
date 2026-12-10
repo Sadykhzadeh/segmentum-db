@@ -73,7 +73,7 @@ fn update_with_an_unsupported_id_type_names_the_type() {
     assert_unsupported(&err, "Int32");
     // A missing _id is a different mistake and keeps its own error.
     let err = db.update(doc! { "v": 2 }).unwrap_err();
-    assert!(matches!(err, DbError::InvalidCommand), "{err}");
+    assert!(matches!(err, DbError::MissingId), "{err}");
 }
 
 #[test]

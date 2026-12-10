@@ -53,8 +53,8 @@ fn test_update_without_id() {
     let result = db.update(doc! { "value": 42 });
     assert!(result.is_err());
     match result {
-        Err(DbError::InvalidCommand) => {}
-        _ => panic!("Expected InvalidCommand error"),
+        Err(DbError::MissingId) => {}
+        _ => panic!("Expected MissingId error"),
     }
 }
 
