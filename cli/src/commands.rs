@@ -8,6 +8,9 @@ use tabled::{Table, Tabled, settings::Style};
 pub enum CommandError {
     /// The line is not a command, or its arguments cannot be read.
     Invalid,
+    /// The document is not valid JSON for a document; the parser says why and
+    /// where.
+    Json(serde_json::Error),
     /// The database refused the command.
     Db(DbError),
 }
@@ -16,6 +19,7 @@ impl std::fmt::Display for CommandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CommandError::Invalid => f.write_str("Invalid command format"),
+            CommandError::Json(e) => write!(f, "Invalid document: {e}"),
             CommandError::Db(e) => e.fmt(f),
         }
     }
@@ -63,7 +67,7 @@ fn handle_insert(db: &Database, args: &str) -> Result<String, CommandError> {
         return Err(CommandError::Invalid);
     }
 
-    let bson_doc: bson::Document = serde_json::from_str(args).map_err(|_| CommandError::Invalid)?;
+    let bson_doc: bson::Document = serde_json::from_str(args).map_err(CommandError::Json)?;
     let id = db.insert(bson_doc)?;
     Ok(format!("Inserted with id: {}", id))
 }
@@ -73,7 +77,7 @@ fn handle_put(db: &Database, args: &str) -> Result<String, CommandError> {
         return Err(CommandError::Invalid);
     }
 
-    let bson_doc: bson::Document = serde_json::from_str(args).map_err(|_| CommandError::Invalid)?;
+    let bson_doc: bson::Document = serde_json::from_str(args).map_err(CommandError::Json)?;
     let id = db.put(bson_doc)?;
     Ok(format!("Stored with id: {}", id))
 }
@@ -83,8 +87,7 @@ fn handle_update(db: &Database, args: &str) -> Result<String, CommandError> {
         .split_once(char::is_whitespace)
         .ok_or(CommandError::Invalid)?;
 
-    let mut doc: bson::Document =
-        serde_json::from_str(json.trim()).map_err(|_| CommandError::Invalid)?;
+    let mut doc: bson::Document = serde_json::from_str(json.trim()).map_err(CommandError::Json)?;
 
     // Ensure _id matches provided id
     doc.insert("_id", id);
@@ -457,7 +460,7 @@ mod tests {
         let (db, _dir) = create_test_db();
         let result = execute_command(&db, "insert {invalid json}");
         assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), CommandError::Invalid));
+        assert!(matches!(result.unwrap_err(), CommandError::Json(_)));
     }
 
     #[test]
