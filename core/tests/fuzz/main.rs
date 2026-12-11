@@ -149,6 +149,25 @@ fn write_seed_corpus() {
     }
 }
 
+/// Inputs that crashed a target once. The harness reads no corpus directory, so
+/// each is built here from the valid seed. A snapshot whose last frame starts at
+/// the end of the 64-bit offsets (`u64::MAX`, or so close that adding the size
+/// of a frame overflows) used to panic in the decoder in debug builds; with the
+/// checksums recomputed it must be refused and the log walked instead.
+#[test]
+fn inputs_that_crashed_a_target_are_replayed() {
+    let fixture = harness::fixture();
+    for start in [u64::MAX, u64::MAX - 27, u64::MAX - 100] {
+        let mut snapshot = fixture.snapshot.clone();
+        snapshot[32..40].copy_from_slice(&start.to_le_bytes());
+        for mode in [0u8, 1] {
+            let mut input = vec![mode];
+            input.extend_from_slice(&snapshot);
+            harness::check_snapshot(&input);
+        }
+    }
+}
+
 /// The unmutated seeds pass both targets, in both modes: a guard against a
 /// harness that fails everything, or that skips what it should check.
 #[test]
