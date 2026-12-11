@@ -219,7 +219,6 @@ fn handle_count(db: &Database, args: &str) -> Result<String, CommandError> {
 fn render_table(docs_to_show: &[bson::Document]) -> Table {
     // Collect all unique field names across documents to show
     let mut all_fields = BTreeSet::new();
-    all_fields.insert("_id".to_string()); // Always show _id first
 
     for doc in docs_to_show {
         for key in doc.keys() {
@@ -252,8 +251,7 @@ fn render_table(docs_to_show: &[bson::Document]) -> Table {
 
         // Build field values
         let mut field_values = Vec::new();
-        for field in &field_list[1..] {
-            // Skip _id as it's already shown
+        for field in &field_list {
             if let Some(value) = doc.get(field) {
                 let val_str = format_bson_value(value);
                 field_values.push(format!("{}: {}", field, val_str));

@@ -55,6 +55,7 @@ Minimum supported Rust versions, measured: 1.91 for the library (`segmentum`) an
 - `segmentum --file <path>` is a REPL; `--script <path>` runs a script of the same commands and stops with a non-zero exit code at the first error. Commands: `insert`, `update`, `delete`, `select`, `scan <prefix>`, `count <prefix>`, `info`, `verify`, `compact`.
 - `segmentum --file <path> --verify` checks a file with `Database::verify_file` instead of opening it, so it works on a file that `open` refuses.
 - `select` cuts a long string on a character boundary.
+- `select` and `scan` show every field of a document, including one whose name sorts before `_id`, such as one that starts with a capital letter or a digit.
 - `put <JSON>` stores a document under its `_id` whether or not it exists, and `backup <path>` writes a consistent copy of the database with its own index snapshot.
 
 ### Performance
