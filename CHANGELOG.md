@@ -57,6 +57,7 @@ Minimum supported Rust versions, measured: 1.91 for the library (`segmentum`) an
 - `insert`, `put` and `update` with a document that is not valid JSON say what is wrong and where (line and column), where they only said "Invalid command format".
 - `select` cuts a long string on a character boundary.
 - `select` and `scan` show every field of a document, including one whose name sorts before `_id`, such as one that starts with a capital letter or a digit.
+- `update` keeps the ObjectId of a document that was stored without an `_id`, where it turned the id into a string.
 - `put <JSON>` stores a document under its `_id` whether or not it exists, and `backup <path>` writes a consistent copy of the database with its own index snapshot.
 
 ### Performance

@@ -89,8 +89,19 @@ fn handle_update(db: &Database, args: &str) -> Result<String, CommandError> {
 
     let mut doc: bson::Document = serde_json::from_str(json.trim()).map_err(CommandError::Json)?;
 
-    // Ensure _id matches provided id
-    doc.insert("_id", id);
+    // Ensure _id matches provided id. The id of a document that was stored
+    // without one is printed as hex but stored as an ObjectId, and it stays one.
+    let stored_oid = match bson::oid::ObjectId::parse_str(id) {
+        Ok(oid) => db
+            .find(id)?
+            .and_then(|old| old.get_object_id("_id").ok())
+            .filter(|stored| *stored == oid),
+        Err(_) => None,
+    };
+    match stored_oid {
+        Some(oid) => doc.insert("_id", oid),
+        None => doc.insert("_id", id),
+    };
     db.update(doc)?;
     Ok(format!("Updated doc {}", id))
 }
@@ -635,6 +646,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_update_keeps_the_object_id_of_a_document_stored_without_an_id() {
+        let (db, _dir) = create_test_db();
+        let said = execute_command(&db, r#"insert {"name": "Alice"}"#).unwrap();
+        let id = said.strip_prefix("Inserted with id: ").unwrap();
+        execute_command(&db, &format!(r#"update {id} {{"name": "Bob"}}"#)).unwrap();
+        let doc = db.find(id).unwrap().unwrap();
+        assert_eq!(doc.get_str("name").unwrap(), "Bob");
+        assert!(
+            matches!(doc.get("_id"), Some(bson::Bson::ObjectId(oid)) if oid.to_hex() == id),
+            "the id became {:?}",
+            doc.get("_id")
+        );
+
+        // A string id that merely looks like an ObjectId stays a string.
+        let hex = "0123456789abcdef01234567";
+        execute_command(&db, &format!(r#"insert {{"_id": "{hex}", "n": 1}}"#)).unwrap();
+        execute_command(&db, &format!(r#"update {hex} {{"n": 2}}"#)).unwrap();
+        let doc = db.find(hex).unwrap().unwrap();
+        assert_eq!(doc.get("_id"), Some(&bson::Bson::String(hex.to_string())));
     }
 
     #[test]
