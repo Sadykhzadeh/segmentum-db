@@ -144,23 +144,22 @@ fn handle_select(db: &Database, args: &str) -> Result<String, CommandError> {
         }
     }
 
-    // Case 2: select or select * - show all documents in table
-    let docs = db.get_all_documents()?;
-
-    if docs.is_empty() {
+    // Case 2: select or select * - show all documents in table. Only the
+    // documents that are shown are read.
+    let scan = db.scan_prefix("");
+    let total_docs = scan.len();
+    if total_docs == 0 {
         return Ok("No documents in database.".to_string());
     }
 
-    let total_docs = docs.len();
     let show_all = args == "*";
     let limited = !show_all && total_docs > DEFAULT_LIMIT;
-    let docs_to_show = if limited {
-        &docs[..DEFAULT_LIMIT]
-    } else {
-        &docs[..]
-    };
+    let docs_to_show = scan
+        .take(if limited { DEFAULT_LIMIT } else { total_docs })
+        .map(|item| item.map(|(_, doc)| doc))
+        .collect::<Result<Vec<_>, DbError>>()?;
 
-    let table = render_table(docs_to_show);
+    let table = render_table(&docs_to_show);
     let mut output = format!("{}\n\n", table);
 
     if limited {
