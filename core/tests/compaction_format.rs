@@ -258,3 +258,92 @@ fn compaction_refuses_a_record_that_no_longer_verifies() {
     let report = db.verify().unwrap();
     assert!(!report.is_clean());
 }
+
+/// Documents of every size, written in an order that is not their key order,
+/// updated and deleted: compaction reads the live records in key order, some
+/// of them many to a call and some on their own, and must copy each one's own
+/// bytes.
+#[test]
+fn compaction_keeps_documents_of_every_size_written_out_of_key_order() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let mut db = Database::open(&path).unwrap();
+    db.set_sync_on_write(false);
+    let n = 1000usize;
+    let pad = |i: usize| match i % 97 {
+        // Larger than the read-ahead of a scan, so these are read alone.
+        0 => 70_000,
+        1 => 0,
+        r => (i * 37) % 3000 + r,
+    };
+    for i in 0..n {
+        let k = (i * 7919) % n;
+        db.insert(doc! { "_id": format!("k{k:04}"), "i": k as i64, "pad": "x".repeat(pad(k)) })
+            .unwrap();
+    }
+    for k in (0..n).step_by(7) {
+        db.update(
+            doc! { "_id": format!("k{k:04}"), "i": -(k as i64), "pad": "y".repeat(pad(k + 1)) },
+        )
+        .unwrap();
+    }
+    for k in (0..n).step_by(4) {
+        db.delete(&format!("k{k:04}")).unwrap();
+    }
+    let before: State = state_of(&mut db);
+    assert!(before.len() < n);
+
+    db.compact().unwrap();
+    assert_eq!(state_of(&mut db), before);
+    assert!(db.verify().unwrap().is_clean());
+    drop(db);
+
+    let mut db = Database::open(&path).unwrap();
+    assert_eq!(state_of(&mut db), before);
+}
+
+/// The record that is damaged is the one the error names, also when it lies
+/// in the middle of a run of records that compaction reads together.
+#[test]
+fn compaction_names_the_damaged_record_among_its_neighbours() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let db = Database::open(&path).unwrap();
+    db.set_sync_on_write(false);
+    let mut batch = segmentum::WriteBatch::new();
+    for i in 0..200 {
+        batch
+            .insert(doc! { "_id": format!("doc-{i:03}"), "pad": "p".repeat(30) })
+            .unwrap();
+    }
+    db.commit(batch).unwrap();
+    db.sync().unwrap();
+    let len = fs::metadata(&path).unwrap().len();
+
+    // Find the record of doc-100 by its key and flip a bit in its document.
+    let bytes = fs::read(&path).unwrap();
+    let key = b"doc-100";
+    let at = bytes
+        .windows(key.len())
+        .position(|w| w == key)
+        .expect("the key is in the file") as u64
+        + key.len() as u64
+        + 4
+        + 8;
+    let mut f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    f.seek(SeekFrom::Start(at)).unwrap();
+    f.write_all(&[0xAB]).unwrap();
+    drop(f);
+
+    match db.compact() {
+        Err(DbError::CorruptedData { reason, .. }) => {
+            assert!(reason.contains("'doc-100'"), "{reason}");
+        }
+        other => panic!("expected CorruptedData, got {other:?}"),
+    }
+    assert_eq!(fs::metadata(&path).unwrap().len(), len);
+    assert!(!compact_path(&path).exists());
+    assert!(db.find("doc-099").unwrap().is_some());
+}

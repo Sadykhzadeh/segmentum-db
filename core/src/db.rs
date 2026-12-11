@@ -2897,7 +2897,8 @@ fn write_compacted(
 
     // Copy live records in key order, so that in the new file the documents
     // of a prefix or a range lie next to each other and a scan reads them
-    // many to a call. The source is read with a positional read per record.
+    // many to a call. The source is read with positional reads, one per run
+    // of records that lie close together.
     let src = state.files.reader();
     let mut out = BufWriter::with_capacity(COMPACT_BUF, io.writer(&new_file));
     // A compacted file is a different file: every offset has moved. It gets
@@ -2914,41 +2915,67 @@ fn write_compacted(
     let mut out_pos = HEADER_SIZE as u64;
     let mut new_index: Index = Index::new();
 
-    let mut op = Vec::new();
+    // Records that lie close together in the old file are read with one call,
+    // as a scan reads them: a run is a record and the ones after it, in key
+    // order, for as long as the span they cover stays mostly records.
+    let mut window: Vec<u8> = Vec::new();
+    let mut run: Vec<(&String, &IndexEntry)> = Vec::new();
     let mut frame = FrameBuilder::new();
     // Documents of the frame being built: key, offset in the frame, size.
     let mut pending: Vec<(&String, usize, u32)> = Vec::new();
-    for (id, entry) in &state.index {
-        let op_len = put_op_len(id.len(), entry.size as usize);
-        io.check("compaction read")?;
-        op.resize(op_len, 0);
-        read_exact_at(src, &mut op, entry.offset)?;
-        // Never copy a record that does not verify: re-framing it would
-        // give damaged data a fresh, valid checksum.
-        check_put_op(&op, id, entry.size as usize).map_err(|reason| {
-            DbError::CorruptedData {
-                offset: entry.offset,
-                reason: format!(
-                    "{reason} (document '{id}'); compaction stopped and the database file was not changed"
-                ),
+    let mut entries = state.index.iter().peekable();
+    while let Some(first) = entries.next() {
+        let len = put_op_len(first.0.len(), first.1.size as usize) as u64;
+        let (mut lo, mut hi, mut useful) = (first.1.offset, first.1.offset + len, len);
+        run.clear();
+        run.push(first);
+        while let Some(&(next_id, next)) = entries.peek() {
+            let len = put_op_len(next_id.len(), next.size as usize) as u64;
+            let (new_lo, new_hi) = (lo.min(next.offset), hi.max(next.offset + len));
+            let span = new_hi - new_lo;
+            if span > READ_AHEAD as u64 || span > 2 * (useful + len) + 4096 {
+                break;
             }
-        })?;
-
-        let full = frame.operation_count() >= COMPACT_BATCH_OPS
-            || (frame.operation_count() > 0 && frame.payload_len() + op_len > COMPACT_BATCH_BYTES);
-        if full {
-            let full_frame = std::mem::replace(&mut frame, FrameBuilder::new());
-            write_frame(
-                full_frame,
-                &mut pending,
-                &mut out,
-                &mut new_index,
-                &mut out_pos,
-                &mut tail,
-            )?;
+            (lo, hi, useful) = (new_lo, new_hi, useful + len);
+            run.push((next_id, next));
+            entries.next();
         }
-        let offset = frame.push_encoded(&op)?;
-        pending.push((id, offset, entry.size));
+        io.check("compaction read")?;
+        window.resize((hi - lo) as usize, 0);
+        read_exact_at(src, &mut window, lo)?;
+
+        for &(id, entry) in &run {
+            let op_len = put_op_len(id.len(), entry.size as usize);
+            let from = (entry.offset - lo) as usize;
+            let op = &window[from..from + op_len];
+            // Never copy a record that does not verify: re-framing it would
+            // give damaged data a fresh, valid checksum.
+            check_put_op(op, id, entry.size as usize).map_err(|reason| {
+                DbError::CorruptedData {
+                    offset: entry.offset,
+                    reason: format!(
+                        "{reason} (document '{id}'); compaction stopped and the database file was not changed"
+                    ),
+                }
+            })?;
+
+            let full = frame.operation_count() >= COMPACT_BATCH_OPS
+                || (frame.operation_count() > 0
+                    && frame.payload_len() + op_len > COMPACT_BATCH_BYTES);
+            if full {
+                let full_frame = std::mem::replace(&mut frame, FrameBuilder::new());
+                write_frame(
+                    full_frame,
+                    &mut pending,
+                    &mut out,
+                    &mut new_index,
+                    &mut out_pos,
+                    &mut tail,
+                )?;
+            }
+            let offset = frame.push_encoded(op)?;
+            pending.push((id, offset, entry.size));
+        }
     }
     if frame.operation_count() > 0 {
         write_frame(
