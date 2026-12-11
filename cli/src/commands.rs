@@ -372,10 +372,10 @@ fn describe_report(report: VerifyReport) -> Result<String, CommandError> {
         .into());
     }
     Ok(format!(
-        "Verification:
-         ├─ Format version: {}
-         ├─ Frames: {} ({} operations: {} puts, {} deletes)
-         ├─ Verified: {} of {} bytes
+        "Verification:\n\
+         ├─ Format version: {}\n\
+         ├─ Frames: {} ({} operations: {} puts, {} deletes)\n\
+         ├─ Verified: {} of {} bytes\n\
          └─ ✓ Every checksum verified",
         report.format_version,
         report.frames,
@@ -620,6 +620,21 @@ mod tests {
         let result = execute_command(&db, "verify").unwrap();
         assert!(result.contains("Frames: 2 (2 operations: 1 puts, 1 deletes)"));
         assert!(result.contains("Every checksum verified"));
+    }
+
+    #[test]
+    fn test_verify_and_info_lines_start_at_the_left_edge() {
+        let (db, _dir) = create_test_db();
+        execute_command(&db, r#"insert {"_id": "a", "value": 1}"#).unwrap();
+        for command in ["verify", "info"] {
+            let result = execute_command(&db, command).unwrap();
+            for line in result.lines() {
+                assert!(
+                    !line.starts_with(char::is_whitespace),
+                    "{command}: indented line {line:?}"
+                );
+            }
+        }
     }
 
     #[test]
