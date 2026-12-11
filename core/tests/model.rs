@@ -509,6 +509,32 @@ impl Harness {
         assert_eq!(read(self.db().range(..)), want, "step {step}");
     }
 
+    /// `contains` and `get_many` against the model, with ids in an order of
+    /// their own, some repeated and some that are not there.
+    fn check_point_reads(&mut self, step: usize) {
+        let mut rng = Rng::new(step as u64 * 104_729 + 5);
+        let ids: Vec<String> = (0..12)
+            .map(|_| format!("id-{}", rng.below(ID_POOL + 6)))
+            .collect();
+        let want: Vec<Option<Vec<u8>>> = ids.iter().map(|id| self.model.get(id).cloned()).collect();
+        let db = self.db();
+        for (id, want) in ids.iter().zip(&want) {
+            assert_eq!(
+                db.contains(id),
+                want.is_some(),
+                "contains {id}, step {step}"
+            );
+        }
+        let got: Vec<Option<Vec<u8>>> = db
+            .get_many(&ids)
+            .unwrap()
+            .iter()
+            .map(|doc| doc.as_ref().map(bytes_of))
+            .collect();
+        assert_eq!(got, want, "get_many {ids:?}, step {step}");
+        assert!(db.get_many::<&str>(&[]).unwrap().is_empty());
+    }
+
     fn check(&mut self, step: usize) {
         let state = state_of(self.db());
         assert_eq!(state, self.model, "state differs after step {step}");
@@ -518,6 +544,7 @@ impl Harness {
         let all = self.db().get_all_documents().unwrap();
         assert_eq!(all.len(), self.model.len());
         self.check_scans(step);
+        self.check_point_reads(step);
     }
 }
 

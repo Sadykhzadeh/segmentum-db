@@ -215,6 +215,8 @@ consistent snapshot (see [Concurrency](#concurrency)):
 | `scan.ids_and_sizes()` | turns any of the scans above into its ids, each with the size in bytes of its BSON document, in the same order (and `.rev()`); no document is read |
 | `list()`, `get_all_documents()` | all ids, all documents, in key order |
 
+For single ids, `find(id)` reads one document, `contains(id)` asks the index whether it exists without reading anything, and `get_many(ids)` reads several in one call: the ids are looked up under one hold of the read lock, and the documents are read in file order, those that lie close together with one call, as a scan reads them.
+
 Each scan item is its own `Result`: a document that fails its checksum is an
 `Err` for that item and the iterator goes on, and `collect::<Result<Vec<_>>>()`
 stops at the first one. The iterator owns its snapshot, so it can be moved to

@@ -1723,6 +1723,79 @@ impl Database {
         read_document(files.reader(), id, entry).map(Some)
     }
 
+    /// True if a document with this `_id` exists. Only the index is consulted:
+    /// no document is read from disk, and the read lock is held for one lookup.
+    ///
+    /// ```
+    /// use bson::doc;
+    /// use segmentum::{Database, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// let db = Database::open(dir.path().join("contains.sdb"))?;
+    /// db.insert(doc! { "_id": "user/alice" })?;
+    /// assert!(db.contains("user/alice"));
+    /// assert!(!db.contains("user/bob"));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn contains(&self, id: &str) -> bool {
+        self.read_state().index.contains_key(id)
+    }
+
+    /// Reads several documents by `_id`: element `i` of the result is the
+    /// document of `ids[i]`, or `None` if there is none. The ids may come in
+    /// any order and may repeat.
+    ///
+    /// All the ids are looked up under one hold of the read lock, so they are
+    /// answered from one consistent moment (a batch committed meanwhile is
+    /// seen whole or not at all), and the bytes are read after it is released.
+    /// The reads are made in the order of the documents in the file, and
+    /// documents that lie close together are read with one call, as a scan
+    /// does, which is much cheaper than a `find` for each when they were
+    /// written together. Every record's checksum is verified; the first
+    /// document that fails is the error of the whole call.
+    ///
+    /// ```
+    /// use bson::doc;
+    /// use segmentum::{Database, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// let db = Database::open(dir.path().join("many.sdb"))?;
+    /// db.insert(doc! { "_id": "a", "n": 1 })?;
+    /// db.insert(doc! { "_id": "b", "n": 2 })?;
+    ///
+    /// let found = db.get_many(&["b", "missing", "a"])?;
+    /// assert_eq!(found[0].as_ref().unwrap().get_i32("n").unwrap(), 2);
+    /// assert!(found[1].is_none());
+    /// assert_eq!(found[2].as_ref().unwrap().get_i32("n").unwrap(), 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn get_many<S: AsRef<str>>(&self, ids: &[S]) -> Result<Vec<Option<Document>>> {
+        let (files, mut found) = {
+            let state = self.read_state();
+            let found: Vec<(usize, IndexEntry)> = ids
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, id)| state.index.get(id.as_ref()).map(|entry| (slot, *entry)))
+                .collect();
+            (Arc::clone(&state.files), found)
+        };
+        found.sort_by_key(|(_, entry)| entry.offset);
+        let mut taken = Taken::default();
+        for &(slot, entry) in &found {
+            taken.ids.push_str(ids[slot].as_ref());
+            taken.items.push((taken.ids.len(), entry));
+        }
+        let mut documents = vec![None; ids.len()];
+        for (item, &(slot, _)) in Scan::new(files, taken).zip(&found) {
+            documents[slot] = Some(item?.1);
+        }
+        Ok(documents)
+    }
+
     /// Deletes a document by `_id`. Physical bytes remain until compaction.
     pub fn delete(&self, id: &str) -> Result<bool> {
         {
@@ -1879,7 +1952,7 @@ impl Database {
     pub fn scan_prefix(&self, prefix: &str) -> Scan {
         let state = self.read_state();
         let entries = Taken::from_entries(prefix_entries(&state.index, prefix));
-        Scan::new(&state, entries)
+        Scan::new(Arc::clone(&state.files), entries)
     }
 
     /// The last `n` documents whose id starts with `prefix` (fewer if there are
@@ -1915,7 +1988,10 @@ impl Database {
         let end = prefix_end(prefix);
         let bounds = (Bound::Included(prefix), end.as_ref().map(String::as_str));
         let state = self.read_state();
-        Scan::new(&state, last_entries(&state.index, bounds, n))
+        Scan::new(
+            Arc::clone(&state.files),
+            last_entries(&state.index, bounds, n),
+        )
     }
 
     /// Reads the documents whose id lies in `bounds`, in key order, as one
@@ -1934,7 +2010,7 @@ impl Database {
         } else {
             Taken::from_entries(state.index.range::<str, _>(bounds))
         };
-        Scan::new(&state, entries)
+        Scan::new(Arc::clone(&state.files), entries)
     }
 
     /// The last `n` documents whose id lies in `bounds` (fewer if there are not
@@ -1954,7 +2030,7 @@ impl Database {
         } else {
             last_entries(&state.index, bounds, n)
         };
-        Scan::new(&state, entries)
+        Scan::new(Arc::clone(&state.files), entries)
     }
 
     /// Walks the committed part of the file and checks the header and every
@@ -2404,9 +2480,9 @@ impl Taken {
 }
 
 impl Scan {
-    fn new(state: &State, entries: Taken) -> Self {
+    fn new(files: Arc<Files>, entries: Taken) -> Self {
         Scan {
-            files: Arc::clone(&state.files),
+            files,
             front: 0,
             back: entries.items.len(),
             entries,
