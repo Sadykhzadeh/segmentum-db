@@ -1,0 +1,33 @@
+[package]
+name = "segmentum-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+crc32c = "0.6"
+tempfile = "3.27"
+segmentum = { path = "../core" }
+
+# Not a member of the root workspace: this crate has its own lock file, and the
+# library's does not change because of it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "open_file"
+path = "fuzz_targets/open_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_index"
+path = "fuzz_targets/snapshot_index.rs"
+test = false
+doc = false
+bench = false

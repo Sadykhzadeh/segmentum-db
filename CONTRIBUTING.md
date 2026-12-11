@@ -42,6 +42,29 @@ cargo run --release -p segmentum --example bench -- --concurrent
 
 `--keys`, `--scans`, `--snapshots`, `--compaction`, `--starvation` and `--recovery` run the other measurements. A change that claims to make something faster or slower needs a figure from this benchmark, with the machine and the command, in the pull request. Figures in the README are medians of several runs with their conditions stated; keep it that way.
 
+### Fuzzing
+
+The file parser and the index snapshot loader read bytes that may be damaged, so they have two fuzz targets, in `fuzz/` (a crate of its own, outside the workspace, with its own lock file):
+
+- `open_file` writes the input to a file and runs `Database::verify_file` and `Database::open` on it. Both must return `Ok` or `Err` and never panic, hang or grow without bound; a file that `verify_file` calls clean must open; a file that opened must verify clean afterwards (a torn tail having been cut) and open again with the same ids.
+- `snapshot_index` puts the input next to a valid log as its `.index` file. Open must succeed, and give the documents a full walk of the log gives.
+
+The first byte of an input is a mode, the rest are the bytes of the file. Bit 0 of the mode recomputes the checksums that the bytes still allow before the file is used, so that a mutated file gets past them to the checks behind (a fuzzer cannot guess a CRC-32C; with it a snapshot may lie about its entries, which its checksum is not meant to catch, so only the absence of a panic is checked). Mode 3 also compacts the database.
+
+The same checks run as an ordinary test, `core/tests/fuzz`, on mutated copies of valid files made with a seeded generator: 1,500 inputs for the first target and 20,000 for the second, or the number in `SEGMENTUM_FUZZ_INPUTS`. To run longer, or under cargo-fuzz (nightly Rust and `cargo install cargo-fuzz`):
+
+```bash
+SEGMENTUM_FUZZ_INPUTS=200000 cargo test --release -p segmentum --test fuzz
+
+# valid files as the starting corpus, then the fuzzer
+SEGMENTUM_FUZZ_SEEDS=/tmp/seeds cargo test -p segmentum --test fuzz -- --ignored write_seed_corpus
+cd fuzz
+cargo +nightly fuzz run open_file /tmp/seeds/open_file -- -max_len=16384
+cargo +nightly fuzz run snapshot_index /tmp/seeds/snapshot_index -- -max_len=16384
+```
+
+Whatever the fuzzer finds is a bug to fix: minimise the input with `cargo fuzz tmin`, add a regression test that fails without the fix, and fix it.
+
 ## What a change needs
 
 - **Tests.** A bug fix has a test that fails without the fix. A new behaviour has tests for it and for its edges. The existing tests that flip every bit of a file, fail every file operation of a commit and compare against a `BTreeMap` model are the model to follow for anything that touches the file or the index.
