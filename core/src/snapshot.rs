@@ -149,7 +149,12 @@ pub fn decode(bytes: &[u8]) -> Result<Snapshot, &'static str> {
     if (covered == HEADER_SIZE as u64) != (tail.frame_start == 0) {
         return Err("snapshot's last frame does not fit its covered end");
     }
-    if tail.frame_start != 0 && tail.frame_start + FRAME_OVERHEAD as u64 > covered {
+    if tail.frame_start != 0
+        && tail
+            .frame_start
+            .checked_add(FRAME_OVERHEAD as u64)
+            .is_none_or(|end| end > covered)
+    {
         return Err("snapshot's last frame does not fit its covered end");
     }
 
@@ -346,6 +351,22 @@ mod tests {
         }
         for len in 0..good.len() {
             assert!(decode(&good[..len]).is_err(), "length {len}");
+        }
+    }
+
+    #[test]
+    fn a_last_frame_that_starts_at_the_end_of_the_offsets_is_refused() {
+        let (index, _) = sample();
+        for frame_start in [u64::MAX, u64::MAX - 27, u64::MAX - 100] {
+            let tail = Tail {
+                frame_start,
+                anchor: 1,
+            };
+            let bytes = encode(7, 200, tail, &index);
+            assert_eq!(
+                decode(&bytes).err(),
+                Some("snapshot's last frame does not fit its covered end")
+            );
         }
     }
 
