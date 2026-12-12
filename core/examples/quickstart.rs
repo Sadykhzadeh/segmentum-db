@@ -13,8 +13,12 @@ fn main() -> Result<()> {
     let mut batch = WriteBatch::new();
     batch.insert(doc! { "_id": "user/bob", "age": 25 })?;
     batch.insert(doc! { "_id": "user/carol", "age": 35 })?;
-    batch.update(doc! { "_id": &id, "name": "Alice", "age": 31 });
+    // Update the document as it was read: its `_id` stays the ObjectId.
+    let mut alice = db.find(&id)?.expect("just inserted");
+    alice.insert("age", 31);
+    batch.update(alice);
     db.commit(batch)?;
+    assert!(db.find(&id)?.unwrap().get_object_id("_id").is_ok());
 
     // Everything whose id starts with a prefix, in key order.
     for item in db.scan_prefix("user/") {

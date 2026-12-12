@@ -6,8 +6,8 @@ fn main() -> Result<()> {
 
     // Two inserts that are written, and survive a crash, together.
     let mut batch = WriteBatch::new();
-    let bolts = batch.insert(doc! { "item": "bolt", "stock": 100 })?;
-    let nuts = batch.insert(doc! { "item": "nut", "stock": 40 })?;
+    let bolts = batch.insert(doc! { "_id": "stock/bolt", "item": "bolt", "stock": 100 })?;
+    let nuts = batch.insert(doc! { "_id": "stock/nut", "item": "nut", "stock": 40 })?;
     db.commit(batch)?;
 
     // Move stock between the two: both updates happen or neither does.

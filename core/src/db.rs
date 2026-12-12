@@ -1651,7 +1651,7 @@ impl Database {
     /// let db = Database::open(dir.path().join("shop.sdb"))?;
     ///
     /// let mut batch = WriteBatch::new();
-    /// let bolt = batch.insert(doc! { "item": "bolt", "stock": 100 })?;
+    /// let bolt = batch.insert(doc! { "_id": "bolt", "item": "bolt", "stock": 100 })?;
     /// batch.insert(doc! { "_id": "nut", "stock": 40 })?;
     /// db.commit(batch)?;
     ///
