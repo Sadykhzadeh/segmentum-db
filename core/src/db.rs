@@ -899,12 +899,17 @@ impl Database {
     /// committed state at the moment the index is copied.
     ///
     /// What it costs: the index is serialised into memory under the shared
-    /// lock that readers use, so readers are not held up at all, and a commit
-    /// that wants to apply its changes waits for that copy (measured in the
-    /// benchmark: about 0.1 s per million keys). Then the log is synced, the
-    /// snapshot is written to a temporary file, synced, renamed over the old
-    /// snapshot and the directory is synced, all without any lock. Writers
-    /// are not blocked by that part, and committing goes on meanwhile.
+    /// lock that readers use, so readers that are already inside it are not
+    /// held up. A commit that wants to apply its changes waits for that copy
+    /// (134 ms for a million random-looking keys on Windows, about 0.1 s per
+    /// million keys in the benchmark), and a reader that arrives while that
+    /// commit waits is held back behind it on platforms whose lock prefers a
+    /// waiting writer: with a reader and a writer running, the worst `find`
+    /// during a checkpoint of a million keys took 75 ms (83 ms on Linux) and
+    /// the worst commit 3.9 ms (18.6 ms on Linux), see the README. Then the
+    /// log is synced, the snapshot is written to a temporary file, synced,
+    /// renamed over the old snapshot and the directory is synced, all without
+    /// any lock: readers and writers go on meanwhile.
     ///
     /// The file is replaced atomically: a crash or an error at any point
     /// leaves the previous snapshot or none, never a partial one that would
