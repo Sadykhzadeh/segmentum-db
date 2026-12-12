@@ -1,7 +1,7 @@
 //! Integration tests for document and ID validation.
 
-use bson::doc;
-use segmentum::{Database, DbError, MAX_DOCUMENT_SIZE, MAX_ID_LENGTH};
+use bson::{Document, doc};
+use segmentum::{Database, DbError, MAX_DOCUMENT_SIZE, MAX_ID_LENGTH, WriteBatch};
 use tempfile::tempdir;
 
 #[test]
@@ -235,4 +235,45 @@ fn test_validation_persists_across_reopens() {
         db.insert(doc! { "_id": "another", "value": 100 }).unwrap();
         assert_eq!(db.count(), 2);
     }
+}
+
+#[test]
+fn a_document_that_cannot_be_encoded_is_invalid_and_writes_nothing() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("invalid.sdb");
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "kept" }).unwrap();
+    let len = std::fs::metadata(&path).unwrap().len();
+
+    // A field name cannot contain a NUL byte.
+    let mut bad = Document::new();
+    bad.insert("_id", "bad");
+    bad.insert("a\0b", 1);
+    assert!(matches!(
+        db.insert(bad.clone()),
+        Err(DbError::InvalidDocument(_))
+    ));
+    assert!(matches!(
+        db.put(bad.clone()),
+        Err(DbError::InvalidDocument(_))
+    ));
+    assert!(matches!(
+        db.update(doc! { "_id": "kept", "a\0b": 1 }),
+        Err(DbError::InvalidDocument(_))
+    ));
+
+    // In a batch the error names the operation, and the good ones before it
+    // are not written either.
+    let mut batch = WriteBatch::new();
+    batch.insert(doc! { "_id": "fine" }).unwrap();
+    batch.insert(bad).unwrap();
+    match db.commit(batch) {
+        Err(DbError::BatchOperation {
+            index: 1, source, ..
+        }) => assert!(matches!(*source, DbError::InvalidDocument(_))),
+        other => panic!("expected the batch to fail at operation 1, got {other:?}"),
+    }
+
+    assert_eq!(db.ids(), ["kept"]);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
 }

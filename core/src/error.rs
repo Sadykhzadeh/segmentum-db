@@ -8,7 +8,8 @@ pub enum DbError {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// A document could not be encoded or decoded as BSON.
+    /// A stored document could not be decoded as BSON, although its checksum
+    /// verified.
     #[error("BSON error: {0}")]
     Bson(#[from] bson::error::Error),
 
@@ -38,7 +39,8 @@ pub enum DbError {
     /// The id is longer than [`MAX_ID_LENGTH`](crate::MAX_ID_LENGTH) bytes.
     #[error("Document ID '{id}' is too long ({length} bytes). Maximum length is {max} bytes")]
     IdTooLong {
-        /// The id, in full.
+        /// The id, cut after its first 50 bytes (on a character boundary) with
+        /// `...` added, if it is longer than that.
         id: String,
         /// Its length in bytes.
         length: usize,
@@ -67,7 +69,8 @@ pub enum DbError {
         reason: String,
     },
 
-    /// A stored document is not valid BSON.
+    /// A document could not be encoded as BSON, for example because the name
+    /// of one of its fields contains a NUL byte.
     #[error("Invalid BSON document: {0}")]
     InvalidDocument(String),
 
