@@ -59,6 +59,7 @@ Minimum supported Rust versions, measured: 1.91 for the library (`segmentum`) an
 - `select` and `scan` show every field of a document, including one whose name sorts before `_id`, such as one that starts with a capital letter or a digit.
 - `select` reads only the 50 documents it shows (all of them for `select *`), as `scan` does, where it read and decoded every document first: on 300,000 documents it took 435 ms and takes 21 ms (release build, WSL2, median of 7). A damaged record beyond the first 50 no longer stops it.
 - `update` keeps the ObjectId of a document that was stored without an `_id`, where it turned the id into a string.
+- `update` writes the `_id` first in the document, as `insert` of a document with an `_id` leaves it, where it came last.
 - `put <JSON>` stores a document under its `_id` whether or not it exists, and `backup <path>` writes a consistent copy of the database with its own index snapshot.
 
 ### Performance

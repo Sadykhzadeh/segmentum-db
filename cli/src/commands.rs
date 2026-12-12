@@ -98,11 +98,15 @@ fn handle_update(db: &Database, args: &str) -> Result<String, CommandError> {
             .filter(|stored| *stored == oid),
         Err(_) => None,
     };
+    // The id goes first, where `insert` of a document with an `_id` leaves it.
+    let mut updated = bson::Document::new();
     match stored_oid {
-        Some(oid) => doc.insert("_id", oid),
-        None => doc.insert("_id", id),
+        Some(oid) => updated.insert("_id", oid),
+        None => updated.insert("_id", id),
     };
-    db.update(doc)?;
+    doc.remove("_id");
+    updated.extend(doc);
+    db.update(updated)?;
     Ok(format!("Updated doc {}", id))
 }
 
@@ -645,6 +649,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_update_puts_the_id_first() {
+        let (db, _dir) = create_test_db();
+        execute_command(
+            &db,
+            r#"insert {"_id": "user-1", "name": "Alice", "age": 30}"#,
+        )
+        .unwrap();
+        execute_command(&db, r#"update user-1 {"name": "Alice", "age": 31}"#).unwrap();
+        assert_eq!(
+            execute_command(&db, "select user-1").unwrap(),
+            r#"{ "_id": "user-1", "name": "Alice", "age": 31 }"#
+        );
+
+        // An `_id` in the JSON is replaced by the id of the command.
+        execute_command(&db, r#"update user-1 {"age": 32, "_id": "other"}"#).unwrap();
+        assert_eq!(
+            execute_command(&db, "select user-1").unwrap(),
+            r#"{ "_id": "user-1", "age": 32 }"#
+        );
     }
 
     #[test]
