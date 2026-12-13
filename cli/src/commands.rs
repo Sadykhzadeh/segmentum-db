@@ -297,7 +297,7 @@ fn format_bson_value(value: &bson::Bson) -> String {
         }
         bson::Bson::Int32(i) => i.to_string(),
         bson::Bson::Int64(i) => i.to_string(),
-        bson::Bson::Double(d) => format!("{:.2}", d),
+        bson::Bson::Double(d) => format!("{d:?}"),
         bson::Bson::Boolean(b) => b.to_string(),
         bson::Bson::Null => "null".to_string(),
         bson::Bson::Array(arr) => {

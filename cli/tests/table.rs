@@ -38,3 +38,24 @@ fn fields_whose_names_sort_before_the_id_are_shown() {
         }
     }
 }
+
+#[test]
+fn doubles_are_shown_with_their_shortest_round_trip_digits() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("doubles.sdb")).unwrap();
+    execute_command(
+        &db,
+        r#"put {"_id": "a", "small": 0.001, "third": 0.3333333333333333, "whole": 2.0, "big": 1e300, "tiny": 1.5e-7}"#,
+    )
+    .unwrap();
+    let out = execute_command(&db, "select").unwrap();
+    for shown in [
+        "small: 0.001",
+        "third: 0.3333333333333333",
+        "whole: 2.0",
+        "big: 1e300",
+        "tiny: 1.5e-7",
+    ] {
+        assert!(out.contains(shown), "{shown} missing from\n{out}");
+    }
+}
