@@ -2918,7 +2918,9 @@ fn write_compacted(
     out.write_all(&header)?;
     let mut tail = header_tail(&header);
     let mut out_pos = HEADER_SIZE as u64;
-    let mut new_index: Index = Index::new();
+    // The entries come in key order, so the index is built from them in one
+    // pass at the end (see `BTreeMap::from_iter`) instead of by inserts.
+    let mut new_entries: Vec<(String, IndexEntry)> = Vec::with_capacity(state.index.len());
 
     // Records that lie close together in the old file are read with one call,
     // as a scan reads them: a run is a record and the ones after it, in key
@@ -2973,7 +2975,7 @@ fn write_compacted(
                     full_frame,
                     &mut pending,
                     &mut out,
-                    &mut new_index,
+                    &mut new_entries,
                     &mut out_pos,
                     &mut tail,
                 )?;
@@ -2987,7 +2989,7 @@ fn write_compacted(
             frame,
             &mut pending,
             &mut out,
-            &mut new_index,
+            &mut new_entries,
             &mut out_pos,
             &mut tail,
         )?;
@@ -3007,7 +3009,7 @@ fn write_compacted(
             id,
             _lock: Arc::clone(&state.files._lock),
         }),
-        new_index,
+        new_entries.into_iter().collect(),
         out_pos,
         tail,
     ))
@@ -3211,7 +3213,7 @@ fn write_frame(
     frame: FrameBuilder,
     pending: &mut Vec<(&String, usize, u32)>,
     out: &mut impl Write,
-    index: &mut Index,
+    entries: &mut Vec<(String, IndexEntry)>,
     out_pos: &mut u64,
     tail: &mut Tail,
 ) -> Result<()> {
@@ -3222,13 +3224,13 @@ fn write_frame(
         anchor: u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap()),
     };
     for (id, offset, size) in pending.drain(..) {
-        index.insert(
+        entries.push((
             id.clone(),
             IndexEntry {
                 offset: *out_pos + offset as u64,
                 size,
             },
-        );
+        ));
     }
     *out_pos += bytes.len() as u64;
     Ok(())
