@@ -128,6 +128,23 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: cargo test --all --locked
 
+  test-32bit:
+    # File offsets are u64 and memory sizes usize; on a 32-bit target every
+    # conversion between them has to hold.
+    name: Test (32-bit Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y gcc-multilib
+      - run: rustup toolchain install stable --profile minimal --target i686-unknown-linux-gnu
+      - run: cargo test --locked -p segmentum --target i686-unknown-linux-gnu
+
   msrv:
     name: MSRV (${{ matrix.name }}, Rust ${{ matrix.toolchain }})
     runs-on: ubuntu-latest
