@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0
+## 0.2.0 (2026-12-15)
 
 The first public release of Segmentum, an embeddable document database for Rust: BSON documents under string ids in one append-only file, with checksummed atomic commits, an ordered index and prefix scans, and a `Database` that many threads share.
 
