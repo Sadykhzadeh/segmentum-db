@@ -22,8 +22,16 @@ fn typed(i: i64) -> Document {
     }
 }
 
-fn all(db: &Database) -> Vec<(String, Document)> {
-    db.scan_prefix("").map(Result::unwrap).collect()
+/// Every document as its bytes, so that the order of the fields counts too
+/// (two `Document`s with the same fields in another order compare equal).
+fn all(db: &Database) -> Vec<(String, Vec<u8>)> {
+    db.scan_prefix("")
+        .raw()
+        .map(|item| {
+            let (id, raw) = item.unwrap();
+            (id, raw.into_bytes())
+        })
+        .collect()
 }
 
 #[test]
@@ -97,7 +105,10 @@ fn import_replaces_by_id_and_skips_blank_lines() {
     let out = execute_command(&db, &format!("import {}", file.display())).unwrap();
     assert!(out.starts_with("Imported 3 documents"), "{out}");
     assert_eq!(db.count(), 3);
-    assert_eq!(db.find("a").unwrap().unwrap(), doc! { "_id": "a", "n": 1 });
+    assert_eq!(
+        db.find_raw("a").unwrap().unwrap().into_bytes(),
+        doc! { "_id": "a", "n": 1 }.to_vec().unwrap()
+    );
     assert_eq!(db.find("b").unwrap().unwrap().get_i64("n").unwrap(), 3);
 }
 
