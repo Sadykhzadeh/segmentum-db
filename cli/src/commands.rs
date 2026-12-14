@@ -1,4 +1,7 @@
-use segmentum::{Database, DbError, ProblemKind, VerifyReport, WriteBatch};
+use segmentum::{
+    Database, DbError, MAX_BATCH_BYTES, MAX_DOCUMENT_SIZE, MAX_ID_LENGTH, ProblemKind,
+    VerifyReport, WriteBatch,
+};
 use std::collections::BTreeSet;
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -16,6 +19,9 @@ pub enum CommandError {
     Json(serde_json::Error),
     /// The database refused the command.
     Db(DbError),
+    /// A commit of an import failed after `imported` documents had been
+    /// committed (a failure of the disk, say: every document was checked first).
+    ImportStopped { imported: usize, error: DbError },
     /// The file an export would write exists already.
     Exists(String),
     /// Line `line` of a file being imported is not a document; nothing was
@@ -32,6 +38,10 @@ impl std::fmt::Display for CommandError {
             CommandError::Usage(usage) => write!(f, "Usage: {usage}"),
             CommandError::Json(e) => write!(f, "Invalid document: {e}"),
             CommandError::Db(e) => e.fmt(f),
+            CommandError::ImportStopped { imported, error } => write!(
+                f,
+                "{error}; the import stopped after {imported} documents had been stored"
+            ),
             CommandError::Exists(path) => {
                 write!(
                     f,
@@ -191,14 +201,16 @@ fn handle_export(db: &Database, args: &str) -> Result<String, CommandError> {
     Ok(format!("Exported {count} documents to {args}"))
 }
 
-/// Documents an import commits together.
+/// Documents an import commits together, at most; a batch is also kept under
+/// the library's limit on the bytes of one commit.
 const IMPORT_BATCH: usize = 1000;
 
 /// `import <path>`: documents from a file of one JSON document per line, as
 /// `export` writes it (extended JSON, canonical or relaxed, or plain JSON).
 /// A document with an `_id` replaces the one stored under it; one without
-/// gets a new ObjectId. The whole file is parsed before anything is written,
-/// so a line that is not a document imports nothing.
+/// gets a new ObjectId. The whole file is read and every document checked
+/// (that it is an object, its `_id`, its size) before anything is written,
+/// so a bad line imports nothing.
 fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
         return Err(CommandError::Usage("import <path>"));
@@ -210,32 +222,80 @@ fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
     for (i, line) in read()?.enumerate() {
         let line = line.map_err(io)?;
         if !line.trim().is_empty() {
-            parse_line(&line, i + 1)?;
+            check_document(&parse_line(&line, i + 1)?, i + 1)?;
         }
     }
     let mut count = 0usize;
     let mut batch = WriteBatch::new();
+    let mut bytes = 0usize;
+    let commit = |batch: WriteBatch, count: &mut usize| {
+        let n = batch.len();
+        db.commit(batch)
+            .map_err(|error| CommandError::ImportStopped {
+                imported: *count,
+                error,
+            })?;
+        *count += n;
+        Ok::<_, CommandError>(())
+    };
     for (i, line) in read()?.enumerate() {
         let line = line.map_err(io)?;
         if line.trim().is_empty() {
             continue;
         }
         let doc = parse_line(&line, i + 1)?;
+        let op = check_document(&doc, i + 1)?;
+        if !batch.is_empty() && (batch.len() == IMPORT_BATCH || bytes + op > MAX_BATCH_BYTES) {
+            commit(std::mem::take(&mut batch), &mut count)?;
+            bytes = 0;
+        }
+        bytes += op;
         if doc.contains_key("_id") {
             batch.put(doc)?;
         } else {
             batch.insert(doc)?;
         }
-        if batch.len() == IMPORT_BATCH {
-            count += batch.len();
-            db.commit(std::mem::take(&mut batch))?;
-        }
     }
-    count += batch.len();
     if !batch.is_empty() {
-        db.commit(batch)?;
+        commit(batch, &mut count)?;
     }
     Ok(format!("Imported {count} documents from {args}"))
+}
+
+/// Checks a document of an import file as a commit would, and returns the
+/// bytes its operation takes in a commit, at most.
+fn check_document(doc: &bson::Document, number: usize) -> Result<usize, CommandError> {
+    let fail = |reason: String| CommandError::Import {
+        line: number,
+        reason,
+    };
+    // A document without an `_id` gets an ObjectId: 17 more bytes, and an id
+    // of 24 characters.
+    let (id_len, extra) = if doc.contains_key("_id") {
+        let id = WriteBatch::new()
+            .put(doc.clone())
+            .map_err(|e| fail(e.to_string()))?;
+        if id.is_empty() {
+            return Err(fail(DbError::EmptyId.to_string()));
+        }
+        if id.len() > MAX_ID_LENGTH {
+            return Err(fail(format!(
+                "the _id is {} bytes long, more than the {MAX_ID_LENGTH} allowed",
+                id.len()
+            )));
+        }
+        (id.len(), 0)
+    } else {
+        (24, 17)
+    };
+    let size = doc.to_vec().map_err(|e| fail(e.to_string()))?.len() + extra;
+    if size > MAX_DOCUMENT_SIZE as usize {
+        return Err(fail(format!(
+            "the document is {size} bytes, more than the {MAX_DOCUMENT_SIZE} allowed"
+        )));
+    }
+    // Kind, key length, document length and checksum, as the file format has them.
+    Ok(11 + id_len + size)
 }
 
 /// One line of an import file as a document.

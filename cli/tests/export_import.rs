@@ -85,6 +85,30 @@ fn a_bad_line_imports_nothing_and_names_the_line() {
     assert!(matches!(err, CommandError::Import { line: 4, .. }), "{err}");
     assert_eq!(db.count(), 0);
 
+    // Lines that are objects but not documents a commit takes: found before
+    // anything is written, even after more than one batch of good lines.
+    let good: String = (0..2_500)
+        .map(|i| format!("{{\"_id\": \"g{i}\"}}\n"))
+        .collect();
+    let long_id = "x".repeat(300);
+    for (bad, what) in [
+        ("{\"_id\": 5}".to_string(), "an integer _id"),
+        ("{\"_id\": \"\"}".to_string(), "an empty _id"),
+        (format!("{{\"_id\": \"{long_id}\"}}"), "a 300-byte _id"),
+        (
+            format!("{{\"big\": \"{}\"}}", "y".repeat(17 * 1024 * 1024)),
+            "a document over 16 MiB",
+        ),
+    ] {
+        std::fs::write(&file, format!("{good}{bad}\n")).unwrap();
+        let err = execute_command(&db, &format!("import {}", file.display())).unwrap_err();
+        assert!(
+            matches!(err, CommandError::Import { line: 2501, .. }),
+            "{what}: {err}"
+        );
+        assert_eq!(db.count(), 0, "{what}");
+    }
+
     std::fs::write(&file, "{\"_id\": \"a\"}\nnot json\n").unwrap();
     let err = execute_command(&db, &format!("import {}", file.display())).unwrap_err();
     assert!(matches!(err, CommandError::Import { line: 2, .. }), "{err}");
