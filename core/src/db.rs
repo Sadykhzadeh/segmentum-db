@@ -1701,7 +1701,11 @@ impl Database {
         self.commit_ops(batch.ops).map_err(CommitError::into_batch)
     }
 
-    /// Inserts a new document. If `_id` is missing, generates an ObjectId and returns its hex string.
+    /// Inserts a new document and returns its id. If `_id` is missing, an
+    /// ObjectId is generated, and its hex string returned.
+    ///
+    /// Fails with [`DbError::AlreadyExists`] if a document with that id is
+    /// stored; [`Database::put`] replaces it instead.
     pub fn insert(&self, doc: Document) -> Result<String> {
         let mut batch = WriteBatch::new();
         let id = batch.insert(doc)?;
@@ -1711,7 +1715,12 @@ impl Database {
         Ok(id)
     }
 
-    /// Updates an existing document (append-only). The provided document must have the same `_id`.
+    /// Replaces a stored document with `doc`, found by the `_id` in `doc`:
+    /// fields that `doc` does not have are gone afterwards.
+    ///
+    /// Fails with [`DbError::MissingId`] if `doc` has no `_id`, and with
+    /// [`DbError::NotFound`] if no document has that id; [`Database::put`]
+    /// inserts it instead.
     pub fn update(&self, doc: Document) -> Result<()> {
         let mut batch = WriteBatch::new();
         batch.update(doc);
@@ -1903,7 +1912,10 @@ impl Database {
         Ok(documents)
     }
 
-    /// Deletes a document by `_id`. Physical bytes remain until compaction.
+    /// Deletes a document by `_id`. Returns `Ok(true)` if it was there and
+    /// `Ok(false)` if it was not, in which case nothing is written; a missing id
+    /// is not an error here, unlike [`WriteBatch::delete`] in a batch. The
+    /// document's bytes stay in the file until compaction.
     pub fn delete(&self, id: &str) -> Result<bool> {
         {
             let mut writer = self.lock_writer();
