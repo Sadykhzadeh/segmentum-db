@@ -59,3 +59,73 @@ fn doubles_are_shown_with_their_shortest_round_trip_digits() {
         assert!(out.contains(shown), "{shown} missing from\n{out}");
     }
 }
+
+#[test]
+fn values_json_has_no_name_for_are_shown_in_the_forms_of_the_mongo_shell() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("types.sdb")).unwrap();
+    let blob = "A".repeat(1_400_000);
+    execute_command(
+        &db,
+        &format!(
+            r#"put {{"_id": "a",
+                "blob": {{"$binary": {{"base64": "{blob}", "subType": "00"}}}},
+                "small": {{"$binary": {{"base64": "AAECAwQ=", "subType": "80"}}}},
+                "uuid": {{"$binary": {{"base64": "EjRWeJCrEjRWeJCrEjRWeA==", "subType": "04"}}}},
+                "date": {{"$date": "2026-12-13T10:20:30.123Z"}},
+                "dec": {{"$numberDecimal": "1.50"}},
+                "ts": {{"$timestamp": {{"t": 1700000000, "i": 3}}}},
+                "re": {{"$regularExpression": {{"pattern": "^a.*z$", "options": "i"}}}},
+                "oid": {{"$oid": "0123456789abcdef01234567"}},
+                "sym": {{"$symbol": "s"}},
+                "code": {{"$code": "x + 1"}}}}"#
+        ),
+    )
+    .unwrap();
+    for command in ["select", "scan a"] {
+        let out = execute_command(&db, command).unwrap();
+        for shown in [
+            "blob: Binary(0, 1050000 bytes)",
+            "small: Binary(128, 5 bytes)",
+            "uuid: UUID(\"12345678-90ab-1234-5678-90ab12345678\")",
+            "date: ISODate(\"2026-12-13T10:20:30.123Z\")",
+            "dec: NumberDecimal(\"1.50\")",
+            "ts: Timestamp(1700000000, 3)",
+            "re: /^a.*z$/i",
+            "oid: ObjectId(\"0123456789abcdef01234567\")",
+            "sym: Symbol(\"s\")",
+            "code: Code(\"x + 1\")",
+        ] {
+            assert!(
+                out.contains(shown),
+                "{command}: {shown} missing from\n{out}"
+            );
+        }
+        assert!(
+            out.len() < 20_000,
+            "{command}: {} bytes of output",
+            out.len()
+        );
+    }
+}
+
+#[test]
+fn a_long_pattern_or_code_is_cut_with_an_ellipsis() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("long.sdb")).unwrap();
+    let long = "x".repeat(200);
+    execute_command(
+        &db,
+        &format!(
+            r#"put {{"_id": "a",
+                "re": {{"$regularExpression": {{"pattern": "{long}", "options": "i"}}}},
+                "code": {{"$code": "{long}"}}}}"#
+        ),
+    )
+    .unwrap();
+    let out = execute_command(&db, "select").unwrap();
+    let cut = format!("{}...", "x".repeat(47));
+    assert!(out.contains(&format!("re: /{cut}/i")), "{out}");
+    assert!(out.contains(&format!("code: Code(\"{cut}\")")), "{out}");
+    assert!(!out.contains(&"x".repeat(60)), "{out}");
+}

@@ -286,7 +286,10 @@ fn render_table(docs_to_show: &[bson::Document]) -> Table {
     table
 }
 
+/// A value of a table cell, in the forms the mongo shell uses for the values
+/// that JSON has no name for, and never longer than a short string is.
 fn format_bson_value(value: &bson::Bson) -> String {
+    use bson::spec::BinarySubtype;
     match value {
         bson::Bson::String(s) => {
             if s.len() > 50 {
@@ -295,6 +298,43 @@ fn format_bson_value(value: &bson::Bson) -> String {
                 format!("\"{}\"", s)
             }
         }
+        bson::Bson::Binary(bin) if bin.subtype == BinarySubtype::Uuid && bin.bytes.len() == 16 => {
+            let hex: String = bin.bytes.iter().map(|b| format!("{b:02x}")).collect();
+            format!(
+                "UUID(\"{}-{}-{}-{}-{}\")",
+                &hex[..8],
+                &hex[8..12],
+                &hex[12..16],
+                &hex[16..20],
+                &hex[20..]
+            )
+        }
+        bson::Bson::Binary(bin) => {
+            format!(
+                "Binary({}, {} bytes)",
+                u8::from(bin.subtype),
+                bin.bytes.len()
+            )
+        }
+        bson::Bson::DateTime(date) => match date.try_to_rfc3339_string() {
+            Ok(text) => format!("ISODate(\"{text}\")"),
+            Err(_) => format!("DateTime({})", date.timestamp_millis()),
+        },
+        bson::Bson::Decimal128(d) => format!("NumberDecimal(\"{d}\")"),
+        bson::Bson::Timestamp(t) => format!("Timestamp({}, {})", t.time, t.increment),
+        bson::Bson::RegularExpression(re) => format!(
+            "/{}/{}",
+            shorten(re.pattern.as_str()),
+            shorten(re.options.as_str())
+        ),
+        bson::Bson::Symbol(s) => format!("Symbol(\"{}\")", shorten(s)),
+        bson::Bson::JavaScriptCode(code) => format!("Code(\"{}\")", shorten(code)),
+        bson::Bson::JavaScriptCodeWithScope(with_scope) => format!(
+            "Code(\"{}\", {{{} fields}})",
+            shorten(&with_scope.code),
+            with_scope.scope.len()
+        ),
+        bson::Bson::Undefined => "undefined".to_string(),
         bson::Bson::Int32(i) => i.to_string(),
         bson::Bson::Int64(i) => i.to_string(),
         bson::Bson::Double(d) => format!("{d:?}"),
@@ -314,8 +354,20 @@ fn format_bson_value(value: &bson::Bson) -> String {
                 format!("{{{} fields}}", doc.len())
             }
         }
-        bson::Bson::ObjectId(oid) => oid.to_hex(),
+        bson::Bson::ObjectId(oid) => format!("ObjectId(\"{}\")", oid.to_hex()),
         _ => format!("{:?}", value),
+    }
+}
+
+/// At most 50 characters of `s`; a longer one is cut after 47 and ends in an
+/// ellipsis.
+fn shorten(s: &str) -> String {
+    match s.char_indices().nth(50) {
+        Some(_) => {
+            let end = s.char_indices().nth(47).map_or(s.len(), |(i, _)| i);
+            format!("{}...", &s[..end])
+        }
+        None => s.to_string(),
     }
 }
 
