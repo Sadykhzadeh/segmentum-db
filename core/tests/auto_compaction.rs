@@ -195,3 +195,33 @@ fn readers_and_scans_go_on_while_commits_compact() {
     let state: State = state_of(&mut db);
     assert_eq!(state.len(), 41);
 }
+
+#[test]
+fn a_policy_of_zeros_still_cannot_thrash() {
+    // No share and no floor: every commit would qualify. The growth since the
+    // last compaction still has to be an eighth of what it left, so the bytes
+    // compactions copy stay a bounded multiple of the bytes committed.
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let db = Database::open_with(&path, Options::new().auto_compaction(policy(0.0, 0))).unwrap();
+    db.set_sync_on_write(false);
+    let mut last_id = db.database_id();
+    let (mut compactions, mut copied) = (0, 0);
+    for i in 0..3000 {
+        db.insert(doc! { "_id": format!("k{i:05}"), "pad": "x".repeat(60) })
+            .unwrap();
+        if db.database_id() != last_id {
+            last_id = db.database_id();
+            compactions += 1;
+            copied += fs::metadata(&path).unwrap().len();
+        }
+    }
+    let committed = fs::metadata(&path).unwrap().len();
+    assert!(compactions > 10, "{compactions} compactions");
+    assert!(compactions < 150, "{compactions} compactions");
+    assert!(
+        copied < 10 * committed,
+        "{copied} bytes copied for {committed}"
+    );
+    assert_eq!(db.count(), 3000);
+}

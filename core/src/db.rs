@@ -745,8 +745,10 @@ impl Options {
     /// [`CompactionPolicy::default`]. The compaction runs in the committing
     /// thread, as if it had called [`Database::compact`]: readers go on,
     /// other writers wait for it. After one, the next automatic one waits until
-    /// the file has grown by the policy's `min_dead_bytes` again, so a policy
-    /// can never make the database compact over and over.
+    /// the file has grown by the policy's `min_dead_bytes` and by an eighth of
+    /// its size after that compaction, whichever is more, so no policy can
+    /// make the database compact over and over: compactions copy at most about
+    /// nine bytes for each byte committed.
     ///
     /// ```
     /// use bson::doc;
@@ -1095,9 +1097,15 @@ impl Database {
             let state = self.read_state();
             (state.len, dead_bytes(&state))
         };
+        // The file must also have grown since the last compaction, by the
+        // policy's floor and by an eighth of what that compaction left: a
+        // compaction copies at most that plus the growth, so whatever the
+        // policy (a share of 0.0 and a floor of 0 included), at most about
+        // nine bytes are copied per byte committed.
+        let compacted = self.compacted_len.load(Ordering::Relaxed);
         if dead < policy.min_dead_bytes
             || (dead as f64) < policy.min_dead_share * len as f64
-            || len < self.compacted_len.load(Ordering::Relaxed) + policy.min_dead_bytes
+            || len < compacted + policy.min_dead_bytes.max(compacted / 8)
             || self.compaction_running.swap(true, Ordering::Acquire)
         {
             return;

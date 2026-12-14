@@ -8,6 +8,7 @@ The library's changes are additions. In the `segmentum-cli` package's library, `
 
 - `Database::update_with(id, f)` reads a document, lets `f` change it and stores it with no other write in between, so a read-modify-write from several threads loses nothing.
 - `Database::find_raw`, `Database::get_many_raw` and `Scan::raw` read documents as the BSON bytes stored in the file (`bson::RawDocumentBuf`), checksums verified, without decoding them into a `Document`. A scan that reads one field from each document is several times faster this way.
+- Automatic compaction now also waits for the file to grow by an eighth of what the last compaction left. A policy with a tiny `min_dead_bytes` (`CompactionPolicy::new(0.0, 0)`, say) compacted after every commit, copying the whole database each time; now compactions copy at most about nine bytes per byte committed, whatever the policy.
 - Opening a directory fails with `ErrorKind::IsADirectory` before anything is created; on Windows it failed as "access is denied" and left a `.lock` file beside the directory.
 - `Scan` and `RawScan` implement `FusedIterator`, and they and the `Options` builder methods are `#[must_use]`: a scan that is never iterated, or options whose result is dropped, are a warning.
 - `Database`, `Scan` and `RawScan` implement `Debug` (the path and whether writes are stopped; the documents a scan has left), so a struct holding one can derive it.
