@@ -451,8 +451,8 @@ fn main() -> Result<()> {
 
 What is guaranteed:
 
-- **One writer at a time.** `insert`, `update`, `delete`, `commit` and `compact`
-  take turns on an internal mutex. A writer can wait for another writer; a
+- **One writer at a time.** `insert`, `update`, `put`, `delete`, `update_with`,
+  `commit` and `compact` take turns on an internal mutex. A writer can wait for another writer; a
   reader never waits for one.
 - **Readers never wait for an fsync.** A commit writes and syncs holding only
   the writer mutex. It takes the lock that guards the index for writing only
