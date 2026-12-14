@@ -5,8 +5,6 @@
 [![CI](https://github.com/Sadykhzadeh/segmentum-db/actions/workflows/ci.yml/badge.svg)](https://github.com/Sadykhzadeh/segmentum-db/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
-![Segmentum logo](./segmentum.png)
-
 Segmentum is an embeddable document database for Rust. It stores BSON documents under string ids in one append-only file, and finds them by id or by a prefix or range of ids.
 
 Every commit is atomic and checksummed, and with the default settings a crash costs at most the commit that was in flight. One `Database` is shared between threads: any number of readers, one writer at a time, and readers never wait for the writer's fsync.
