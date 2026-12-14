@@ -830,7 +830,9 @@ fn handle_help() -> Result<String, CommandError> {
   select [<id>|*]        Query and display documents
                          select          - show first 50 documents (or all if ≤50)
                          select user-123 - show one document by ID, as JSON
-                                           that put takes back
+                                           that put takes back (an Int64 small
+                                           enough comes back as an Int32;
+                                           export keeps every type)
                          select *        - show all documents without limit
 
   scan <prefix> [*]      Show the documents whose id starts with <prefix>, in key order
@@ -851,7 +853,9 @@ fn handle_help() -> Result<String, CommandError> {
                          starts from it instead of reading the whole log
 
   backup <path>          Write a consistent copy of the database to <path>
-                         (with its own index snapshot); reads and writes go on
+                         (with its own index snapshot); reads and writes go on.
+                         A file at <path> is replaced, unless it is a database
+                         that is open
 
   export <path>          Write every document to a new file <path>, one per line
                          as extended JSON that keeps every BSON type
