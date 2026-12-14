@@ -2,10 +2,20 @@
 
 ## Unreleased
 
-- A checkpoint that a compaction overtook (it copied the index of the old file and finished after the swap) no longer records its length in the old file as the snapshot mark of the new one, which could hold automatic snapshots back.
-- An automatic snapshot that fails (a full disk, a read-only directory) is tried again once the log has grown by the threshold once more, not after every commit; each try serialised the whole index.
-- The command-line tool has `export <path>` and `import <path>`: every document to a file of one extended-JSON document per line, and back, keeping every BSON type. Every document of an import is checked (that it is an object, its `_id`, its size) before anything is written, so a bad line imports nothing; `export` never overwrites an existing file.
+### Library
+
 - `Database::find_raw`, `Database::get_many_raw` and `Scan::raw` read documents as the BSON bytes stored in the file (`bson::RawDocumentBuf`), checksums verified, without decoding them into a `Document`. A scan that reads one field from each document is several times faster this way.
+- An automatic snapshot that fails (a full disk, a read-only directory) is tried again once the log has grown by the threshold once more, not after every commit; each try serialised the whole index.
+- A checkpoint that a compaction overtook (it copied the index of the old file and finished after the swap) no longer records its length in the old file as the snapshot mark of the new one, which could hold automatic snapshots back.
+
+### Command-line tool
+
+- `export <path>` and `import <path>`: every document to a file of one extended-JSON document per line, and back, keeping every BSON type and the order of the fields. Every document of an import is checked (that it is an object, its `_id`, its size) before anything is written, so a bad line imports nothing; `export` never overwrites an existing file.
+- `select <id>` prints the document as relaxed extended JSON, which `put` and `insert` take back, instead of bson's display form.
+- `update <id> <JSON>` takes ids that contain spaces, as `select` and `delete` do.
+- `count` without a prefix counts every document.
+- A script that starts with a byte order mark (Notepad, PowerShell 5.1) runs from its first line.
+- In the REPL, Ctrl-C drops the line being typed instead of leaving, and `#` comments in pasted lines are skipped.
 
 ## 0.2.0 (2026-12-15)
 
