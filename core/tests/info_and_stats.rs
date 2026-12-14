@@ -202,3 +202,24 @@ fn database_and_scans_implement_debug() {
         "RawScan(Scan { remaining: 3, .. })"
     );
 }
+
+/// Scans are fused iterators: after the end they keep returning `None`.
+#[test]
+fn scans_are_fused() {
+    fn fused<I: std::iter::FusedIterator>(_: &I) {}
+    let dir = tempfile::tempdir().unwrap();
+    let db = segmentum::Database::open(dir.path().join("fused.sdb")).unwrap();
+    db.insert(bson::doc! { "_id": "a" }).unwrap();
+    let mut scan = db.scan_prefix("");
+    fused(&scan);
+    assert!(scan.next().is_some());
+    for _ in 0..3 {
+        assert!(scan.next().is_none());
+        assert!(scan.next_back().is_none());
+    }
+    let mut raw = db.scan_prefix("").raw();
+    fused(&raw);
+    assert!(raw.next_back().is_some());
+    assert!(raw.next().is_none());
+    assert!(raw.next().is_none());
+}

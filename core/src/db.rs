@@ -2812,6 +2812,9 @@ impl DoubleEndedIterator for Scan {
 
 impl ExactSizeIterator for Scan {}
 
+/// Once it has returned `None`, from either end, it keeps doing so.
+impl std::iter::FusedIterator for Scan {}
+
 /// Shows how many documents the scan has left to return.
 impl fmt::Debug for Scan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -2882,6 +2885,9 @@ impl DoubleEndedIterator for RawScan {
 }
 
 impl ExactSizeIterator for RawScan {}
+
+/// Once it has returned `None`, from either end, it keeps doing so.
+impl std::iter::FusedIterator for RawScan {}
 
 /// Reads the put operation `entry` points to, unchecked.
 fn read_put_op(file: &File, id: &str, entry: IndexEntry) -> Result<Vec<u8>> {
