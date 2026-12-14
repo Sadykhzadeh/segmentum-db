@@ -1,0 +1,114 @@
+//! `export` writes every document as extended JSON and `import` reads it back
+//! with the same types, in one go or not at all.
+
+use bson::{Bson, DateTime, Document, binary::Binary, doc, oid::ObjectId, spec::BinarySubtype};
+use segmentum::Database;
+use segmentum_cli::commands::{CommandError, execute_command};
+use tempfile::tempdir;
+
+fn typed(i: i64) -> Document {
+    doc! {
+        "_id": format!("doc/{i:05}"),
+        "int32": i as i32,
+        "int64": i * 10_000_000_000,
+        "double": i as f64 + 0.5,
+        "string": format!("value {i}"),
+        "bool": i % 2 == 0,
+        "null": Bson::Null,
+        "date": DateTime::from_millis(1_700_000_000_000 + i),
+        "oid": ObjectId::from_bytes([i as u8; 12]),
+        "binary": Binary { subtype: BinarySubtype::Generic, bytes: vec![i as u8, 0, 255] },
+        "nested": { "list": [1, "two", { "three": 3.0 }] },
+    }
+}
+
+fn all(db: &Database) -> Vec<(String, Document)> {
+    db.scan_prefix("").map(Result::unwrap).collect()
+}
+
+#[test]
+fn export_then_import_gives_back_the_same_documents() {
+    let dir = tempdir().unwrap();
+    let from = Database::open(dir.path().join("from.sdb")).unwrap();
+    // More than one import batch.
+    for i in 0..2_500 {
+        from.insert(typed(i)).unwrap();
+    }
+    // An ObjectId _id, as insert gives a document without one.
+    let generated = from.insert(doc! { "plain": true }).unwrap();
+
+    let file = dir.path().join("dump.jsonl");
+    let out = execute_command(&from, &format!("export {}", file.display())).unwrap();
+    assert_eq!(
+        out,
+        format!("Exported 2501 documents to {}", file.display())
+    );
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(text.lines().count(), 2501);
+    assert!(text.contains(r#""int64":{"$numberLong":"10000000000"}"#));
+
+    let to = Database::open(dir.path().join("to.sdb")).unwrap();
+    let out = execute_command(&to, &format!("import {}", file.display())).unwrap();
+    assert_eq!(
+        out,
+        format!("Imported 2501 documents from {}", file.display())
+    );
+    assert_eq!(all(&to), all(&from));
+    assert!(
+        to.find(&generated)
+            .unwrap()
+            .unwrap()
+            .get_object_id("_id")
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_bad_line_imports_nothing_and_names_the_line() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
+    let file = dir.path().join("in.jsonl");
+    std::fs::write(
+        &file,
+        "{\"_id\": \"a\", \"n\": 1}\n\n{\"_id\": \"b\", \"n\": 2}\n[1, 2]\n{\"_id\": \"c\"}\n",
+    )
+    .unwrap();
+    let err = execute_command(&db, &format!("import {}", file.display())).unwrap_err();
+    assert!(matches!(err, CommandError::Import { line: 4, .. }), "{err}");
+    assert_eq!(db.count(), 0);
+
+    std::fs::write(&file, "{\"_id\": \"a\"}\nnot json\n").unwrap();
+    let err = execute_command(&db, &format!("import {}", file.display())).unwrap_err();
+    assert!(matches!(err, CommandError::Import { line: 2, .. }), "{err}");
+    assert_eq!(db.count(), 0);
+}
+
+#[test]
+fn import_replaces_by_id_and_skips_blank_lines() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
+    db.insert(doc! { "_id": "a", "old": true }).unwrap();
+    let file = dir.path().join("in.jsonl");
+    std::fs::write(
+        &file,
+        "{\"_id\": \"a\", \"n\": 1}\n   \n{\"n\": 2}\n{\"_id\": \"b\", \"n\": {\"$numberLong\": \"3\"}}\n",
+    )
+    .unwrap();
+    let out = execute_command(&db, &format!("import {}", file.display())).unwrap();
+    assert!(out.starts_with("Imported 3 documents"), "{out}");
+    assert_eq!(db.count(), 3);
+    assert_eq!(db.find("a").unwrap().unwrap(), doc! { "_id": "a", "n": 1 });
+    assert_eq!(db.find("b").unwrap().unwrap().get_i64("n").unwrap(), 3);
+}
+
+#[test]
+fn both_need_a_path() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
+    for command in ["export", "import"] {
+        let err = execute_command(&db, command).unwrap_err();
+        assert!(matches!(err, CommandError::Usage(_)), "{err}");
+    }
+    let err = execute_command(&db, "import /no/such/file.jsonl").unwrap_err();
+    assert!(matches!(err, CommandError::Db(_)), "{err}");
+}

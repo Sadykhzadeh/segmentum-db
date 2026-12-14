@@ -25,7 +25,7 @@ segmentum = { version = "0.2.0", path = "../core" }
 
 # Dependencies from the workspace
 log = { workspace = true }
-bson = { workspace = true, features = ["serde"] }
+bson = { workspace = true, features = ["serde", "serde_json-1"] }
 serde_json = { workspace = true }
 
 # Dependencies for the CLI

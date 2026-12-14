@@ -56,6 +56,7 @@ dependencies = [
  "rand",
  "serde",
  "serde_bytes",
+ "serde_json",
  "simdutf8",
  "thiserror",
  "time",

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The command-line tool has `export <path>` and `import <path>`: every document to a file of one extended-JSON document per line, and back, keeping every BSON type. An import is parsed whole before anything is written, so a bad line imports nothing.
 - `Database::find_raw` and `Scan::raw` read documents as the BSON bytes stored in the file (`bson::RawDocumentBuf`), checksums verified, without decoding them into a `Document`. A scan that reads one field from each document is several times faster this way.
 
 ## 0.2.0 (2026-12-15)

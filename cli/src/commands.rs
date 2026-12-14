@@ -1,5 +1,6 @@
-use segmentum::{Database, DbError, ProblemKind, VerifyReport};
+use segmentum::{Database, DbError, ProblemKind, VerifyReport, WriteBatch};
 use std::collections::BTreeSet;
+use std::io::{BufRead, Write};
 use std::path::Path;
 use tabled::{Table, Tabled, settings::Style};
 
@@ -15,6 +16,9 @@ pub enum CommandError {
     Json(serde_json::Error),
     /// The database refused the command.
     Db(DbError),
+    /// Line `line` of a file being imported is not a document; nothing was
+    /// imported.
+    Import { line: usize, reason: String },
 }
 
 impl std::fmt::Display for CommandError {
@@ -26,6 +30,12 @@ impl std::fmt::Display for CommandError {
             CommandError::Usage(usage) => write!(f, "Usage: {usage}"),
             CommandError::Json(e) => write!(f, "Invalid document: {e}"),
             CommandError::Db(e) => e.fmt(f),
+            CommandError::Import { line, reason } => {
+                write!(
+                    f,
+                    "Line {line} is not a document, nothing was imported: {reason}"
+                )
+            }
         }
     }
 }
@@ -59,6 +69,8 @@ pub fn execute_command(db: &Database, line: &str) -> Result<String, CommandError
         "delete" => handle_delete(db, rest),
         "compact" => handle_compact(db),
         "backup" => handle_backup(db, rest),
+        "export" => handle_export(db, rest),
+        "import" => handle_import(db, rest),
         "select" => handle_select(db, rest),
         "scan" => handle_scan(db, rest),
         "count" => handle_count(db, rest),
@@ -135,6 +147,93 @@ fn handle_backup(db: &Database, args: &str) -> Result<String, CommandError> {
     }
     let bytes = db.backup(args)?;
     Ok(format!("Backed up {} bytes to {}", bytes, args))
+}
+
+/// `export <path>`: every document, in key order, one per line as canonical
+/// extended JSON, which keeps every BSON type (an Int64 stays an Int64, a date
+/// a date), so that `import` gives back the same documents.
+fn handle_export(db: &Database, args: &str) -> Result<String, CommandError> {
+    if args.is_empty() {
+        return Err(CommandError::Usage("export <path>"));
+    }
+    let io = |e: std::io::Error| CommandError::Db(e.into());
+    let mut out = std::io::BufWriter::new(std::fs::File::create(args).map_err(io)?);
+    let mut count = 0usize;
+    for item in db.scan_prefix("") {
+        let (_, doc) = item?;
+        let json = bson::Bson::Document(doc).into_canonical_extjson();
+        serde_json::to_writer(&mut out, &json).map_err(|e| io(e.into()))?;
+        out.write_all(b"\n").map_err(io)?;
+        count += 1;
+    }
+    out.into_inner()
+        .map_err(|e| io(e.into_error()))?
+        .sync_all()
+        .map_err(io)?;
+    Ok(format!("Exported {count} documents to {args}"))
+}
+
+/// Documents an import commits together.
+const IMPORT_BATCH: usize = 1000;
+
+/// `import <path>`: documents from a file of one JSON document per line, as
+/// `export` writes it (extended JSON, canonical or relaxed, or plain JSON).
+/// A document with an `_id` replaces the one stored under it; one without
+/// gets a new ObjectId. The whole file is parsed before anything is written,
+/// so a line that is not a document imports nothing.
+fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
+    if args.is_empty() {
+        return Err(CommandError::Usage("import <path>"));
+    }
+    let io = |e: std::io::Error| CommandError::Db(e.into());
+    let read = || -> Result<std::io::Lines<std::io::BufReader<std::fs::File>>, CommandError> {
+        Ok(std::io::BufReader::new(std::fs::File::open(args).map_err(io)?).lines())
+    };
+    for (i, line) in read()?.enumerate() {
+        let line = line.map_err(io)?;
+        if !line.trim().is_empty() {
+            parse_line(&line, i + 1)?;
+        }
+    }
+    let mut count = 0usize;
+    let mut batch = WriteBatch::new();
+    for (i, line) in read()?.enumerate() {
+        let line = line.map_err(io)?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let doc = parse_line(&line, i + 1)?;
+        if doc.contains_key("_id") {
+            batch.put(doc)?;
+        } else {
+            batch.insert(doc)?;
+        }
+        if batch.len() == IMPORT_BATCH {
+            count += batch.len();
+            db.commit(std::mem::take(&mut batch))?;
+        }
+    }
+    count += batch.len();
+    if !batch.is_empty() {
+        db.commit(batch)?;
+    }
+    Ok(format!("Imported {count} documents from {args}"))
+}
+
+/// One line of an import file as a document.
+fn parse_line(line: &str, number: usize) -> Result<bson::Document, CommandError> {
+    let fail = |reason: String| CommandError::Import {
+        line: number,
+        reason,
+    };
+    let json: serde_json::Value = serde_json::from_str(line).map_err(|e| fail(e.to_string()))?;
+    match bson::Bson::try_from(json).map_err(|e| fail(e.to_string()))? {
+        bson::Bson::Document(doc) => Ok(doc),
+        other => Err(fail(format!(
+            "a JSON object was expected, found {:?}",
+            other.element_type()
+        ))),
+    }
 }
 
 fn handle_compact(db: &Database) -> Result<String, CommandError> {
@@ -497,6 +596,13 @@ fn handle_help() -> Result<String, CommandError> {
 
   backup <path>          Write a consistent copy of the database to <path>
                          (with its own index snapshot); reads and writes go on
+
+  export <path>          Write every document to <path>, one per line as
+                         extended JSON that keeps every BSON type
+
+  import <path>          Store the documents of a file written by export (or any
+                         file of one JSON document per line); an _id replaces
+                         the document stored under it. A bad line imports nothing
 
   verify                 Check the header and every checksum in the file
                          Reports the first problem found; changes nothing
