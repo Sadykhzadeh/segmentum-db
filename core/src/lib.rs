@@ -87,7 +87,7 @@ pub use bson;
 pub use batch::WriteBatch;
 pub use db::{
     Changed, CompactionPolicy, DEFAULT_CHECKPOINT_EVERY_BYTES, Database, DbInfo, OpenReport,
-    Options, ProblemKind, Recovery, Scan, SnapshotStatus, VerifyProblem, VerifyReport,
+    Options, ProblemKind, RawScan, Recovery, Scan, SnapshotStatus, VerifyProblem, VerifyReport,
 };
 pub use error::{DbError, Result};
 pub use format::{

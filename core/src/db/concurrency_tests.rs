@@ -288,7 +288,7 @@ fn the_replaced_file_stays_readable_through_a_handle_taken_before_compaction() {
     // ...the old handle still reads the old file, the old bytes in full...
     assert_eq!(old_files.write.metadata().unwrap().len(), old_file_len);
     assert_eq!(
-        read_document(old_files.reader(), "a", old_entry).unwrap(),
+        read_checked::<Document>(old_files.reader(), "a", old_entry).unwrap(),
         expected
     );
     assert!(

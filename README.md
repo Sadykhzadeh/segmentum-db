@@ -218,10 +218,11 @@ consistent snapshot (see [Concurrency](#concurrency)):
 | `scan_prefix_last(prefix, n)`, `range_last(bounds, n)` | the last `n` documents of a prefix or range, in key order; only those `n` entries are copied, so with ids that sort by time this is "the newest `n`" at a cost that does not grow with the prefix |
 | `ids()`, `ids_with_prefix(prefix)` | the ids only, as a `Vec<String>`; no document is read |
 | `count_prefix(prefix)` | the number of ids with that prefix; no document is read |
+| `scan.raw()` | turns any of the scans above into an iterator of `Result<(String, RawDocumentBuf)>`: the same documents, checksums verified, as the BSON bytes stored in the file, not decoded into a `Document`. Decoding is most of the cost of a scan of small documents, and reading a field or two from the raw bytes is much cheaper |
 | `scan.ids_and_sizes()` | turns any of the scans above into its ids, each with the size in bytes of its BSON document, in the same order (and `.rev()`); no document is read |
 | `list()`, `get_all_documents()` | all ids, all documents, in key order |
 
-For single ids, `find(id)` reads one document, `contains(id)` asks the index whether it exists without reading anything, and `get_many(ids)` reads several in one call: the ids are looked up under one hold of the read lock, and the documents are read in file order, those that lie close together with one call, as a scan reads them.
+For single ids, `find(id)` reads one document (`find_raw(id)` gives its bytes, as `scan.raw()` does), `contains(id)` asks the index whether it exists without reading anything, and `get_many(ids)` reads several in one call: the ids are looked up under one hold of the read lock, and the documents are read in file order, those that lie close together with one call, as a scan reads them.
 
 Each scan item is its own `Result`: a document that fails its checksum is an
 `Err` for that item and the iterator goes on, and `collect::<Result<Vec<_>>>()`

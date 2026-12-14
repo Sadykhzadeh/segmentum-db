@@ -51,6 +51,27 @@ fn check_both_ways(db: &Database, n: usize) {
     rear.reverse();
     front.extend(rear);
     assert_eq!(front, want);
+
+    // The raw scan gives the same documents, as the bytes find_raw gives.
+    let raw: Vec<_> = db
+        .scan_prefix("op/")
+        .raw()
+        .map(|item| item.unwrap())
+        .collect();
+    assert_eq!(raw.len(), n);
+    let mut raw_back: Vec<_> = db
+        .scan_prefix("op/")
+        .raw()
+        .rev()
+        .map(|item| item.unwrap())
+        .collect();
+    raw_back.reverse();
+    assert_eq!(raw_back, raw);
+    for ((id, bytes), (want_id, want_doc)) in raw.iter().zip(&want) {
+        assert_eq!(id, want_id);
+        assert_eq!(&db.find_raw(id).unwrap().unwrap(), bytes);
+        assert_eq!(&Document::try_from(bytes).unwrap(), want_doc);
+    }
 }
 
 #[test]
@@ -142,4 +163,14 @@ fn a_damaged_document_fails_alone_among_its_neighbours() {
         .collect();
     assert_eq!(back.iter().filter(|ok| !**ok).count(), 1);
     assert!(!back[9]);
+
+    let raw: Vec<bool> = db
+        .scan_prefix("op/")
+        .raw()
+        .map(|item| item.is_ok())
+        .collect();
+    assert_eq!(raw.iter().filter(|ok| !**ok).count(), 1);
+    assert!(!raw[10]);
+    assert!(db.find_raw("op/10").is_err());
+    assert!(db.find_raw("op/09").unwrap().is_some());
 }

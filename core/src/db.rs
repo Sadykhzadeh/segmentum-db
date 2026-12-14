@@ -8,7 +8,7 @@ use std::sync::{
     Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc,
 };
 
-use bson::Document;
+use bson::{Document, RawDocumentBuf};
 
 use crate::batch::{BatchOp, WriteBatch};
 use crate::error::{DbError, Result};
@@ -1739,7 +1739,39 @@ impl Database {
                 None => return Ok(None),
             }
         };
-        read_document(files.reader(), id, entry).map(Some)
+        read_checked(files.reader(), id, entry).map(Some)
+    }
+
+    /// Finds a document by `_id` and returns its BSON bytes as they are
+    /// stored, without decoding them into a [`Document`]. The record's
+    /// checksum is verified as by [`Database::find`]. Reading one field of a
+    /// large document from the [`RawDocumentBuf`] is much cheaper than
+    /// decoding the whole document, and the bytes can be passed on as they are.
+    ///
+    /// ```
+    /// use bson::doc;
+    /// use segmentum::{Database, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// let db = Database::open(dir.path().join("raw.sdb"))?;
+    /// db.insert(doc! { "_id": "job/1", "state": "done", "log": "x".repeat(10_000) })?;
+    ///
+    /// let raw = db.find_raw("job/1")?.unwrap();
+    /// assert_eq!(raw.get_str("state")?, "done");
+    /// assert!(db.find_raw("job/2")?.is_none());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn find_raw(&self, id: &str) -> Result<Option<RawDocumentBuf>> {
+        let (files, entry) = {
+            let state = self.read_state();
+            match state.index.get(id) {
+                Some(entry) => (Arc::clone(&state.files), *entry),
+                None => return Ok(None),
+            }
+        };
+        read_checked(files.reader(), id, entry).map(Some)
     }
 
     /// True if a document with this `_id` exists. Only the index is consulted:
@@ -2510,11 +2542,18 @@ impl Scan {
         }
     }
 
-    /// Item `i` as the scan returns it.
-    fn item(&mut self, i: usize, forward: bool) -> Result<(String, Document)> {
+    /// Item `i` as the scan returns it, its document checked and then made
+    /// into a `T` by `decode`.
+    fn item<T: Decode>(&mut self, i: usize, forward: bool) -> Result<(String, T)> {
         let id = self.entries.id(i).to_string();
         let entry = self.entries.items[i].1;
         self.read(&id, entry, forward).map(|doc| (id, doc))
+    }
+
+    /// The same scan, giving each document as the BSON bytes stored in the
+    /// file instead of a decoded [`Document`]: see [`RawScan`].
+    pub fn raw(self) -> RawScan {
+        RawScan(self)
     }
 
     /// Reads the document of `entry`, from the read-ahead window when it is
@@ -2525,15 +2564,19 @@ impl Scan {
     /// documents in it plus 4 KiB. Documents in key order that were written in
     /// key order are then read many to a call, and documents spread over the
     /// file cost one read each, as before.
-    fn read(&mut self, id: &str, entry: IndexEntry, forward: bool) -> Result<Document> {
+    fn read<T: Decode>(&mut self, id: &str, entry: IndexEntry, forward: bool) -> Result<T> {
         let len = put_op_len(id.len(), entry.size as usize) as u64;
         let in_window = entry.offset >= self.window_start
             && entry.offset + len <= self.window_start + self.window.len() as u64;
         if !in_window && !self.fill(entry.offset, len, forward) {
-            return read_document(self.files.reader(), id, entry);
+            return read_checked(self.files.reader(), id, entry);
         }
         let at = (entry.offset - self.window_start) as usize;
-        parse_document(&self.window[at..at + len as usize], id, entry)
+        T::decode(checked_document(
+            &self.window[at..at + len as usize],
+            id,
+            entry,
+        )?)
     }
 
     /// Plans and reads a new window that holds `[offset, offset + len)`.
@@ -2634,22 +2677,120 @@ impl DoubleEndedIterator for Scan {
 
 impl ExactSizeIterator for Scan {}
 
-/// Reads and verifies the document `entry` points to.
-fn read_document(file: &File, id: &str, entry: IndexEntry) -> Result<Document> {
-    let mut buf = vec![0u8; put_op_len(id.len(), entry.size as usize)];
-    read_exact_at(file, &mut buf, entry.offset)?;
-    parse_document(&buf, id, entry)
+/// A [`Scan`] that gives each document as the BSON bytes stored in the file,
+/// made by [`Scan::raw`]. Nothing else changes: the same documents in the same
+/// order, read ahead the same way, and every record's checksum verified. What
+/// is saved is decoding each document into a [`Document`], most of the cost of
+/// a scan of small documents; reading a field or two from each
+/// [`RawDocumentBuf`] is much cheaper.
+///
+/// ```
+/// use bson::doc;
+/// use segmentum::{Database, Result};
+///
+/// # fn main() -> Result<()> {
+/// # let dir = tempfile::tempdir().unwrap();
+/// let db = Database::open(dir.path().join("rawscan.sdb"))?;
+/// db.insert(doc! { "_id": "task/1", "state": "done" })?;
+/// db.insert(doc! { "_id": "task/2", "state": "queued" })?;
+/// db.insert(doc! { "_id": "task/3", "state": "queued" })?;
+///
+/// let mut queued = Vec::new();
+/// for item in db.scan_prefix("task/").raw() {
+///     let (id, raw) = item?;
+///     if raw.get_str("state")? == "queued" {
+///         queued.push(id);
+///     }
+/// }
+/// assert_eq!(queued, ["task/2", "task/3"]);
+/// # Ok(())
+/// # }
+/// ```
+pub struct RawScan(Scan);
+
+impl Iterator for RawScan {
+    type Item = Result<(String, RawDocumentBuf)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let scan = &mut self.0;
+        if scan.front == scan.back {
+            return None;
+        }
+        scan.front += 1;
+        Some(scan.item(scan.front - 1, true))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
 }
 
-/// Verifies the put operation `buf` (the bytes `entry` points to) and decodes
-/// its document.
-fn parse_document(buf: &[u8], id: &str, entry: IndexEntry) -> Result<Document> {
-    let doc =
-        check_put_op(buf, id, entry.size as usize).map_err(|reason| DbError::CorruptedData {
-            offset: entry.offset,
-            reason: format!("{reason} (document '{id}')"),
-        })?;
-    Ok(Document::from_reader(doc)?)
+impl DoubleEndedIterator for RawScan {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let scan = &mut self.0;
+        if scan.front == scan.back {
+            return None;
+        }
+        scan.back -= 1;
+        Some(scan.item(scan.back, false))
+    }
+}
+
+impl ExactSizeIterator for RawScan {}
+
+/// Reads the put operation `entry` points to, unchecked.
+fn read_put_op(file: &File, id: &str, entry: IndexEntry) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; put_op_len(id.len(), entry.size as usize)];
+    read_exact_at(file, &mut buf, entry.offset)?;
+    Ok(buf)
+}
+
+/// Reads and verifies the document `entry` points to, as a `T`.
+fn read_checked<T: Decode>(file: &File, id: &str, entry: IndexEntry) -> Result<T> {
+    let buf = read_put_op(file, id, entry)?;
+    let doc = checked_document(&buf, id, entry)?;
+    let start = doc.as_ptr() as usize - buf.as_ptr() as usize;
+    let end = start + doc.len();
+    T::decode_owned(buf, start..end)
+}
+
+/// Verifies the put operation `buf` (the bytes `entry` points to) and returns
+/// the bytes of its document.
+fn checked_document<'a>(buf: &'a [u8], id: &str, entry: IndexEntry) -> Result<&'a [u8]> {
+    check_put_op(buf, id, entry.size as usize).map_err(|reason| DbError::CorruptedData {
+        offset: entry.offset,
+        reason: format!("{reason} (document '{id}')"),
+    })
+}
+
+/// What a read makes of a document's checked bytes: a [`Document`], or the
+/// bytes themselves as a [`RawDocumentBuf`].
+trait Decode: Sized {
+    fn decode(bytes: &[u8]) -> Result<Self>;
+
+    /// The same from `buf[at]`, where `buf` was read for this document alone
+    /// and can be reused.
+    fn decode_owned(buf: Vec<u8>, at: std::ops::Range<usize>) -> Result<Self> {
+        Self::decode(&buf[at])
+    }
+}
+
+impl Decode for Document {
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        Ok(Document::from_reader(bytes)?)
+    }
+}
+
+impl Decode for RawDocumentBuf {
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        Ok(RawDocumentBuf::from_bytes(bytes.to_vec())?)
+    }
+
+    fn decode_owned(mut buf: Vec<u8>, at: std::ops::Range<usize>) -> Result<Self> {
+        buf.truncate(at.end);
+        buf.drain(..at.start);
+        Ok(RawDocumentBuf::from_bytes(buf)?)
+    }
 }
 
 /// What [`recover`] found.

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `Database::find_raw` and `Scan::raw` read documents as the BSON bytes stored in the file (`bson::RawDocumentBuf`), checksums verified, without decoding them into a `Document`. A scan that reads one field from each document is several times faster this way.
+
 ## 0.2.0 (2026-12-15)
 
 The first public release of Segmentum, an embeddable document database for Rust: BSON documents under string ids in one append-only file, with checksummed atomic commits, an ordered index and prefix scans, and a `Database` that many threads share.

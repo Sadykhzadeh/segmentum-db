@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use bson::{Document, doc};
+use bson::{Document, RawDocument, doc};
 use rusqlite::{Connection, OptionalExtension, params};
 use segmentum::{Database, WriteBatch};
 
@@ -262,6 +262,41 @@ fn main() {
     });
     row(
         &format!("prefix scan of {prefix_len} documents"),
+        seg,
+        sql,
+        "ms",
+    );
+
+    // The same scan reading one field from each document's bytes, without
+    // decoding the document: Segmentum's raw scan, and SQLite's blob as a
+    // RawDocument.
+    let seg = median(args.runs, || {
+        let t = Instant::now();
+        let mut sum = 0i64;
+        for item in db.scan_prefix("ws/3/").raw() {
+            let (_id, raw) = item.unwrap();
+            sum += raw.get_i64("n").unwrap();
+        }
+        assert!(sum > 0);
+        t.elapsed().as_secs_f64() * 1e3
+    });
+    let sql = median(args.runs, || {
+        let mut stmt = conn
+            .prepare_cached("SELECT id, doc FROM docs WHERE id >= ?1 AND id < ?2 ORDER BY id")
+            .unwrap();
+        let t = Instant::now();
+        let mut rows = stmt.query(params!["ws/3/", "ws/30"]).unwrap();
+        let mut sum = 0i64;
+        while let Some(r) = rows.next().unwrap() {
+            let _id: String = r.get(0).unwrap();
+            let bytes: Vec<u8> = r.get(1).unwrap();
+            sum += RawDocument::from_bytes(&bytes).unwrap().get_i64("n").unwrap();
+        }
+        assert!(sum > 0);
+        t.elapsed().as_secs_f64() * 1e3
+    });
+    row(
+        &format!("prefix scan of {prefix_len}, one field, raw"),
         seg,
         sql,
         "ms",
