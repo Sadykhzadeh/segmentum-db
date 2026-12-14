@@ -5,23 +5,22 @@ use std::io::Read;
 use std::path::PathBuf;
 
 use crate::commands::execute_command;
+use crate::text::decode;
 
 /// Runs commands from a script file, or from standard input if the path is
 /// `-`. Stops execution on the first error, or without one at `exit`.
 pub fn run_script(db: &Database, path: &PathBuf) -> Result<(), Box<dyn Error>> {
+    // UTF-8 with or without a byte order mark, or UTF-16 as Windows
+    // PowerShell 5.1 writes it; see `text::decode`.
     let script_content = if path.as_os_str() == "-" {
-        let mut text = String::new();
-        std::io::stdin().read_to_string(&mut text)?;
-        text
+        let mut bytes = Vec::new();
+        std::io::stdin().read_to_end(&mut bytes)?;
+        decode(bytes)?
     } else {
-        fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?
+        fs::read(path)
+            .and_then(decode)
+            .map_err(|e| format!("{}: {e}", path.display()))?
     };
-    // Editors on Windows (Notepad's "UTF-8 with BOM", PowerShell 5.1's
-    // Out-File and Set-Content) start the file with a byte order mark, which
-    // `trim` keeps: the first command would not be recognised.
-    let script_content = script_content
-        .strip_prefix('\u{feff}')
-        .unwrap_or(&script_content);
     for line in script_content.lines() {
         let trimmed = line.trim();
         // Skip empty lines and comments

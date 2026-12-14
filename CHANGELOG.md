@@ -25,7 +25,7 @@ The library's changes are additions. In the `segmentum-cli` package's library, `
 - `--script -` reads the script from standard input.
 - `exit` in a script stops it without an error, where it was an unknown command that failed the script.
 - An error reading or writing a file names it: the script, the database that failed to open, the file of `import`, `export` or `--verify`, where it said only "No such file or directory".
-- A script or an import file that starts with a byte order mark (Notepad, PowerShell 5.1) is read from its first line.
+- Scripts and import files may be UTF-8 with a byte order mark (Notepad, PowerShell's `-Encoding utf8`) or UTF-16 with one, which is what Windows PowerShell 5.1's `>` and `Out-File` write by default; both were refused, or failed on their first line.
 - In the REPL, Ctrl-C drops the line being typed instead of leaving, and `#` comments in pasted lines are skipped.
 
 ## 0.2.0 (2026-12-15)

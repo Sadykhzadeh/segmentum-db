@@ -1,5 +1,6 @@
 mod commands;
 mod repl;
+mod text;
 
 use commands::verify_path;
 use segmentum::Database;

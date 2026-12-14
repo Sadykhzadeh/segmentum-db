@@ -203,3 +203,21 @@ fn a_byte_order_mark_and_crlf_line_ends_are_accepted() {
         Err(CommandError::Import { line: 2, .. })
     ));
 }
+
+/// Windows PowerShell 5.1 writes `>` and `Out-File` as UTF-16 with a byte
+/// order mark; such a file imports as its UTF-8 version would.
+#[test]
+fn a_utf16_file_imports() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
+    let text = "{\"_id\": \"é\", \"n\": 1}\r\n{\"_id\": \"b\", \"n\": 2}\r\n";
+    let mut bytes = vec![0xFF, 0xFE];
+    for unit in text.encode_utf16() {
+        bytes.extend(unit.to_le_bytes());
+    }
+    let file = dir.path().join("utf16.jsonl");
+    std::fs::write(&file, bytes).unwrap();
+    let out = execute_command(&db, &format!("import {}", file.display())).unwrap();
+    assert!(out.starts_with("Imported 2 documents"), "{out}");
+    assert_eq!(db.find("é").unwrap().unwrap().get_i32("n").unwrap(), 1);
+}

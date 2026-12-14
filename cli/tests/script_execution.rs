@@ -249,3 +249,19 @@ fn exit_ends_a_script_without_an_error() {
     assert!(db.contains("a"));
     assert!(!db.contains("b"));
 }
+
+/// A script saved as UTF-16 (Windows PowerShell 5.1's `>` and `Out-File`)
+/// runs as its UTF-8 version would.
+#[test]
+fn a_utf16_script_runs() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("utf16.sdb")).unwrap();
+    let mut bytes = vec![0xFF, 0xFE];
+    for unit in "put {\"_id\": \"a\"}\r\nput {\"_id\": \"b\"}\r\n".encode_utf16() {
+        bytes.extend(unit.to_le_bytes());
+    }
+    let script = dir.path().join("utf16.sdbl");
+    fs::write(&script, bytes).unwrap();
+    run_script(&db, &script).unwrap();
+    assert_eq!(db.count(), 2);
+}

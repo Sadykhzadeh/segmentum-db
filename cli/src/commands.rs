@@ -2,7 +2,7 @@ use segmentum::{
     Database, DbError, MAX_BATCH_BYTES, MAX_DOCUMENT_SIZE, MAX_ID_LENGTH, ProblemKind,
     VerifyReport, WriteBatch,
 };
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use tabled::{Table, Tabled, settings::Style};
 
@@ -264,16 +264,26 @@ fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
         error,
     };
     // The lines of the file, CRLF or LF, without the byte order mark that a
-    // file saved on Windows (PowerShell 5.1's Out-File, Notepad's "UTF-8 with
-    // BOM") starts with, which is not JSON.
-    let read = || -> Result<_, CommandError> {
-        let lines = std::io::BufReader::new(std::fs::File::open(args).map_err(io)?).lines();
-        Ok(lines.enumerate().map(|(i, line)| {
+    // file saved on Windows starts with, which is not JSON. A UTF-8 file is
+    // read as it goes; a UTF-16 one (Windows PowerShell 5.1's `>` and
+    // `Out-File`) is decoded whole first.
+    type Lines = Box<dyn Iterator<Item = std::io::Result<String>>>;
+    let read = || -> Result<Lines, CommandError> {
+        let mut file = std::io::BufReader::new(std::fs::File::open(args).map_err(io)?);
+        let start = file.fill_buf().map_err(io)?;
+        if crate::text::is_utf16(start) {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).map_err(io)?;
+            let text = crate::text::decode(bytes).map_err(io)?;
+            let lines: Vec<String> = text.lines().map(str::to_string).collect();
+            return Ok(Box::new(lines.into_iter().map(Ok)));
+        }
+        Ok(Box::new(file.lines().enumerate().map(|(i, line)| {
             line.map(|line| match line.strip_prefix('\u{feff}') {
                 Some(rest) if i == 0 => rest.to_string(),
                 _ => line,
             })
-        }))
+        })))
     };
     for (i, line) in read()?.enumerate() {
         let line = line.map_err(io)?;
