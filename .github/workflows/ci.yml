@@ -128,7 +128,11 @@ jobs:
           for script in examples/*.sdbl; do
             name=$(basename "$script" .sdbl)
             [ "$name" = error_handling_demo ] && continue
-            ./target/release/segmentum --file "$dir/$name.sdb" --script "$script" > /dev/null
+            # Quiet on success; on failure the commands before the error show where.
+            if ! ./target/release/segmentum --file "$dir/$name.sdb" --script "$script" > "$dir/$name.out" 2>&1; then
+              tail -n 20 "$dir/$name.out"
+              exit 1
+            fi
           done
           ./target/release/segmentum --file "$dir/blog.sdb" --verify
           # This one is meant to fail; the script must stop with a non-zero exit code.
