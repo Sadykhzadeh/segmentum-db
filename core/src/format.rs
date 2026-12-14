@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use crc32c::{crc32c, crc32c_append};
+use crate::crc::{crc32c, crc32c_append};
 
 use crate::error::{DbError, Result};
 use crate::{MAX_DOCUMENT_SIZE, MAX_ID_LENGTH};

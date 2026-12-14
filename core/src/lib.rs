@@ -4,7 +4,7 @@
 //! commit frame, and a [`WriteBatch`] commits several operations atomically: after a
 //! crash all of them are in the database or none of them is. An ordered in-memory
 //! index finds a document by id, and reads everything under a prefix or between two
-//! ids in key order. The file format is specified in `FORMAT.md` in the repository.
+//! ids in key order. The file format is specified in [FORMAT.md](https://github.com/Sadykhzadeh/segmentum-db/blob/master/FORMAT.md).
 //!
 //! A [`Database`] is `Send + Sync` and every method takes `&self`: share it in an
 //! [`Arc`](std::sync::Arc) and any number of threads can read while one writes.
@@ -63,12 +63,14 @@
 //!   [`DbError::CorruptedData`]. [`Database::verify_file`] checks a file without
 //!   opening it.
 //!
-//! The README in the repository has the guarantees, the measurements and the
+//! The [README](https://github.com/Sadykhzadeh/segmentum-db/blob/master/README.md) has the guarantees, the measurements and the
 //! limits in full.
 
 #![warn(missing_docs)]
+#![deny(unsafe_code)]
 
 mod batch;
+mod crc;
 mod db;
 mod error;
 mod fileio;

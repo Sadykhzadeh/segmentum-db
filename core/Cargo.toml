@@ -13,9 +13,10 @@ include = ["src/**", "examples/**", "tests/**", "LICENSE", "Cargo.toml"]
 
 [dependencies]
 bson = { workspace = true }
-thiserror = { workspace = true }
 log = { workspace = true }
-crc32c = "0.6"
 
 [dev-dependencies]
+# An independent CRC-32C, for the tests to build files with and to check the
+# library's own implementation against.
+crc32c = "0.6"
 tempfile = "3.27"

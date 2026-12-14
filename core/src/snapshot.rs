@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crc32c::crc32c;
+use crate::crc::crc32c;
 
 use crate::format::{FRAME_OVERHEAD, HEADER_SIZE, put_op_len};
 use crate::index::{Index, IndexEntry};

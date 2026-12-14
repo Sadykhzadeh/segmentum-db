@@ -1,48 +1,199 @@
 mod commands;
 mod repl;
 
-use clap::Parser;
 use commands::verify_path;
 use segmentum::Database;
+use std::ffi::OsString;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use repl::{run_repl, run_script};
 
-/// A simple log-structured document database CLI
-#[derive(Parser, Debug)]
-#[command(version, about, long_about = None)]
+const USAGE: &str = "\
+Command-line REPL and script runner for the Segmentum document database
+
+Usage: segmentum [OPTIONS]
+
+Options:
+  -f, --file <FILE>      Path to the database file [default: default.sdb]
+  -s, --script <SCRIPT>  Path to a script file to execute
+      --verify           Check the file's header and every checksum and exit, without opening it
+                         as a database (works on a file that cannot be opened; changes nothing)
+  -h, --help             Print help
+  -V, --version          Print version
+
+Set SEGMENTUM_LOG to error, warn, info or debug to see the library's log on stderr (default: warn).";
+
 struct Cli {
-    /// Path to the database file
-    #[arg(short, long, default_value = "default.sdb")]
     file: PathBuf,
-
-    /// Path to a script file to execute
-    #[arg(short, long)]
     script: Option<PathBuf>,
-
-    /// Check the file's header and every checksum and exit, without opening it
-    /// as a database (works on a file that cannot be opened; changes nothing)
-    #[arg(long, conflicts_with = "script")]
     verify: bool,
 }
 
-fn main() -> anyhow::Result<()> {
-    env_logger::init();
-    let cli = Cli::parse();
+enum Parsed {
+    Run(Cli),
+    Exit(String),
+}
 
-    if cli.verify {
-        println!("{}", verify_path(&cli.file)?);
-        return Ok(());
+fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Parsed, String> {
+    let mut cli = Cli {
+        file: PathBuf::from("default.sdb"),
+        script: None,
+        verify: false,
+    };
+    while let Some(arg) = args.next() {
+        // A value may be any OS string (a path need not be UTF-8); a flag, and
+        // a value written into the same argument, have to be UTF-8.
+        let Some(text) = arg.to_str() else {
+            return Err(format!(
+                "unexpected argument '{}'\n\n{USAGE}",
+                arg.to_string_lossy()
+            ));
+        };
+        let (name, inline) = if let Some((n, v)) = text.split_once('=')
+            && n.starts_with("--")
+        {
+            (n, Some(v))
+        } else if let Some(v) = ["-f", "-s"]
+            .iter()
+            .find_map(|f| text.strip_prefix(f).filter(|v| !v.is_empty()))
+        {
+            (&text[..2], Some(v.strip_prefix('=').unwrap_or(v)))
+        } else {
+            (text, None)
+        };
+        let mut value = |flag: &str| match inline {
+            Some(v) => Ok(PathBuf::from(v)),
+            None => args
+                .next()
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("a value is required for '{flag}'\n\n{USAGE}")),
+        };
+        let switch = |flag: &str| match inline {
+            Some(_) => Err(format!("'{flag}' takes no value\n\n{USAGE}")),
+            None => Ok(()),
+        };
+        match name {
+            "-f" | "--file" => cli.file = value("--file <FILE>")?,
+            "-s" | "--script" => cli.script = Some(value("--script <SCRIPT>")?),
+            "--verify" => {
+                switch("--verify")?;
+                cli.verify = true;
+            }
+            "-h" | "--help" => {
+                switch("--help")?;
+                return Ok(Parsed::Exit(USAGE.to_string()));
+            }
+            "-V" | "--version" => {
+                switch("--version")?;
+                return Ok(Parsed::Exit(format!(
+                    "segmentum {}",
+                    env!("CARGO_PKG_VERSION")
+                )));
+            }
+            other => return Err(format!("unexpected argument '{other}'\n\n{USAGE}")),
+        }
+    }
+    if cli.verify && cli.script.is_some() {
+        return Err(format!(
+            "the argument '--verify' cannot be used with '--script <SCRIPT>'\n\n{USAGE}"
+        ));
+    }
+    Ok(Parsed::Run(cli))
+}
+
+/// Prints Segmentum's log records at or above the level in `SEGMENTUM_LOG`.
+struct StderrLog;
+
+impl log::Log for StderrLog {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::max_level() && metadata.target().starts_with("segmentum")
+    }
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            eprintln!("[{}] {}", record.level(), record.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
+fn main() -> ExitCode {
+    let level = std::env::var("SEGMENTUM_LOG")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(log::LevelFilter::Warn);
+    if log::set_logger(&StderrLog).is_ok() {
+        log::set_max_level(level);
     }
 
-    let db =
-        Database::open(&cli.file).map_err(|e| anyhow::anyhow!("Failed to open database: {}", e))?;
+    let cli = match parse(std::env::args_os().skip(1)) {
+        Ok(Parsed::Run(cli)) => cli,
+        Ok(Parsed::Exit(text)) => {
+            println!("{text}");
+            return ExitCode::SUCCESS;
+        }
+        Err(message) => {
+            eprintln!("error: {message}");
+            return ExitCode::from(2);
+        }
+    };
 
-    if let Some(script_path) = cli.script {
-        run_script(&db, &script_path)?;
+    let result = if cli.verify {
+        verify_path(&cli.file)
+            .map(|report| println!("{report}"))
+            .map_err(Into::into)
     } else {
-        run_repl(&db)?;
+        match Database::open(&cli.file) {
+            Ok(db) => match cli.script {
+                Some(script) => run_script(&db, &script),
+                None => run_repl(&db),
+            },
+            Err(e) => Err(format!("Failed to open database: {e}").into()),
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(args: &[&str]) -> Result<Parsed, String> {
+        parse(args.iter().map(OsString::from))
     }
 
-    Ok(())
+    #[test]
+    fn arguments() {
+        let Ok(Parsed::Run(c)) = run(&[]) else {
+            panic!()
+        };
+        assert_eq!(c.file, PathBuf::from("default.sdb"));
+        let Ok(Parsed::Run(c)) = run(&["-f", "a.sdb", "--script=s.txt"]) else {
+            panic!()
+        };
+        assert_eq!(c.file, PathBuf::from("a.sdb"));
+        assert_eq!(c.script, Some(PathBuf::from("s.txt")));
+        let Ok(Parsed::Run(c)) = run(&["--file", "b.sdb", "--verify"]) else {
+            panic!()
+        };
+        assert!(c.verify);
+        assert!(run(&["--verify", "-s", "x"]).is_err());
+        assert!(run(&["--file"]).is_err());
+        assert!(run(&["--bogus"]).is_err());
+        assert!(matches!(run(&["-h"]), Ok(Parsed::Exit(t)) if t.contains("Usage")));
+        let Ok(Parsed::Run(c)) = run(&["-fx.sdb", "-s=y.txt"]) else {
+            panic!()
+        };
+        assert_eq!(c.file, PathBuf::from("x.sdb"));
+        assert_eq!(c.script, Some(PathBuf::from("y.txt")));
+        assert!(run(&["--verify=no"]).is_err());
+        assert!(run(&["--help=x"]).is_err());
+        assert!(matches!(run(&["-V"]), Ok(Parsed::Exit(t)) if t.starts_with("segmentum 0.")));
+    }
 }

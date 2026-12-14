@@ -70,7 +70,7 @@ Whatever the fuzzer finds is a bug to fix: minimise the input with `cargo fuzz t
 - **Tests.** A bug fix has a test that fails without the fix. A new behaviour has tests for it and for its edges. The existing tests that flip every bit of a file, fail every file operation of a commit and compare against a `BTreeMap` model are the model to follow for anything that touches the file or the index.
 - **A line in `CHANGELOG.md`** under the heading of the next release, in the same plain style as the entries there.
 - **Documentation.** Every public item has a doc comment, and the crate builds with `#![warn(missing_docs)]` and the documentation builds without warnings. If you change what the README says (a figure, a guarantee, a limit), change the README.
-- **No new dependency without a reason.** The library has four runtime dependencies and the CLI few more, on purpose. If a change needs another one, say in the pull request why the standard library or an existing dependency does not do it.
+- **No new dependency without a reason.** The library has two runtime dependencies (`bson` and `log`) and the CLI a few more, on purpose. If a change needs another one, say in the pull request why the standard library or an existing dependency does not do it.
 - **Format changes go through [FORMAT.md](./FORMAT.md).** The file format is specified there byte by byte, and the tests check the implementation against that document. A change to what is written to disk starts by changing FORMAT.md, bumps the format version unless the change is compatible both ways, and updates the tests that check the specification.
 - **Formatting and lints.** `cargo fmt` and clippy with `-D warnings`, as above. Match the style of the code around your change.
 

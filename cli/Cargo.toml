@@ -24,14 +24,11 @@ path = "src/lib.rs"
 segmentum = { version = "0.2.0", path = "../core" }
 
 # Dependencies from the workspace
-anyhow = { workspace = true }
 log = { workspace = true }
-env_logger = { workspace = true }
-bson = { workspace = true }
+bson = { workspace = true, features = ["serde"] }
 serde_json = { workspace = true }
 
 # Dependencies for the CLI
-clap = { version = "4.6", features = ["derive"] }
 rustyline = "19.0"
 tabled = "0.22"
 

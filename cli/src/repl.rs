@@ -1,4 +1,5 @@
 use segmentum::Database;
+use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 
@@ -6,7 +7,7 @@ use crate::commands::execute_command;
 
 /// Runs commands from a script file.
 /// Stops execution on the first error.
-pub fn run_script(db: &Database, path: &PathBuf) -> anyhow::Result<()> {
+pub fn run_script(db: &Database, path: &PathBuf) -> Result<(), Box<dyn Error>> {
     let script_content = fs::read_to_string(path)?;
     for line in script_content.lines() {
         let trimmed = line.trim();
@@ -20,10 +21,7 @@ pub fn run_script(db: &Database, path: &PathBuf) -> anyhow::Result<()> {
             Ok(response) => println!("{}", response),
             Err(e) => {
                 eprintln!("Error: {}", e);
-                return Err(anyhow::anyhow!(
-                    "Script execution stopped due to error: {}",
-                    e
-                ));
+                return Err(format!("Script execution stopped due to error: {e}").into());
             }
         }
     }
@@ -31,7 +29,7 @@ pub fn run_script(db: &Database, path: &PathBuf) -> anyhow::Result<()> {
 }
 
 /// Runs the interactive REPL mode.
-pub fn run_repl(db: &Database) -> anyhow::Result<()> {
+pub fn run_repl(db: &Database) -> Result<(), Box<dyn Error>> {
     let mut rl = rustyline::DefaultEditor::new()?;
     println!("Segmentum DB REPL. Type 'exit' to quit.");
 

@@ -1,34 +1,28 @@
-use thiserror::Error;
+use std::fmt;
 
 /// Database error type with human-friendly messages and detailed context.
-#[derive(Error, Debug)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum DbError {
     /// A file operation failed.
-    #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
 
     /// A stored document could not be decoded as BSON, although its checksum
     /// verified.
-    #[error("BSON error: {0}")]
-    Bson(#[from] bson::error::Error),
+    Bson(bson::error::Error),
 
     /// No document has this id.
-    #[error("Document with id '{0}' not found")]
     NotFound(String),
 
     /// A document given to an update has no `_id`, so there is nothing to say
     /// which document it replaces.
-    #[error("Document has no _id")]
     MissingId,
 
     /// An insert used an id that is already in the database or earlier in
     /// the same batch.
-    #[error("Document with id '{0}' already exists")]
     AlreadyExists(String),
 
     /// The encoded document is larger than [`MAX_DOCUMENT_SIZE`](crate::MAX_DOCUMENT_SIZE).
-    #[error("Document size {size} bytes exceeds maximum allowed size of {max} bytes")]
     DocumentTooLarge {
         /// Size of the encoded document in bytes.
         size: usize,
@@ -37,7 +31,6 @@ pub enum DbError {
     },
 
     /// The id is longer than [`MAX_ID_LENGTH`](crate::MAX_ID_LENGTH) bytes.
-    #[error("Document ID '{id}' is too long ({length} bytes). Maximum length is {max} bytes")]
     IdTooLong {
         /// The id, cut after its first 50 bytes (on a character boundary) with
         /// `...` added, if it is longer than that.
@@ -49,11 +42,9 @@ pub enum DbError {
     },
 
     /// The id is the empty string.
-    #[error("Document ID cannot be empty")]
     EmptyId,
 
     /// The `_id` of a document is neither a string nor an ObjectId.
-    #[error("Document _id has unsupported type {found}; _id must be a String or an ObjectId")]
     UnsupportedIdType {
         /// The BSON type that was found.
         found: String,
@@ -61,7 +52,6 @@ pub enum DbError {
 
     /// The file does not verify at `offset`, and a valid frame follows, so a
     /// crash cannot be the cause. The file is left as it is.
-    #[error("Corrupted data at offset {offset}: {reason}")]
     CorruptedData {
         /// Offset of the first byte that does not verify.
         offset: u64,
@@ -71,17 +61,12 @@ pub enum DbError {
 
     /// A document could not be encoded as BSON, for example because the name
     /// of one of its fields contains a NUL byte.
-    #[error("Invalid BSON document: {0}")]
     InvalidDocument(String),
 
     /// The file does not start with the Segmentum signature.
-    #[error(
-        "Not a segmentum database file (it may be a database from version 0.1, whose file format is no longer supported)"
-    )]
     NotADatabase,
 
     /// The file's format version is not the one this build reads.
-    #[error("Unsupported file format version {found}; this build reads format version {supported}")]
     UnsupportedVersion {
         /// The version in the file.
         found: u32,
@@ -90,7 +75,6 @@ pub enum DbError {
     },
 
     /// The file's header sets feature flags this build does not implement.
-    #[error("The database uses features this build does not support (flags {flags:#010x})")]
     UnsupportedFeatures {
         /// The feature flags of the file.
         flags: u32,
@@ -98,7 +82,6 @@ pub enum DbError {
 
     /// An operation of a batch failed validation; nothing was written. `index`
     /// counts from zero in the order the operations were added.
-    #[error("Batch operation {index} ({operation}) failed: {source}")]
     BatchOperation {
         /// Position of the operation in the batch, from zero.
         index: usize,
@@ -111,16 +94,12 @@ pub enum DbError {
     /// The database stopped accepting writes because the end of its file is
     /// in an unknown state after an I/O failure. Reads still work; drop the
     /// database and open it again.
-    #[error(
-        "The database stopped accepting writes after an I/O failure ({cause}); the end of its file is in an unknown state, so nothing more is written. Reads still work. Drop the database and open it again: opening checks the file and cuts off whatever does not verify"
-    )]
     WriteStopped {
         /// The failure that stopped the database.
         cause: String,
     },
 
     /// The encoded operations of a batch exceed [`MAX_BATCH_BYTES`](crate::MAX_BATCH_BYTES).
-    #[error("Batch is too large: {size} bytes of operations, the maximum is {max} bytes")]
     BatchTooLarge {
         /// Size of the encoded operations in bytes.
         size: usize,
@@ -129,11 +108,89 @@ pub enum DbError {
     },
 
     /// A batch has more than [`MAX_BATCH_OPERATIONS`](crate::MAX_BATCH_OPERATIONS) operations.
-    #[error("Batch has too many operations, the maximum is {max}")]
     BatchTooManyOperations {
         /// The limit.
         max: usize,
     },
+}
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DbError::Io(e) => write!(f, "IO error: {e}"),
+            DbError::Bson(e) => write!(f, "BSON error: {e}"),
+            DbError::NotFound(id) => write!(f, "Document with id '{id}' not found"),
+            DbError::MissingId => f.write_str("Document has no _id"),
+            DbError::AlreadyExists(id) => write!(f, "Document with id '{id}' already exists"),
+            DbError::DocumentTooLarge { size, max } => write!(
+                f,
+                "Document size {size} bytes exceeds maximum allowed size of {max} bytes"
+            ),
+            DbError::IdTooLong { id, length, max } => write!(
+                f,
+                "Document ID '{id}' is too long ({length} bytes). Maximum length is {max} bytes"
+            ),
+            DbError::EmptyId => f.write_str("Document ID cannot be empty"),
+            DbError::UnsupportedIdType { found } => write!(
+                f,
+                "Document _id has unsupported type {found}; _id must be a String or an ObjectId"
+            ),
+            DbError::CorruptedData { offset, reason } => {
+                write!(f, "Corrupted data at offset {offset}: {reason}")
+            }
+            DbError::InvalidDocument(e) => write!(f, "Invalid BSON document: {e}"),
+            DbError::NotADatabase => f.write_str(
+                "Not a segmentum database file (it may be a database from version 0.1, whose file format is no longer supported)",
+            ),
+            DbError::UnsupportedVersion { found, supported } => write!(
+                f,
+                "Unsupported file format version {found}; this build reads format version {supported}"
+            ),
+            DbError::UnsupportedFeatures { flags } => write!(
+                f,
+                "The database uses features this build does not support (flags {flags:#010x})"
+            ),
+            DbError::BatchOperation {
+                index,
+                operation,
+                source,
+            } => write!(f, "Batch operation {index} ({operation}) failed: {source}"),
+            DbError::WriteStopped { cause } => write!(
+                f,
+                "The database stopped accepting writes after an I/O failure ({cause}); the end of its file is in an unknown state, so nothing more is written. Reads still work. Drop the database and open it again: opening checks the file and cuts off whatever does not verify"
+            ),
+            DbError::BatchTooLarge { size, max } => write!(
+                f,
+                "Batch is too large: {size} bytes of operations, the maximum is {max} bytes"
+            ),
+            DbError::BatchTooManyOperations { max } => {
+                write!(f, "Batch has too many operations, the maximum is {max}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DbError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            DbError::Io(e) => Some(e),
+            DbError::Bson(e) => Some(e),
+            DbError::BatchOperation { source, .. } => Some(source.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for DbError {
+    fn from(e: std::io::Error) -> Self {
+        DbError::Io(e)
+    }
+}
+
+impl From<bson::error::Error> for DbError {
+    fn from(e: bson::error::Error) -> Self {
+        DbError::Bson(e)
+    }
 }
 
 /// Result alias used throughout the crate, with [`DbError`] as the error type.
@@ -187,6 +244,33 @@ mod tests {
 
         assert!(matches!(err1, DbError::NotFound(_)));
         assert!(matches!(err2, DbError::AlreadyExists(_)));
+    }
+
+    #[test]
+    fn test_every_message_and_source() {
+        use std::error::Error as _;
+        let io = DbError::from(std::io::Error::other("disk"));
+        assert_eq!(io.to_string(), "IO error: disk");
+        assert!(io.source().is_some());
+        assert_eq!(DbError::MissingId.to_string(), "Document has no _id");
+        assert_eq!(
+            DbError::UnsupportedFeatures { flags: 5 }.to_string(),
+            "The database uses features this build does not support (flags 0x00000005)"
+        );
+        let batch = DbError::BatchOperation {
+            index: 2,
+            operation: "insert",
+            source: Box::new(DbError::EmptyId),
+        };
+        assert_eq!(
+            batch.to_string(),
+            "Batch operation 2 (insert) failed: Document ID cannot be empty"
+        );
+        assert_eq!(
+            batch.source().map(ToString::to_string).as_deref(),
+            Some("Document ID cannot be empty")
+        );
+        assert!(DbError::EmptyId.source().is_none());
     }
 
     #[test]
