@@ -1020,7 +1020,16 @@ impl Database {
         drop(file);
         self.io.rename(&temp, &target)?;
         self.io.sync_dir(&target)?;
-        self.snapshot_covered.store(covered, Ordering::Relaxed);
+        // Unless a compaction has replaced the file meanwhile: `covered` is then
+        // a length in the old file, and the compaction has set the mark for
+        // the new one. Checked and stored under the read lock, which the
+        // compaction's swap needs for writing, so the swap and its own store
+        // come either before the check or after this store.
+        let state = self.read_state();
+        if Arc::ptr_eq(&state.files, &files) {
+            self.snapshot_covered.store(covered, Ordering::Relaxed);
+        }
+        drop(state);
         Ok(())
     }
 

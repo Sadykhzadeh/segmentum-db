@@ -861,3 +861,71 @@ fn a_failing_automatic_snapshot_is_not_retried_on_every_commit() {
     }
     assert!(target.is_file());
 }
+
+/// A checkpoint that copied the index before a compaction replaced the file,
+/// and finishes after it, does not leave its length in the old file as the
+/// snapshot mark of the new one. (If the compaction's own snapshot then
+/// failed, a mark past the end of the new file would hold automatic snapshots
+/// back until the log had grown past it.)
+#[test]
+fn a_checkpoint_overtaken_by_a_compaction_leaves_the_new_file_unmarked() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let db = Arc::new(Database::open(dir.path().join("db.sdb")).unwrap());
+    for i in 0..200 {
+        db.insert(doc! { "_id": format!("k{i:03}"), "pad": "x".repeat(200) })
+            .unwrap();
+    }
+    for i in 0..150 {
+        db.delete(&format!("k{i:03}")).unwrap();
+    }
+    let old_files = Arc::clone(&db.read_state().files);
+
+    // The first snapshot to get past its copy is the checkpoint's, the second
+    // the compaction's; each waits for its own release.
+    let (entered_tx, entered_rx) = mpsc::channel::<usize>();
+    let releases: Vec<_> = (0..2).map(|_| mpsc::channel::<()>()).collect();
+    let (release_txs, release_rxs): (Vec<_>, Vec<_>) = releases.into_iter().unzip();
+    let release_rxs = Mutex::new(release_rxs.into_iter().map(Some).collect::<Vec<_>>());
+    let calls = AtomicUsize::new(0);
+    *db.hooks.after_snapshot_copy.lock().unwrap() = Some(Arc::new(move || {
+        let n = calls.fetch_add(1, Ordering::SeqCst);
+        let rx = release_rxs.lock().unwrap()[n].take().unwrap();
+        entered_tx.send(n).unwrap();
+        rx.recv().unwrap();
+    }));
+
+    let checkpoint = {
+        let db = Arc::clone(&db);
+        std::thread::spawn(move || db.checkpoint().unwrap())
+    };
+    assert_eq!(entered_rx.recv_timeout(Duration::from_secs(60)).unwrap(), 0);
+    let compaction = {
+        let db = Arc::clone(&db);
+        std::thread::spawn(move || db.compact().unwrap())
+    };
+    // The compaction swaps the file, then waits for the checkpoint lock.
+    let start = std::time::Instant::now();
+    while Arc::ptr_eq(&db.read_state().files, &old_files) {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::yield_now();
+    }
+
+    release_txs[0].send(()).unwrap();
+    checkpoint.join().unwrap();
+    assert_eq!(entered_rx.recv_timeout(Duration::from_secs(60)).unwrap(), 1);
+    // Between the two snapshots: the checkpoint wrote about the old file and
+    // must not have marked the new one.
+    assert_eq!(db.snapshot_covered.load(Ordering::Relaxed), 0);
+
+    release_txs[1].send(()).unwrap();
+    compaction.join().unwrap();
+    *db.hooks.after_snapshot_copy.lock().unwrap() = None;
+    assert_eq!(
+        db.snapshot_covered.load(Ordering::Relaxed),
+        db.read_state().len
+    );
+}
