@@ -586,6 +586,11 @@ pub struct Database {
     checkpoint_every: AtomicU64,
     /// One automatic snapshot at a time.
     checkpoint_running: AtomicBool,
+    /// Length of the log when the last automatic snapshot failed (0 if none
+    /// has, or since the last compaction): the next one waits until the log
+    /// has grown by the threshold again, rather than retrying, and
+    /// serialising the whole index, after every commit.
+    checkpoint_failed_len: AtomicU64,
     /// Set by `close`, so that dropping the value does not do it again.
     closed: AtomicBool,
     /// When to compact after a commit, if ever.
@@ -724,7 +729,9 @@ impl Options {
     /// bytes since the last one; `None` turns that off (snapshots are then
     /// written only by [`Database::checkpoint`], [`Database::close`], dropping
     /// the database and compaction). The default is
-    /// [`DEFAULT_CHECKPOINT_EVERY_BYTES`].
+    /// [`DEFAULT_CHECKPOINT_EVERY_BYTES`]. When an automatic snapshot fails
+    /// (it is logged at `warn`), the next is tried once the log has grown by
+    /// this much again, not after every commit.
     pub fn checkpoint_every_bytes(mut self, bytes: Option<u64>) -> Self {
         self.checkpoint_every = bytes;
         self
@@ -885,6 +892,7 @@ impl Database {
             checkpoint_lock: Mutex::new(()),
             checkpoint_every: AtomicU64::new(options.checkpoint_every.unwrap_or(u64::MAX)),
             checkpoint_running: AtomicBool::new(false),
+            checkpoint_failed_len: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             compaction: Mutex::new(options.auto_compaction),
             compaction_running: AtomicBool::new(false),
@@ -1070,12 +1078,14 @@ impl Database {
         }
         let len = self.read_state().len;
         if len.saturating_sub(self.snapshot_covered.load(Ordering::Relaxed)) < every
+            || len.saturating_sub(self.checkpoint_failed_len.load(Ordering::Relaxed)) < every
             || self.checkpoint_running.swap(true, Ordering::Acquire)
         {
             return;
         }
         if let Err(e) = self.checkpoint() {
             log::warn!("Automatic snapshot failed: {e}");
+            self.checkpoint_failed_len.store(len, Ordering::Relaxed);
         }
         self.checkpoint_running.store(false, Ordering::Release);
     }
@@ -2242,6 +2252,8 @@ impl Database {
         }
         self.compacted_len
             .store(self.read_state().len, Ordering::Relaxed);
+        // Offsets start again in the new file.
+        self.checkpoint_failed_len.store(0, Ordering::Relaxed);
         log::info!("Compaction finished.");
         Ok(())
     }

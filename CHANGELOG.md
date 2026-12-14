@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- An automatic snapshot that fails (a full disk, a read-only directory) is tried again once the log has grown by the threshold once more, not after every commit; each try serialised the whole index.
 - The command-line tool has `export <path>` and `import <path>`: every document to a file of one extended-JSON document per line, and back, keeping every BSON type. Every document of an import is checked (that it is an object, its `_id`, its size) before anything is written, so a bad line imports nothing; `export` never overwrites an existing file.
 - `Database::find_raw`, `Database::get_many_raw` and `Scan::raw` read documents as the BSON bytes stored in the file (`bson::RawDocumentBuf`), checksums verified, without decoding them into a `Document`. A scan that reads one field from each document is several times faster this way.
 

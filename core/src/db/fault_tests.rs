@@ -822,3 +822,42 @@ fn a_failing_automatic_compaction_does_not_fail_the_commit() {
     }
     panic!("the compaction was not made to fail");
 }
+
+/// An automatic snapshot that fails is not tried again after every commit:
+/// the next try waits until the log has grown by the threshold once more.
+#[test]
+fn a_failing_automatic_snapshot_is_not_retried_on_every_commit() {
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let db = Database::open_with(&path, Options::new().checkpoint_every_bytes(Some(4096))).unwrap();
+    // The snapshot cannot be renamed into place over a directory.
+    let target = snapshot::path_of(&path);
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("blocker"), b"x").unwrap();
+
+    let tries = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&tries);
+    *db.hooks.after_snapshot_copy.lock().unwrap() = Some(Arc::new(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }));
+    // About 200 bytes a commit: 100 commits are some 20 KiB, five thresholds.
+    for i in 0..100 {
+        db.insert(doc! { "_id": format!("k{i:03}"), "pad": "x".repeat(150) })
+            .unwrap();
+    }
+    let n = tries.load(Ordering::Relaxed);
+    assert!(
+        (1..=6).contains(&n),
+        "{n} tries for about five thresholds of log"
+    );
+
+    // Once the directory is gone, the next threshold writes the snapshot.
+    fs::remove_dir_all(&target).unwrap();
+    for i in 0..30 {
+        db.insert(doc! { "_id": format!("m{i:03}"), "pad": "x".repeat(150) })
+            .unwrap();
+    }
+    assert!(target.is_file());
+}
