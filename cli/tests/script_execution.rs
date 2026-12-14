@@ -172,3 +172,24 @@ fn a_byte_order_mark_does_not_hide_the_first_line() {
     }
     assert!(db.contains("first"));
 }
+
+/// What is pasted at the prompt runs line by line as a script would, comments
+/// and blank lines skipped, and `exit` stops before the lines after it.
+#[test]
+fn pasted_lines_run_like_a_script() {
+    use segmentum_cli::repl::{Flow, run_lines};
+
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("paste.sdb")).unwrap();
+    let pasted =
+        "# setup\n\ninsert {\"_id\": \"a\"}\n  # indented comment\ninsert {\"_id\": \"b\"}\n";
+    assert_eq!(run_lines(&db, pasted), Flow::Continue);
+    assert_eq!(db.count(), 2);
+
+    // A failing line is reported and the rest still runs, as at the prompt.
+    let pasted =
+        "insert {\"_id\": \"a\"}\ninsert {\"_id\": \"c\"}\nEXIT\ninsert {\"_id\": \"d\"}\n";
+    assert_eq!(run_lines(&db, pasted), Flow::Exit);
+    assert!(db.contains("c"));
+    assert!(!db.contains("d"));
+}

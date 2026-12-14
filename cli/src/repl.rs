@@ -34,38 +34,49 @@ pub fn run_script(db: &Database, path: &PathBuf) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Runs the interactive REPL mode.
+/// Runs the interactive REPL mode. Ctrl-C drops the line being typed and
+/// Ctrl-D (or `exit`) leaves.
 pub fn run_repl(db: &Database) -> Result<(), Box<dyn Error>> {
     let mut rl = rustyline::DefaultEditor::new()?;
-    println!("Segmentum DB REPL. Type 'exit' to quit.");
+    println!("Segmentum DB REPL. Type 'exit' or press Ctrl-D to quit.");
 
     loop {
-        let readline = rl.readline(">> ");
-        match readline {
+        match rl.readline(">> ") {
             Ok(line) => {
                 let _ = rl.add_history_entry(line.as_str());
-
-                // Support multi-line paste by processing each line separately
-                for cmd_line in line.lines() {
-                    let trimmed = cmd_line.trim();
-
-                    // Skip empty lines
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-
-                    if trimmed.eq_ignore_ascii_case("exit") {
-                        return Ok(());
-                    }
-
-                    match execute_command(db, trimmed) {
-                        Ok(response) => println!("{}", response),
-                        Err(e) => eprintln!("Error: {}", e),
-                    }
+                if run_lines(db, &line) == Flow::Exit {
+                    return Ok(());
                 }
             }
-            Err(_) => break, // Ctrl-D or other error
+            Err(rustyline::error::ReadlineError::Interrupted) => continue,
+            Err(rustyline::error::ReadlineError::Eof) => return Ok(()),
+            Err(e) => return Err(e.into()),
         }
     }
-    Ok(())
+}
+
+/// Whether the REPL goes on after a line.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Flow {
+    Continue,
+    Exit,
+}
+
+/// Runs what was typed or pasted at the prompt: each line a command, as in a
+/// script, with empty lines and `#` comments skipped. `exit` stops at once.
+pub fn run_lines(db: &Database, input: &str) -> Flow {
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("exit") {
+            return Flow::Exit;
+        }
+        match execute_command(db, trimmed) {
+            Ok(response) => println!("{}", response),
+            Err(e) => eprintln!("Error: {}", e),
+        }
+    }
+    Flow::Continue
 }
