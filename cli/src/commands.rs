@@ -291,13 +291,7 @@ fn render_table(docs_to_show: &[bson::Document]) -> Table {
 fn format_bson_value(value: &bson::Bson) -> String {
     use bson::spec::BinarySubtype;
     match value {
-        bson::Bson::String(s) => {
-            if s.len() > 50 {
-                format!("\"{}...\"", &s[..s.floor_char_boundary(47)])
-            } else {
-                format!("\"{}\"", s)
-            }
-        }
+        bson::Bson::String(s) => format!("\"{}\"", shorten(s)),
         bson::Bson::Binary(bin) if bin.subtype == BinarySubtype::Uuid && bin.bytes.len() == 16 => {
             let hex: String = bin.bytes.iter().map(|b| format!("{b:02x}")).collect();
             format!(
@@ -360,15 +354,24 @@ fn format_bson_value(value: &bson::Bson) -> String {
 }
 
 /// At most 50 characters of `s`; a longer one is cut after 47 and ends in an
-/// ellipsis.
+/// ellipsis. A newline, a tab or another control character is written as an
+/// escape, so that a value stays on one line of the table.
 fn shorten(s: &str) -> String {
-    match s.char_indices().nth(50) {
-        Some(_) => {
-            let end = s.char_indices().nth(47).map_or(s.len(), |(i, _)| i);
-            format!("{}...", &s[..end])
+    let cut = s.chars().nth(50).is_some();
+    let mut out = String::new();
+    for c in s.chars().take(if cut { 47 } else { 50 }) {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => out.extend(c.escape_unicode()),
+            c => out.push(c),
         }
-        None => s.to_string(),
     }
+    if cut {
+        out.push_str("...");
+    }
+    out
 }
 
 fn handle_info(db: &Database) -> Result<String, CommandError> {

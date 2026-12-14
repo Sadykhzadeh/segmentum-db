@@ -56,6 +56,7 @@ Minimum supported Rust versions, measured: 1.91 for the library (`segmentum`) an
 - `segmentum --file <path> --verify` checks a file with `Database::verify_file` instead of opening it, so it works on a file that `open` refuses.
 - `insert`, `put` and `update` with a document that is not valid JSON say what is wrong and where (line and column), where they only said "Invalid command format".
 - `select` cuts a long string on a character boundary.
+- `select` and `scan` cut a string after 50 characters, not 50 bytes (a Cyrillic string of 30 letters was cut), and show a newline, a tab or another control character in a value as an escape (`\n`, `\t`, `\u{7}`), so that a value stays on one line of the table.
 - `select` and `scan` show every field of a document, including one whose name sorts before `_id`, such as one that starts with a capital letter or a digit.
 - `select` reads only the 50 documents it shows (all of them for `select *`), as `scan` does, where it read and decoded every document first: on 300,000 documents it took 435 ms and takes 21 ms (release build, WSL2, median of 7). A damaged record beyond the first 50 no longer stops it.
 - `select` and `scan` show a double with its shortest round-trip digits (`0.001`, `2.0`, `1e300`), where they rounded to two decimals (`0.00`, `2.00`, and every digit of `1e300`).

@@ -129,3 +129,26 @@ fn a_long_pattern_or_code_is_cut_with_an_ellipsis() {
     assert!(out.contains(&format!("code: Code(\"{cut}\")")), "{out}");
     assert!(!out.contains(&"x".repeat(60)), "{out}");
 }
+
+#[test]
+fn strings_are_cut_by_characters_and_stay_on_one_line() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("strings.sdb")).unwrap();
+    // Fifty characters of two bytes each is a hundred bytes, and fits.
+    let fits = "\u{436}".repeat(50);
+    let cut = "\u{436}".repeat(51);
+    let doc = format!(
+        r#"put {{"_id": "a", "fits": "{fits}", "cut": "{cut}", "lines": "one\ntwo\tthree\r", "bell": "a\u0007b"}}"#
+    );
+    execute_command(&db, &doc).unwrap();
+    let out = execute_command(&db, "select").unwrap();
+    assert!(out.contains(&format!("fits: \"{fits}\"")), "{out}");
+    assert!(
+        out.contains(&format!("cut: \"{}...\"", "\u{436}".repeat(47))),
+        "{out}"
+    );
+    assert!(out.contains(r#"lines: "one\ntwo\tthree\r""#), "{out}");
+    assert!(out.contains(r#"bell: "a\u{7}b""#), "{out}");
+    // A header, a rule, one row and a rule below it, and the count.
+    assert_eq!(out.lines().filter(|l| l.starts_with('\u{2502}')).count(), 2);
+}
