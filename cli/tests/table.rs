@@ -152,3 +152,25 @@ fn strings_are_cut_by_characters_and_stay_on_one_line() {
     // A header, a rule, one row and a rule below it, and the count.
     assert_eq!(out.lines().filter(|l| l.starts_with('\u{2502}')).count(), 2);
 }
+
+/// The table shows each document's fields in the order the document has
+/// them, as `select <id>` and `export` do, not sorted by name.
+#[test]
+fn the_table_keeps_the_order_of_the_fields() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("order.sdb")).unwrap();
+    execute_command(&db, r#"put {"_id": "a", "zeta": 1, "alpha": 2, "mid": 3}"#).unwrap();
+    execute_command(&db, r#"put {"_id": "b", "mid": 4}"#).unwrap();
+    for command in ["select", "scan a"] {
+        let out = execute_command(&db, command).unwrap();
+        assert!(
+            out.contains("zeta: 1, alpha: 2, mid: 3"),
+            "{command}: {out}"
+        );
+    }
+    assert!(
+        execute_command(&db, "select")
+            .unwrap()
+            .contains("│ mid: 4 ")
+    );
+}

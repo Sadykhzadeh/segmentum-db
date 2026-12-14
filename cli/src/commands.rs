@@ -2,7 +2,6 @@ use segmentum::{
     Database, DbError, MAX_BATCH_BYTES, MAX_DOCUMENT_SIZE, MAX_ID_LENGTH, ProblemKind,
     VerifyReport, WriteBatch,
 };
-use std::collections::BTreeSet;
 use std::io::{BufRead, Write};
 use std::path::Path;
 use tabled::{Table, Tabled, settings::Style};
@@ -443,19 +442,6 @@ fn handle_count(db: &Database, args: &str) -> Result<String, CommandError> {
 
 /// Renders documents as the table `select` and `scan` print.
 fn render_table(docs_to_show: &[bson::Document]) -> Table {
-    // Collect all unique field names across documents to show
-    let mut all_fields = BTreeSet::new();
-
-    for doc in docs_to_show {
-        for key in doc.keys() {
-            if key != "_id" {
-                all_fields.insert(key.clone());
-            }
-        }
-    }
-
-    let field_list: Vec<String> = all_fields.into_iter().collect();
-
     // Build table rows
     #[derive(Tabled)]
     struct Row {
@@ -475,14 +461,13 @@ fn render_table(docs_to_show: &[bson::Document]) -> Table {
             "unknown".to_string()
         };
 
-        // Build field values
-        let mut field_values = Vec::new();
-        for field in &field_list {
-            if let Some(value) = doc.get(field) {
-                let val_str = format_bson_value(value);
-                field_values.push(format!("{}: {}", field, val_str));
-            }
-        }
+        // The fields in the order the document has them, as `select <id>`
+        // and `export` show them.
+        let field_values: Vec<String> = doc
+            .iter()
+            .filter(|(field, _)| field.as_str() != "_id")
+            .map(|(field, value)| format!("{}: {}", field, format_bson_value(value)))
+            .collect();
 
         rows.push(Row {
             id,
