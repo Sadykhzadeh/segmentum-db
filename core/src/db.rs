@@ -1825,6 +1825,42 @@ impl Database {
     /// # }
     /// ```
     pub fn get_many<S: AsRef<str>>(&self, ids: &[S]) -> Result<Vec<Option<Document>>> {
+        self.read_many(ids, |scan| scan)
+    }
+
+    /// [`Database::get_many`], giving each document as the BSON bytes stored
+    /// in the file, as [`Database::find_raw`] does.
+    ///
+    /// ```
+    /// use bson::doc;
+    /// use segmentum::{Database, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// let db = Database::open(dir.path().join("many_raw.sdb"))?;
+    /// db.insert(doc! { "_id": "a", "n": 1 })?;
+    /// db.insert(doc! { "_id": "b", "n": 2 })?;
+    ///
+    /// let found = db.get_many_raw(&["b", "missing"])?;
+    /// assert_eq!(found[0].as_ref().unwrap().get_i32("n")?, 2);
+    /// assert!(found[1].is_none());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn get_many_raw<S: AsRef<str>>(&self, ids: &[S]) -> Result<Vec<Option<RawDocumentBuf>>> {
+        self.read_many(ids, Scan::raw)
+    }
+
+    /// Reads the documents of `ids` in file order with the scan `as_items`
+    /// makes, and puts each in the slot of its id.
+    fn read_many<S: AsRef<str>, T, I>(
+        &self,
+        ids: &[S],
+        as_items: fn(Scan) -> I,
+    ) -> Result<Vec<Option<T>>>
+    where
+        I: Iterator<Item = Result<(String, T)>>,
+    {
         let (files, mut found) = {
             let state = self.read_state();
             let found: Vec<(usize, IndexEntry)> = ids
@@ -1840,8 +1876,8 @@ impl Database {
             taken.ids.push_str(ids[slot].as_ref());
             taken.items.push((taken.ids.len(), entry));
         }
-        let mut documents = vec![None; ids.len()];
-        for (item, &(slot, _)) in Scan::new(files, taken).zip(&found) {
+        let mut documents: Vec<Option<T>> = ids.iter().map(|_| None).collect();
+        for (item, &(slot, _)) in as_items(Scan::new(files, taken)).zip(&found) {
             documents[slot] = Some(item?.1);
         }
         Ok(documents)

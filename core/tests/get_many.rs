@@ -47,6 +47,17 @@ fn get_many_answers_in_the_order_asked_with_repeats_and_gaps() {
         ]
     );
 
+    // The raw reads give the same documents, as their stored bytes.
+    let raw = db.get_many_raw(&asked).unwrap();
+    for (doc, raw) in found.iter().zip(&raw) {
+        assert_eq!(
+            doc.as_ref(),
+            raw.as_ref()
+                .map(|raw| bson::Document::try_from(raw).unwrap())
+                .as_ref()
+        );
+    }
+
     // Owned strings work as well as `&str`.
     let owned: Vec<String> = vec!["k01".into(), "k02".into()];
     assert_eq!(db.get_many(&owned).unwrap().len(), 2);
