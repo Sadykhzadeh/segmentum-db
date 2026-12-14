@@ -100,7 +100,7 @@ segmentum --file shop.sdb --script examples/ecommerce.sdbl
 segmentum --file mydata.sdb --verify                # check every checksum and exit
 ```
 
-From a checkout, `cargo run --release -p segmentum-cli -- --file mydata.sdb` does the same. A session:
+Each [release](https://github.com/Sadykhzadeh/segmentum-db/releases) also has the binary built for Linux (x86-64 and ARM64), macOS (Apple silicon) and Windows (x86-64), with a `SHA256SUMS` file to check the download against and build provenance (`gh attestation verify <archive> --repo Sadykhzadeh/segmentum-db`). From a checkout, `cargo run --release -p segmentum-cli -- --file mydata.sdb` does the same. A session:
 
 ```
 >> insert {"_id": "user-1", "name": "Alice", "age": 30}
