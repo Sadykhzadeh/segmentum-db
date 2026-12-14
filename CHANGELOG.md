@@ -17,6 +17,7 @@
 - `select <id>` prints the document as relaxed extended JSON, which `put` and `insert` take back, instead of bson's display form.
 - `update` takes an id that contains spaces when it is written as a JSON string: `update "my doc" {...}`.
 - `count` without a prefix counts every document.
+- `checkpoint` writes the index snapshot on demand.
 - `info` says how the database was opened: from the index snapshot and how many frames after it, or by reading the whole log and why a snapshot that is there was not used.
 - The table of `select` and `scan` shows each document's fields in the document's order, as `select <id>` and `export` do, instead of sorted by name.
 - `--script -` reads the script from standard input.

@@ -85,6 +85,10 @@ pub fn execute_command(db: &Database, line: &str) -> Result<String, CommandError
         "update" => handle_update(db, rest),
         "delete" => handle_delete(db, rest),
         "compact" => handle_compact(db),
+        "checkpoint" => {
+            db.checkpoint()?;
+            Ok("Index snapshot written; the next open reads no frames before it.".to_string())
+        }
         "backup" => handle_backup(db, rest),
         "export" => handle_export(db, rest),
         "import" => handle_import(db, rest),
@@ -713,6 +717,9 @@ fn handle_help() -> Result<String, CommandError> {
 
   compact                Run garbage collection to reclaim space
 
+  checkpoint             Write the index snapshot now, so that the next open
+                         starts from it instead of reading the whole log
+
   backup <path>          Write a consistent copy of the database to <path>
                          (with its own index snapshot); reads and writes go on
 
@@ -933,6 +940,27 @@ mod tests {
         let info = execute_command(&db, "info").unwrap();
         assert!(info.contains("Opened by reading 2 frames"), "{info}");
         assert!(info.contains("index snapshot not used: "), "{info}");
+    }
+
+    #[test]
+    fn test_checkpoint_writes_the_index_snapshot() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("cp.sdb");
+        let index = dir.path().join("cp.sdb.index");
+        let db = Database::open(&path).unwrap();
+        db.insert(bson::doc! { "_id": "a" }).unwrap();
+        assert!(!index.exists());
+        assert!(
+            execute_command(&db, "checkpoint")
+                .unwrap()
+                .contains("written")
+        );
+        assert!(index.exists());
+        assert!(matches!(
+            db.verify().unwrap().snapshot,
+            segmentum::SnapshotStatus::Agrees { entries: 1, .. }
+        ));
+        assert!(execute_command(&db, "help").unwrap().contains("checkpoint"));
     }
 
     #[test]
