@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use crate::commands::execute_command;
 
 /// Runs commands from a script file, or from standard input if the path is
-/// `-`. Stops execution on the first error.
+/// `-`. Stops execution on the first error, or without one at `exit`.
 pub fn run_script(db: &Database, path: &PathBuf) -> Result<(), Box<dyn Error>> {
     let script_content = if path.as_os_str() == "-" {
         let mut text = String::new();
@@ -27,6 +27,10 @@ pub fn run_script(db: &Database, path: &PathBuf) -> Result<(), Box<dyn Error>> {
         // Skip empty lines and comments
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
+        }
+        // As at the prompt: the rest of the script is not run.
+        if trimmed.eq_ignore_ascii_case("exit") {
+            break;
         }
 
         println!("> {}", trimmed);

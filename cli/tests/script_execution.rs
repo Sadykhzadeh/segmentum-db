@@ -233,3 +233,19 @@ fn a_script_can_come_from_standard_input() {
         "the command after the failing one did not run"
     );
 }
+
+/// `exit` in a script stops it there, successfully, as it leaves the REPL.
+#[test]
+fn exit_ends_a_script_without_an_error() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("exit.sdb")).unwrap();
+    let script = dir.path().join("exit.sdbl");
+    fs::write(
+        &script,
+        "put {\"_id\": \"a\"}\n  Exit  \nput {\"_id\": \"b\"}\n",
+    )
+    .unwrap();
+    run_script(&db, &script).unwrap();
+    assert!(db.contains("a"));
+    assert!(!db.contains("b"));
+}

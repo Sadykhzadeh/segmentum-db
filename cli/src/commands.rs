@@ -718,7 +718,8 @@ fn handle_help() -> Result<String, CommandError> {
 
   help                   Show this help message
 
-  exit                   Exit the REPL (REPL mode only)
+  exit                   Leave the REPL (or press Ctrl-D); in a script, stop
+                         there without an error
 
 Note: Database files are created automatically when you specify --file <path>"#
         .to_string())

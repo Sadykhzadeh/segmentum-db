@@ -16,6 +16,7 @@
 - `update` takes an id that contains spaces when it is written as a JSON string: `update "my doc" {...}`.
 - `count` without a prefix counts every document.
 - `--script -` reads the script from standard input.
+- `exit` in a script stops it without an error, where it was an unknown command that failed the script.
 - A script that starts with a byte order mark (Notepad, PowerShell 5.1) runs from its first line.
 - In the REPL, Ctrl-C drops the line being typed instead of leaving, and `#` comments in pasted lines are skipped.
 
