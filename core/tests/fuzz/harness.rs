@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use crc32c::crc32c;
-use segmentum::bson::doc;
+use segmentum::bson::{Document, doc};
 use segmentum::{Database, HEADER_SIZE, Options, WriteBatch};
 use tempfile::TempDir;
 
@@ -131,11 +131,23 @@ pub fn check_database_file(input: &[u8]) {
     let ids = db.ids();
     assert_eq!(ids.len(), db.count());
     assert_eq!(db.info().unwrap().document_count, ids.len());
+    // The raw reads see what the decoded ones see: where a document decodes,
+    // its stored bytes are given and decode to it (the raw form only checks
+    // the document's framing, so it may also give bytes that do not decode).
     for id in ids.iter().take(16) {
-        let _ = db.find(id);
+        let decoded = db.find(id);
+        let raw = db.find_raw(id);
+        if let Ok(Some(doc)) = &decoded {
+            let raw = raw.expect("find decodes the document and find_raw fails");
+            assert_eq!(&Document::try_from(raw.unwrap()).unwrap(), doc);
+        }
     }
-    for item in db.scan_prefix("") {
-        let _ = item;
+    for (item, raw) in db.scan_prefix("").zip(db.scan_prefix("").raw()) {
+        if let Ok((id, doc)) = item {
+            let (raw_id, raw) = raw.expect("a scan decodes the document and the raw scan fails");
+            assert_eq!(raw_id, id);
+            assert_eq!(Document::try_from(raw).unwrap(), doc);
+        }
     }
     let _ = db.verify();
     if mode == 3 && db.compact().is_ok() {
