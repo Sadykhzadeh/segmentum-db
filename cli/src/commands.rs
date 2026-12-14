@@ -486,11 +486,24 @@ fn handle_select(db: &Database, args: &str) -> Result<String, CommandError> {
 fn handle_scan(db: &Database, args: &str) -> Result<String, CommandError> {
     const DEFAULT_LIMIT: usize = 50;
 
+    let usage = CommandError::Usage("scan <prefix> [*]");
     let args = args.trim();
-    let (prefix, show_all) = match args.strip_suffix('*') {
-        Some(rest) if rest.ends_with(char::is_whitespace) => (rest.trim_end(), true),
-        _ => (args, false),
+    let (prefix, show_all) = if args.starts_with('"') {
+        // A quoted prefix keeps the spaces at its ends, or is `*` itself.
+        let mut strings = serde_json::Deserializer::from_str(args).into_iter::<String>();
+        let prefix = strings.next().ok_or(usage)?.map_err(CommandError::Json)?;
+        match args[strings.byte_offset()..].trim() {
+            "" => (prefix.into(), false),
+            "*" => (prefix.into(), true),
+            _ => return Err(CommandError::Usage("scan <prefix> [*]")),
+        }
+    } else {
+        match args.strip_suffix('*') {
+            Some(rest) if rest.ends_with(char::is_whitespace) => (rest.trim_end().into(), true),
+            _ => (std::borrow::Cow::Borrowed(args), false),
+        }
     };
+    let prefix: &str = &prefix;
     if prefix.is_empty() {
         return Err(CommandError::Usage("scan <prefix> [*]"));
     }
@@ -536,9 +549,10 @@ fn handle_count(db: &Database, args: &str) -> Result<String, CommandError> {
     if prefix.is_empty() {
         return Ok(documents(db.count()));
     }
+    let prefix = unquote_id(prefix)?;
     Ok(format!(
         "{} with prefix '{prefix}'",
-        documents(db.count_prefix(prefix))
+        documents(db.count_prefix(&prefix))
     ))
 }
 
@@ -558,7 +572,7 @@ fn render_table(docs_to_show: &[bson::Document]) -> Table {
         let id = if let Some(bson::Bson::ObjectId(oid)) = doc.get("_id") {
             oid.to_hex()
         } else if let Some(bson::Bson::String(s)) = doc.get("_id") {
-            s.clone()
+            one_line(s)
         } else {
             "unknown".to_string()
         };
@@ -568,7 +582,7 @@ fn render_table(docs_to_show: &[bson::Document]) -> Table {
         let field_values: Vec<String> = doc
             .iter()
             .filter(|(field, _)| field.as_str() != "_id")
-            .map(|(field, value)| format!("{}: {}", field, format_bson_value(value)))
+            .map(|(field, value)| format!("{}: {}", one_line(field), format_bson_value(value)))
             .collect();
 
         rows.push(Row {
@@ -654,8 +668,21 @@ fn format_bson_value(value: &bson::Bson) -> String {
 /// escape, so that a value stays on one line of the table.
 fn shorten(s: &str) -> String {
     let cut = s.chars().nth(50).is_some();
+    let kept: String = s.chars().take(if cut { 47 } else { 50 }).collect();
+    let mut out = one_line(&kept);
+    if cut {
+        out.push_str("...");
+    }
+    out
+}
+
+/// `s` with a newline, a tab or another control character written as an
+/// escape: an id or a field name in the table neither breaks its row nor
+/// sends the terminal an escape sequence. Ids are not shortened, since the
+/// table is where one is read off.
+fn one_line(s: &str) -> String {
     let mut out = String::new();
-    for c in s.chars().take(if cut { 47 } else { 50 }) {
+    for c in s.chars() {
         match c {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
@@ -663,9 +690,6 @@ fn shorten(s: &str) -> String {
             c if c.is_control() => out.extend(c.escape_unicode()),
             c => out.push(c),
         }
-    }
-    if cut {
-        out.push_str("...");
     }
     out
 }
@@ -812,6 +836,7 @@ fn handle_help() -> Result<String, CommandError> {
   scan <prefix> [*]      Show the documents whose id starts with <prefix>, in key order
                          scan ws/alpha/   - the first 50 of them
                          scan ws/alpha/ * - all of them
+                         A prefix with spaces at an end is quoted: scan "user " *
 
   count [<prefix>]       Count the documents whose id starts with <prefix>,
                          or all of them

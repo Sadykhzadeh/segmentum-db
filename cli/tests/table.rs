@@ -174,3 +174,17 @@ fn the_table_keeps_the_order_of_the_fields() {
             .contains("│ mid: 4 ")
     );
 }
+
+/// An id or a field name with a newline or a terminal escape is shown escaped,
+/// on one line, like a value.
+#[test]
+fn ids_and_field_names_stay_on_one_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = segmentum::Database::open(dir.path().join("db.sdb")).unwrap();
+    segmentum_cli::commands::execute_command(&db, r#"put {"_id": "a\nb", "x\u001b[2J": 1}"#)
+        .unwrap();
+    let out = segmentum_cli::commands::execute_command(&db, "select").unwrap();
+    assert!(out.contains(r"a\nb"), "{out}");
+    assert!(out.contains(r"x\u{1b}[2J: 1"), "{out}");
+    assert!(!out.contains('\u{1b}'), "{out}");
+}

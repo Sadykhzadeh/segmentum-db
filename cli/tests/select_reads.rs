@@ -39,3 +39,20 @@ fn a_damaged_record_beyond_the_fifty_shown_is_not_read() {
     assert!(out.contains("d49") && !out.contains("d50"), "{out}");
     assert!(execute_command(&db, "select *").is_err());
 }
+
+/// `scan` and `count` take a quoted prefix, which keeps a space at its end.
+#[test]
+fn a_quoted_prefix_keeps_its_spaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = segmentum::Database::open(dir.path().join("db.sdb")).unwrap();
+    for id in ["user 1", "user 12", "user1"] {
+        db.put(bson::doc! { "_id": id }).unwrap();
+    }
+    let run = |line: &str| segmentum_cli::commands::execute_command(&db, line).unwrap();
+    assert!(run("count user").starts_with("3 documents"));
+    assert!(run(r#"count "user ""#).starts_with("2 documents"));
+    assert!(run(r#"count "user 1""#).starts_with("2 documents"));
+    let out = run(r#"scan "user " *"#);
+    assert!(out.contains("Documents: 2"), "{out}");
+    assert!(!out.contains("user1"), "{out}");
+}
