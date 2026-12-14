@@ -169,15 +169,29 @@ fn split_id_and_document(args: &str) -> Result<(String, bson::Document), Command
     Ok((id, doc))
 }
 
+/// The id given to `select` and `delete`: the rest of the line, or, if it
+/// starts with a quote, the JSON string it is, as `update` takes one. That is
+/// how an id that is `*` or has spaces at either end is named.
+fn unquote_id(arg: &str) -> Result<std::borrow::Cow<'_, str>, CommandError> {
+    if arg.starts_with('"') {
+        Ok(serde_json::from_str::<String>(arg)
+            .map_err(CommandError::Json)?
+            .into())
+    } else {
+        Ok(arg.into())
+    }
+}
+
 fn handle_delete(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
         return Err(CommandError::Usage("delete <id>"));
     }
+    let id = unquote_id(args)?;
 
-    if db.delete(args)? {
-        Ok(format!("Deleted doc {}", args))
+    if db.delete(&id)? {
+        Ok(format!("Deleted doc {}", id))
     } else {
-        Err(DbError::NotFound(args.to_string()).into())
+        Err(DbError::NotFound(id.into_owned()).into())
     }
 }
 
@@ -349,9 +363,10 @@ fn handle_select(db: &Database, args: &str) -> Result<String, CommandError> {
     // Case 1: select <id> - show one document as relaxed extended JSON, which
     // is JSON that `put` and `insert` take back.
     if !args.is_empty() && args != "*" {
-        match db.find(args)? {
+        let id = unquote_id(args)?;
+        match db.find(&id)? {
             Some(doc) => return Ok(bson::Bson::Document(doc).into_relaxed_extjson().to_string()),
-            None => return Err(DbError::NotFound(args.to_string()).into()),
+            None => return Err(DbError::NotFound(id.into_owned()).into()),
         }
     }
 
@@ -693,6 +708,7 @@ fn handle_help() -> Result<String, CommandError> {
   update <id> <JSON>     Replace an existing document with <JSON>; fields not in
                          it are dropped, and an _id in it is ignored. An id
                          with spaces is written in quotes: update "my doc" {...}
+                         (select and delete take a quoted id too, as "*")
                          Example: update user-123 {"name": "Bob", "age": 31}
 
   delete <id>            Delete document by ID
@@ -1035,6 +1051,39 @@ mod tests {
             execute_command(&db, r#"update missing {"v": 1}"#),
             Err(CommandError::Db(DbError::NotFound(_)))
         ));
+    }
+
+    #[test]
+    fn test_select_and_delete_take_quoted_ids() {
+        let (db, _dir) = create_test_db();
+        execute_command(&db, r#"put {"_id": "*", "v": 1}"#).unwrap();
+        execute_command(&db, r#"put {"_id": " padded ", "v": 2}"#).unwrap();
+        execute_command(&db, r#"put {"_id": "plain doc", "v": 3}"#).unwrap();
+
+        assert_eq!(
+            execute_command(&db, r#"select "*""#).unwrap(),
+            r#"{"_id":"*","v":1}"#
+        );
+        assert!(
+            execute_command(&db, r#"select " padded ""#)
+                .unwrap()
+                .contains("2")
+        );
+        // Unquoted, the rest of the line is the id, as before.
+        assert!(
+            execute_command(&db, "select plain doc")
+                .unwrap()
+                .contains("3")
+        );
+        assert!(matches!(
+            execute_command(&db, r#"select "unterminated"#),
+            Err(CommandError::Json(_))
+        ));
+
+        execute_command(&db, r#"delete " padded ""#).unwrap();
+        execute_command(&db, r#"delete "*""#).unwrap();
+        execute_command(&db, "delete plain doc").unwrap();
+        assert_eq!(db.count(), 0);
     }
 
     #[test]
