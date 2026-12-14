@@ -102,3 +102,22 @@ fn missing_ids_errors_and_panics_write_nothing() {
     );
     assert_eq!(db.find("a").unwrap().unwrap().get_i32("v").unwrap(), 3);
 }
+
+/// A change made with `update_with` reaches the change feed like an update;
+/// a call that finds nothing sends nothing.
+#[test]
+fn the_change_feed_reports_it() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("feed.sdb")).unwrap();
+    db.insert(doc! { "_id": "a", "v": 1 }).unwrap();
+    let feed = db.subscribe();
+    assert!(!db.update_with("missing", |_| {}).unwrap());
+    assert!(
+        db.update_with("a", |doc| {
+            doc.insert("v", 2);
+        })
+        .unwrap()
+    );
+    assert_eq!(feed.recv().unwrap(), [segmentum::Changed::Put("a".into())]);
+    assert!(feed.try_recv().is_err(), "one message, for the change only");
+}

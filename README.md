@@ -755,7 +755,7 @@ db.backup("backups/state-2026-11-29.sdb")?;
 
 ## Change feed
 
-`Database::subscribe()` returns a channel that receives, for every commit from then on, the ids it changed: `Changed::Put(id)` for an insert, update or put and `Changed::Deleted(id)` for a delete, in the order of the commit's operations.
+`Database::subscribe()` returns a channel that receives, for every commit from then on, the ids it changed: `Changed::Put(id)` for an insert, update, put or `update_with` and `Changed::Deleted(id)` for a delete, in the order of the commit's operations.
 
 ```rust
 use bson::doc;
