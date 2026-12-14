@@ -1696,6 +1696,19 @@ impl Database {
     /// names it, nothing is written and the database is unchanged. An empty
     /// batch writes nothing.
     ///
+    /// # Errors
+    ///
+    /// - [`DbError::BatchOperation`] for an operation that is refused, with its
+    ///   position, its kind and the reason as `source`: `AlreadyExists` for an
+    ///   insert, `NotFound` for an update or a delete, the id and size errors,
+    ///   and [`DbError::BatchTooLarge`] or [`DbError::BatchTooManyOperations`]
+    ///   for the operation that takes the batch past a limit. Nothing is
+    ///   written.
+    /// - [`DbError::Io`] if writing the frame or its fsync fails. A failed
+    ///   write is cut back off the file; a failed fsync, or a cut that fails
+    ///   too, stops the database's writes, and every write after that returns
+    ///   [`DbError::WriteStopped`] (see [`Database::stopped`]).
+    ///
     /// ```
     /// use bson::doc;
     /// use segmentum::{Database, WriteBatch};
