@@ -15,7 +15,7 @@
 
 - `export <path>` and `import <path>`: every document to a file of one extended-JSON document per line, and back, keeping every BSON type and the order of the fields. Every document of an import is checked (that it is an object, its `_id`, its size) before anything is written, so a bad line imports nothing; `export` never overwrites an existing file.
 - `select <id>` prints the document as relaxed extended JSON, which `put` and `insert` take back, instead of bson's display form.
-- `update` takes an id that contains spaces when it is written as a JSON string: `update "my doc" {...}`. `select` and `delete` take a quoted id too, so an id that is `*` or starts or ends with a space can be named.
+- `update` takes an id that contains spaces when it is written as a JSON string: `update "my doc" {...}`. `select` and `delete` take a quoted id too, so an id that is `*` or starts or ends with a space can be named; an id that itself starts with `"` is now written quoted, `select "\"x\""`.
 - `count` without a prefix counts every document.
 - `checkpoint` writes the index snapshot on demand.
 - `info` says how the database was opened: from the index snapshot and how many frames after it, or by reading the whole log and why a snapshot that is there was not used.
