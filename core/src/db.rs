@@ -857,7 +857,9 @@ impl Database {
     /// # Errors
     ///
     /// - [`DbError::Io`] with [`ErrorKind::WouldBlock`](std::io::ErrorKind::WouldBlock)
-    ///   if the database is already open, in this process or another; other
+    ///   if the database is already open, in this process or another, and
+    ///   with [`ErrorKind::IsADirectory`](std::io::ErrorKind::IsADirectory) if
+    ///   `path` is a directory (nothing is created then); other
     ///   [`DbError::Io`] errors if the file or its lock file cannot be created,
     ///   opened or read.
     /// - [`DbError::NotADatabase`] for a file that is not a Segmentum database,
@@ -870,6 +872,15 @@ impl Database {
     ///   error: it is cut off and kept, see [`Database::recovery`].
     pub fn open_with<P: AsRef<Path>>(path: P, options: Options) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
+        // Opening a directory fails anyway, but on Windows only as "access is
+        // denied", and only after the lock file has been created beside it.
+        if path.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::IsADirectory,
+                "the database path is a directory",
+            )
+            .into());
+        }
         let lock = acquire_lock(&path)?;
         let write = OpenOptions::new()
             .read(true)

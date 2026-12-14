@@ -213,3 +213,18 @@ fn child_holds_the_database() {
     let _ = std::io::stdin().read_line(&mut sink);
     drop(db);
 }
+
+/// A directory is refused before anything is created next to it: on Windows
+/// opening it would fail only as "access is denied", with a lock file left.
+#[test]
+fn a_directory_is_refused_and_no_lock_file_is_left() {
+    let _serial = serial();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("folder");
+    fs::create_dir(&path).unwrap();
+    match Database::open(&path) {
+        Err(DbError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::IsADirectory),
+        other => panic!("expected IsADirectory, got {:?}", other.map(drop)),
+    }
+    assert!(!lock_of(&path).exists());
+}
