@@ -1,0 +1,22 @@
+# Settings for cargo-about, which the release workflow runs to list the Rust
+# crates compiled into the command-line tool and their licences. The same
+# licences deny.toml allows.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+# Neither is part of the binary: build scripts and tests only.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true

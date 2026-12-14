@@ -87,6 +87,7 @@ Minimum supported Rust versions, measured: 1.91 for the library (`segmentum`) an
 - `core/examples/bench.rs` measures commit sizes, open time, reads, compaction and file size per document, and (`--snapshots`, `--compaction`, `--starvation`, `--recovery`) open with and without a snapshot, the cost of writing one, how long a compaction holds writers and readers, what a long read-lock holder does to a writer, and the recovery search on a large file.
 - Runtime dependencies: `bson` (without its `serde` feature) and `log`. The CRC-32C is the library's own, with the CPU's CRC instruction on x86-64 (SSE 4.2) and AArch64 and a slicing-by-8 table elsewhere, checked against the `crc32c` crate in the tests; these two CPU paths are the only unsafe code in the library. `DbError` implements `Display` and `Error` by hand instead of through `thiserror`.
 - Continuous integration runs formatting, clippy, the tests on Linux, Windows and macOS, the minimum Rust versions, the example scripts, the documentation build and a packaging check.
+- A `v*` tag builds the command-line tool for Linux (x86-64 and Arm), macOS (Arm) and Windows, runs each packaged binary, publishes the archives with SHA-256 sums, build provenance and the licences of the crates inside as a GitHub release, and then publishes `segmentum` and `segmentum-cli` to crates.io.
 
 ## 0.1.1
 
