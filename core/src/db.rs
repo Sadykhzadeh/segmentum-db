@@ -721,6 +721,7 @@ impl Options {
     /// which is what a database without snapshots does. The default is to use
     /// a snapshot that is present and matches the log, and to walk only the
     /// frames after it.
+    #[must_use = "the options are returned, not changed in place"]
     pub fn full_walk(mut self, full_walk: bool) -> Self {
         self.full_walk = full_walk;
         self
@@ -733,6 +734,7 @@ impl Options {
     /// [`DEFAULT_CHECKPOINT_EVERY_BYTES`]. When an automatic snapshot fails
     /// (it is logged at `warn`), the next is tried once the log has grown by
     /// this much again, not after every commit.
+    #[must_use = "the options are returned, not changed in place"]
     pub fn checkpoint_every_bytes(mut self, bytes: Option<u64>) -> Self {
         self.checkpoint_every = bytes;
         self
@@ -770,6 +772,7 @@ impl Options {
     /// # Ok(())
     /// # }
     /// ```
+    #[must_use = "the options are returned, not changed in place"]
     pub fn auto_compaction(mut self, policy: Option<CompactionPolicy>) -> Self {
         self.auto_compaction = policy;
         self
@@ -2621,6 +2624,7 @@ fn range_is_empty(bounds: (Bound<&str>, Bound<&str>)) -> bool {
 /// can be moved to another thread and outlives later commits and compactions.
 /// Items come in key order from the front and in reverse key order from the
 /// back (`.rev()`); both ends can be read from the same scan.
+#[must_use = "a scan reads nothing until it is iterated"]
 pub struct Scan {
     files: Arc<Files>,
     entries: Taken,
@@ -2864,6 +2868,7 @@ impl fmt::Debug for Scan {
 /// # }
 /// ```
 #[derive(Debug)]
+#[must_use = "a scan reads nothing until it is iterated"]
 pub struct RawScan(Scan);
 
 impl Iterator for RawScan {

@@ -8,7 +8,7 @@ The library's changes are additions. In the `segmentum-cli` package's library, `
 
 - `Database::update_with(id, f)` reads a document, lets `f` change it and stores it with no other write in between, so a read-modify-write from several threads loses nothing.
 - `Database::find_raw`, `Database::get_many_raw` and `Scan::raw` read documents as the BSON bytes stored in the file (`bson::RawDocumentBuf`), checksums verified, without decoding them into a `Document`. A scan that reads one field from each document is several times faster this way.
-- `Scan` and `RawScan` implement `FusedIterator`.
+- `Scan` and `RawScan` implement `FusedIterator`, and they and the `Options` builder methods are `#[must_use]`: a scan that is never iterated, or options whose result is dropped, are a warning.
 - `Database`, `Scan` and `RawScan` implement `Debug` (the path and whether writes are stopped; the documents a scan has left), so a struct holding one can derive it.
 - An automatic snapshot that fails (a full disk, a read-only directory) is tried again once the log has grown by the threshold once more, not after every commit; each try serialised the whole index.
 - A checkpoint that a compaction overtook (it copied the index of the old file and finished after the swap) no longer records its length in the old file as the snapshot mark of the new one, which could hold automatic snapshots back.
