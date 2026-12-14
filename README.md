@@ -133,15 +133,17 @@ The commands:
 
 `--verify` on the command line does the same check without opening the file as a database, so it works on a file that `open` refuses (a damaged middle, a wrong version) and never cuts a torn tail. It prints the report, or the first problem and a non-zero exit code.
 
-A script is a file of the same commands, one per line (`#` starts a comment), run with `--script`; a failing command stops it with a non-zero exit code. `examples/` has ready-to-run ones: `blog.sdbl`, `ecommerce.sdbl`, `fragmentation_demo.sdbl` (fragmentation and compaction) and `error_handling_demo.sdbl` (fails on purpose). The other scripts there are sample data (`analytics_dashboard`, `sales_revenue`, `time_series_sensors`) and rough load scripts (`benchmark`, `bench_*`, `comprehensive_bench`); the figures in this document come from `core/examples/bench.rs`, not from them.
+A script is a file of the same commands, one per line (a line that starts with `#` is a comment), run with `--script`; a failing command stops it with a non-zero exit code. `examples/` has ready-to-run ones: `blog.sdbl`, `ecommerce.sdbl`, `fragmentation_demo.sdbl` (fragmentation and compaction) and `error_handling_demo.sdbl` (fails on purpose). The other scripts there are sample data (`analytics_dashboard`, `sales_revenue`, `time_series_sensors`) and rough load scripts (`benchmark`, `bench_*`, `comprehensive_bench`); the figures in this document come from `core/examples/bench.rs`, not from them.
 
 The library logs a failed automatic compaction or snapshot, and the moment it stops accepting writes, at `warn` and `error`; the command-line tool prints those on stderr. Set `SEGMENTUM_LOG` to `error`, `warn` (the default), `info` or `debug` to choose how much.
 
 
 ## Batches
 
-`insert`, `update`, `put` and `delete` are batches of one. To change several
-documents together, collect the operations in a `WriteBatch` and commit it:
+`insert`, `update` and `put` are batches of one. `Database::delete` is not
+quite: it returns `Ok(false)` for an id that is not there and writes nothing,
+where a batch's `delete` fails. To change several documents together, collect
+the operations in a `WriteBatch` and commit it:
 
 ```rust
 use bson::doc;
@@ -194,7 +196,7 @@ suite.
 - `remove` is a delete that does not mind a missing id: it writes a delete if
   the id is there and nothing if it is not, so a caller that wants an id gone
   does not have to read first. A batch of removals that find nothing writes
-  nothing. `delete` still fails the batch for a missing id.
+  nothing. A batch's `delete` still fails the batch for a missing id.
 - An empty batch writes nothing.
 - `WriteBatch::insert` and `WriteBatch::put` return `Result<String>`: an
   `_id` that is neither a string nor an ObjectId is refused on the spot, naming
@@ -321,8 +323,11 @@ What is guaranteed:
 - **Checksums on every record.** Each operation carries a CRC-32C and each
   frame a second one over its header and the operation checksums. Reading a
   document verifies its record, so `find` returns an error and never
-  silently corrupted data. Open verifies every frame, and compaction verifies
-  every document it copies instead of giving damaged data a fresh checksum.
+  silently corrupted data. Open verifies every frame it reads: all of them
+  without an index snapshot (or with `full_walk(true)`), only those after the
+  snapshot with one (see [Index snapshots and fast open](#index-snapshots-and-fast-open));
+  `verify` always checks them all. Compaction verifies every document it copies
+  instead of giving damaged data a fresh checksum.
 - **A torn tail is cut off, and kept.** If the last frame was cut short by a
   crash (a cut header or body, a zero-filled tail, a frame that fails its
   checksums) and nothing valid follows it, open truncates the file to the last
@@ -346,7 +351,9 @@ What is guaranteed:
   and a backup copies the log only.
 - **Damage in the middle is reported, not dropped.** If a valid frame follows
   a bad one, a crash cannot be the cause. Open fails with a `CorruptedData`
-  error that names the offset and leaves the file alone.
+  error that names the offset and leaves the file alone. With an index
+  snapshot, damage in the part it covers is found when the damaged record is
+  read, or by `verify`, instead.
 - **A failed write never leaves garbage in the middle of the log, and a
   database that cannot be sure of the end of its file stops writing.** If a
   frame cannot be written, the file is cut back to the last good end and the
@@ -451,7 +458,8 @@ What is guaranteed:
   for the short moment in which it applies the already durable frame. A reader
   takes that lock only to look an id up (or to copy a set of entries), and
   reads the document's bytes afterwards with positional reads (`pread` on Unix,
-  `seek_read` on Windows, never the shared cursor), outside any lock.
+  `seek_read` on Windows, whose result does not depend on the handle's cursor),
+  outside any lock.
 - **Read committed, and durable.** A commit is visible to readers only after
   it is on stable storage (with `set_sync_on_write(false)`: after it was
   written; see above). A thread sees its own commit as soon as the call returns.
@@ -771,8 +779,8 @@ the `Database` lives. A second `Database::open` of the same path, in the same or
 another process, fails with an `Io` error of kind `WouldBlock` ("database file
 is already open in another process or handle"). `Database::verify_file` takes a
 shared lock on the same file, so it refuses a database that is open for writing
-and does not mind other verifiers; a data file without a lock file (a backup
-copy, say) is verified without one, and `verify_file` never creates it. A `Scan`
+and does not mind other verifiers; a data file without a lock file (a copy made
+by another tool, say; `backup` leaves one next to its copy) is verified without one, and `verify_file` never creates it. A `Scan`
 that outlives the `Database` keeps the lock until it is dropped.
 
 What this protects against: two openers that use this library, from threads of
@@ -823,7 +831,7 @@ Besides the database file, an open database has up to five files next to it, nam
 
 ## Benchmark
 
-`core/examples/bench.rs` measures single and batched commits (with and without fsync), open time, reads, compaction and file size per document, and with `ws/...` keys: open time, memory per key, lookups from 1, 4 and 8 threads with and without a committing writer (with latencies), prefix scans (ids spread over the file, and a journal written in key order, from both ends), open with an index snapshot, the cost of writing one, how long a compaction holds writers and readers (`--snapshots`, `--compaction`), what long read-lock holders do to a writer (`--starvation`) and the cost of the recovery search (`--recovery`). Every figure is the median of several runs. Point `--dir` at the disk you care about, because fsync cost is the disk's:
+`core/examples/bench.rs` measures single and batched commits (with and without fsync), open time, reads, compaction and file size per document, and with `ws/...` keys: open time, memory per key, lookups from 1, 4 and 8 threads with and without a committing writer (with latencies), prefix scans (ids spread over the file, and a journal written in key order, from both ends; `--scans`), open with an index snapshot, the cost of writing one, how long a compaction holds writers and readers (`--snapshots`, `--compaction`), what long read-lock holders do to a writer (`--starvation`) and the cost of the recovery search (`--recovery`). Every figure is the median of several runs. Point `--dir` at the disk you care about, because fsync cost is the disk's:
 
 ```bash
 cargo run --release -p segmentum --example bench -- --dir /path/on/the/disk
