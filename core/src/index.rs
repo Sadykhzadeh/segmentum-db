@@ -5,7 +5,8 @@ use crate::error::{DbError, Result};
 /// In-memory index entry pointing to a record in the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexEntry {
-    /// Offset of the document bytes (after the length header).
+    /// Offset of the record: the kind byte of its put operation, where the
+    /// key and then the document's length and bytes follow.
     pub offset: u64,
     /// Size of the document bytes in bytes.
     pub size: u32,

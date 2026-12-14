@@ -50,8 +50,10 @@ pub enum DbError {
         found: String,
     },
 
-    /// The file does not verify at `offset`, and a valid frame follows, so a
-    /// crash cannot be the cause. The file is left as it is.
+    /// Bytes at `offset` do not verify where a crash cannot be the cause: at
+    /// open, a bad frame that a valid one follows (or a tail too ambiguous to
+    /// cut) and a header that fails its checks; on a read, scan or compaction,
+    /// a record that fails its checksum. The file is left as it is.
     CorruptedData {
         /// Offset of the first byte that does not verify.
         offset: u64,
