@@ -148,7 +148,7 @@ fn main() -> ExitCode {
                 Some(script) => run_script(&db, &script),
                 None => run_repl(&db),
             },
-            Err(e) => Err(format!("Failed to open database: {e}").into()),
+            Err(e) => Err(format!("Failed to open database {}: {e}", cli.file.display()).into()),
         }
     };
     match result {

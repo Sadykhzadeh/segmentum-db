@@ -165,8 +165,18 @@ fn both_need_a_path() {
         let err = execute_command(&db, command).unwrap_err();
         assert!(matches!(err, CommandError::Usage(_)), "{err}");
     }
+    // An error with a file names the file.
     let err = execute_command(&db, "import /no/such/file.jsonl").unwrap_err();
-    assert!(matches!(err, CommandError::Db(_)), "{err}");
+    assert!(matches!(err, CommandError::File { .. }), "{err}");
+    assert!(
+        err.to_string().starts_with("/no/such/file.jsonl: "),
+        "{err}"
+    );
+    let err = execute_command(&db, "export /no/such/dir/out.jsonl").unwrap_err();
+    assert!(
+        err.to_string().starts_with("/no/such/dir/out.jsonl: "),
+        "{err}"
+    );
 }
 
 /// A file saved on Windows with a byte order mark and CRLF line ends imports

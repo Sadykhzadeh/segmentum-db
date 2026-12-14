@@ -26,6 +26,8 @@ pub enum CommandError {
     /// Line `line` of a file being imported is not a document; nothing was
     /// imported.
     Import { line: usize, reason: String },
+    /// A file named in the command could not be read or written.
+    File { path: String, error: std::io::Error },
 }
 
 impl std::fmt::Display for CommandError {
@@ -53,6 +55,7 @@ impl std::fmt::Display for CommandError {
                     "Line {line} is not a document, nothing was imported: {reason}"
                 )
             }
+            CommandError::File { path, error } => write!(f, "{path}: {error}"),
         }
     }
 }
@@ -212,7 +215,10 @@ fn handle_export(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
         return Err(CommandError::Usage("export <path>"));
     }
-    let io = |e: std::io::Error| CommandError::Db(e.into());
+    let io = |error: std::io::Error| CommandError::File {
+        path: args.to_string(),
+        error,
+    };
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -251,7 +257,10 @@ fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
         return Err(CommandError::Usage("import <path>"));
     }
-    let io = |e: std::io::Error| CommandError::Db(e.into());
+    let io = |error: std::io::Error| CommandError::File {
+        path: args.to_string(),
+        error,
+    };
     // The lines of the file, CRLF or LF, without the byte order mark that a
     // file saved on Windows (PowerShell 5.1's Out-File, Notepad's "UTF-8 with
     // BOM") starts with, which is not JSON.
@@ -666,7 +675,13 @@ fn handle_verify(db: &Database) -> Result<String, CommandError> {
 /// Checks the database file at `path` without opening it as a database, so it
 /// also works on a file that `open` refuses. Nothing is repaired or cut off.
 pub fn verify_path(path: &Path) -> Result<String, CommandError> {
-    describe_report(Database::verify_file(path)?)
+    match Database::verify_file(path) {
+        Err(DbError::Io(error)) => Err(CommandError::File {
+            path: path.display().to_string(),
+            error,
+        }),
+        report => describe_report(report?),
+    }
 }
 
 /// The report as text, or the first problem as an error.

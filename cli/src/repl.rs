@@ -14,7 +14,7 @@ pub fn run_script(db: &Database, path: &PathBuf) -> Result<(), Box<dyn Error>> {
         std::io::stdin().read_to_string(&mut text)?;
         text
     } else {
-        fs::read_to_string(path)?
+        fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?
     };
     // Editors on Windows (Notepad's "UTF-8 with BOM", PowerShell 5.1's
     // Out-File and Set-Content) start the file with a byte order mark, which
