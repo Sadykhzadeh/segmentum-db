@@ -349,8 +349,9 @@ or more than 1,048,576 operations, or an empty frame.
 ## Compaction
 
 Compaction writes a new file next to the database, named after it with
-`.compact` appended: the header, then the live documents in the order they
-appear in the old file, in frames of at most 100 operations and 1 MiB of
+`.compact` appended: the header, then the live documents in key order (bytewise
+order of their ids, so that a prefix or a range is one run of the file), in
+frames of at most 100 operations and 1 MiB of
 payload (a single larger document gets a frame of its own). Every document is
 verified as it is copied; if one fails, compaction stops and the database file
 is untouched. The new file carries a new database id, different from the old
