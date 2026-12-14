@@ -20,9 +20,13 @@ pub enum CommandError {
     Json(serde_json::Error),
     /// The database refused the command.
     Db(DbError),
-    /// A commit of an import failed after `imported` documents had been
-    /// committed (a failure of the disk, say: every document was checked first).
-    ImportStopped { imported: usize, error: DbError },
+    /// An import failed after `imported` documents had been committed: a
+    /// commit failed (a failure of the disk, say: every document was checked
+    /// first), or the file changed between the check and the import.
+    ImportStopped {
+        imported: usize,
+        error: Box<CommandError>,
+    },
     /// The file an export would write exists already.
     Exists(String),
     /// Line `line` of a file being imported is not a document; nothing was
@@ -43,7 +47,8 @@ impl std::fmt::Display for CommandError {
             CommandError::Db(e) => e.fmt(f),
             CommandError::ImportStopped { imported, error } => write!(
                 f,
-                "{error}; the import stopped after {imported} documents had been stored"
+                "{error}; the import stopped after {} had been stored",
+                documents(*imported)
             ),
             CommandError::Exists(path) => {
                 write!(
@@ -229,19 +234,27 @@ fn handle_export(db: &Database, args: &str) -> Result<String, CommandError> {
             std::io::ErrorKind::AlreadyExists => CommandError::Exists(args.to_string()),
             _ => io(e),
         })?;
-    let mut out = std::io::BufWriter::new(file);
-    let mut count = 0usize;
-    for item in db.scan_prefix("") {
-        let (_, doc) = item?;
-        let json = bson::Bson::Document(doc).into_canonical_extjson();
-        serde_json::to_writer(&mut out, &json).map_err(|e| io(e.into()))?;
-        out.write_all(b"\n").map_err(io)?;
-        count += 1;
-    }
-    out.into_inner()
-        .map_err(|e| io(e.into_error()))?
-        .sync_all()
-        .map_err(io)?;
+    let written = (|| -> Result<usize, CommandError> {
+        let mut out = std::io::BufWriter::new(file);
+        let mut count = 0usize;
+        for item in db.scan_prefix("") {
+            let (_, doc) = item?;
+            let json = bson::Bson::Document(doc).into_canonical_extjson();
+            serde_json::to_writer(&mut out, &json).map_err(|e| io(e.into()))?;
+            out.write_all(b"\n").map_err(io)?;
+            count += 1;
+        }
+        out.into_inner()
+            .map_err(|e| io(e.into_error()))?
+            .sync_all()
+            .map_err(io)?;
+        Ok(count)
+    })();
+    // The file was created by this call: a part of an export is not left
+    // behind to be taken for one, or to make the next try fail as existing.
+    let count = written.inspect_err(|_| {
+        let _ = std::fs::remove_file(args);
+    })?;
     Ok(format!("Exported {} to {args}", documents(count)))
 }
 
@@ -291,39 +304,58 @@ fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
             check_document(&parse_line(&line, i + 1)?, i + 1)?;
         }
     }
+    // From here on documents are committed, so an error says how many.
     let mut count = 0usize;
+    let stopped = |count: usize, error: CommandError| {
+        // A line that passed the check and fails now was changed meanwhile
+        // (a file still being written, say).
+        let error = match error {
+            CommandError::Import { line, reason } => io(std::io::Error::other(format!(
+                "line {line} changed after the file was checked: {reason}"
+            ))),
+            error => error,
+        };
+        CommandError::ImportStopped {
+            imported: count,
+            error: Box::new(error),
+        }
+    };
     let mut batch = WriteBatch::new();
     let mut bytes = 0usize;
-    let commit = |batch: WriteBatch, count: &mut usize| {
-        let n = batch.len();
-        db.commit(batch)
-            .map_err(|error| CommandError::ImportStopped {
-                imported: *count,
-                error,
-            })?;
-        *count += n;
-        Ok::<_, CommandError>(())
-    };
-    for (i, line) in read()?.enumerate() {
-        let line = line.map_err(io)?;
-        if line.trim().is_empty() {
+    let mut lines = read().map_err(|e| stopped(0, e))?.enumerate();
+    loop {
+        let next = lines.next().map(|(i, line)| -> Result<_, CommandError> {
+            let line = line.map_err(io)?;
+            if line.trim().is_empty() {
+                return Ok(None);
+            }
+            let doc = parse_line(&line, i + 1)?;
+            let op = check_document(&doc, i + 1)?;
+            Ok(Some((doc, op)))
+        });
+        let Some(next) = next else { break };
+        let Some((doc, op)) = next.map_err(|e| stopped(count, e))? else {
             continue;
-        }
-        let doc = parse_line(&line, i + 1)?;
-        let op = check_document(&doc, i + 1)?;
+        };
         if !batch.is_empty() && (batch.len() == IMPORT_BATCH || bytes + op > MAX_BATCH_BYTES) {
-            commit(std::mem::take(&mut batch), &mut count)?;
+            let n = batch.len();
+            db.commit(std::mem::take(&mut batch))
+                .map_err(|e| stopped(count, e.into()))?;
+            count += n;
             bytes = 0;
         }
         bytes += op;
-        if doc.contains_key("_id") {
-            batch.put(doc)?;
+        let added = if doc.contains_key("_id") {
+            batch.put(doc)
         } else {
-            batch.insert(doc)?;
-        }
+            batch.insert(doc)
+        };
+        added.map_err(|e| stopped(count, e.into()))?;
     }
     if !batch.is_empty() {
-        commit(batch, &mut count)?;
+        let n = batch.len();
+        db.commit(batch).map_err(|e| stopped(count, e.into()))?;
+        count += n;
     }
     Ok(format!("Imported {} from {args}", documents(count)))
 }
@@ -371,12 +403,30 @@ fn parse_line(line: &str, number: usize) -> Result<bson::Document, CommandError>
         reason,
     };
     let json: serde_json::Value = serde_json::from_str(line).map_err(|e| fail(e.to_string()))?;
+    // `Bson::try_from` would store an integer above `i64::MAX` as a double,
+    // rounded; `put` refuses it, and so does import.
+    if let Some(n) = unsigned_only(&json) {
+        return Err(fail(format!(
+            "the integer {n} does not fit in a 64-bit signed integer"
+        )));
+    }
     match bson::Bson::try_from(json).map_err(|e| fail(e.to_string()))? {
         bson::Bson::Document(doc) => Ok(doc),
         other => Err(fail(format!(
             "a JSON object was expected, found {:?}",
             other.element_type()
         ))),
+    }
+}
+
+/// An integer in `value` that only an unsigned 64-bit type holds.
+fn unsigned_only(value: &serde_json::Value) -> Option<u64> {
+    use serde_json::Value;
+    match value {
+        Value::Number(n) if !n.is_i64() => n.as_u64(),
+        Value::Array(items) => items.iter().find_map(unsigned_only),
+        Value::Object(fields) => fields.values().find_map(unsigned_only),
+        _ => None,
     }
 }
 

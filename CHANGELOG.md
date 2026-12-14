@@ -25,6 +25,7 @@ The library's changes are additions. In the `segmentum-cli` package's library, `
 - The table of `select` and `scan` shows each document's fields in the document's order, as `select <id>` and `export` do, instead of sorted by name.
 - `--script -` reads the script from standard input.
 - `exit` in a script stops it without an error, where it was an unknown command that failed the script.
+- `import` refuses an integer above `i64::MAX` with its line, as `put` does, instead of storing a rounded double; if the file changes between the check and the import, the error says how many documents were stored instead of "nothing was imported". A failed `export` removes the part of the file it wrote.
 - A failing script command is reported once, with its line number, where it was printed twice. Output to a pipe whose reader has gone (`segmentum -s dump.sdbl | head`) stops the script with an error instead of a panic.
 - An error reading or writing a file names it: the script, the database that failed to open, the file of `import`, `export` or `--verify`, where it said only "No such file or directory". `--verify` names the file for damage it finds too.
 - Scripts and import files may be UTF-8 with a byte order mark (Notepad, PowerShell's `-Encoding utf8`) or UTF-16 with one, which is what Windows PowerShell 5.1's `>` and `Out-File` write by default; both were refused, or failed on their first line.

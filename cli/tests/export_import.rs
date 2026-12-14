@@ -221,3 +221,25 @@ fn a_utf16_file_imports() {
     assert!(out.starts_with("Imported 2 documents"), "{out}");
     assert_eq!(db.find("é").unwrap().unwrap().get_i32("n").unwrap(), 1);
 }
+
+/// An integer that only an unsigned 64-bit type holds is refused with its
+/// line, as `put` refuses it, instead of being stored as a rounded double.
+#[test]
+fn an_integer_above_i64_max_is_refused() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
+    let file = dir.path().join("big.jsonl");
+    std::fs::write(
+        &file,
+        "{\"_id\": \"a\", \"n\": 9223372036854775807}\n{\"_id\": \"b\", \"n\": [18446744073709551615]}\n",
+    )
+    .unwrap();
+    match execute_command(&db, &format!("import {}", file.display())) {
+        Err(CommandError::Import { line: 2, reason }) => {
+            assert!(reason.contains("18446744073709551615"), "{reason}")
+        }
+        other => panic!("expected an error on line 2, got {other:?}"),
+    }
+    assert_eq!(db.count(), 0);
+    assert!(execute_command(&db, r#"put {"_id": "c", "n": 18446744073709551615}"#).is_err());
+}
