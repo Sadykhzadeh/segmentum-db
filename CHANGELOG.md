@@ -6,6 +6,8 @@ The first public release of Segmentum, an embeddable document database for Rust:
 
 **File format 1.** Files written by the earlier, unpublished 0.1 builds (no header, no checksums) cannot be opened and there is no converter. Such a file is refused with a message that says so and is left untouched. Format 1 is specified byte by byte in [FORMAT.md](./FORMAT.md).
 
+The command-line tool parses its own arguments and prints the library's log on stderr at the level in `SEGMENTUM_LOG` (`warn` by default); it depends on `bson`, `log`, `rustyline`, `serde_json` and `tabled`.
+
 Minimum supported Rust versions, measured: 1.91 for the library (`segmentum`) and 1.95 for the command-line tool (`segmentum-cli`, whose `rustyline` dependency needs it). The packages are `segmentum` and `segmentum-cli`; the binary is `segmentum`.
 
 ### Storage and recovery
@@ -47,7 +49,7 @@ Minimum supported Rust versions, measured: 1.91 for the library (`segmentum`) an
 ### Fast open and compaction
 
 - **Index snapshots**: a side file `<name>.index` with the index as of a known offset of the log, so that open reads only the frames after it (1M documents with random-looking keys: 1.12 s to open without, 0.16 s with). Written by `Database::checkpoint()`, by `close(self)` (dropping the database does the same on a best-effort basis once 64 KiB of log are uncovered), after every compaction, and automatically after 16 MiB of log growth (settable, or off). Written atomically; used only if intact, for this file's id, and ending at the verified last frame it recorded, and ignored silently otherwise. `Database::open_with(path, Options)` with `Options::full_walk(true)` opens without it; `Database::open_report()` says how the index was built; `verify` also checks a snapshot against the log (`VerifyReport::snapshot`). With a snapshot, open does not read the part of the log it covers, so damage there is found by `find` and by `verify`, not at open.
-- **Automatic compaction**: after a commit, if the dead bytes are above a share of the file and above an absolute size (`CompactionPolicy`, default half and 64 MiB, settable at open and later, or off), the committing thread compacts; readers go on. It waits for the file to grow by the absolute size after each compaction, so it cannot thrash. Compaction writes frames of at most 100 operations.
+- **Automatic compaction**: after a commit, if the dead bytes are above a share of the file and above an absolute size (`CompactionPolicy::new(share, bytes)`, default half and 64 MiB; the struct is `#[non_exhaustive]` so that a condition can be added later, settable at open and later, or off), the committing thread compacts; readers go on. It waits for the file to grow by the absolute size after each compaction, so it cannot thrash. Compaction writes frames of at most 100 operations.
 - If the final `fsync` of the directory after a compaction fails, the compaction is reported as an error after the new file is already in use.
 
 ### Command line
@@ -83,7 +85,7 @@ Minimum supported Rust versions, measured: 1.91 for the library (`segmentum`) an
 
 - Tests: every single-bit flip and truncation point of a database file and of a snapshot, a seeded model test and a multi-threaded variant compared with a `BTreeMap`, fault injection at every file operation, crafted files for the recovery search bound, the worked example of FORMAT.md byte for byte, the lock file with a second process, and a check that the programs in the README are the files in `core/examples/`.
 - `core/examples/bench.rs` measures commit sizes, open time, reads, compaction and file size per document, and (`--snapshots`, `--compaction`, `--starvation`, `--recovery`) open with and without a snapshot, the cost of writing one, how long a compaction holds writers and readers, what a long read-lock holder does to a writer, and the recovery search on a large file.
-- Dependency: `crc32c` (CRC-32C with hardware acceleration where available).
+- Runtime dependencies: `bson` (without its `serde` feature) and `log`. The CRC-32C is the library's own, with the CPU's CRC instruction on x86-64 (SSE 4.2) and AArch64 and a slicing-by-8 table elsewhere, checked against the `crc32c` crate in the tests; these two CPU paths are the only unsafe code in the library. `DbError` implements `Display` and `Error` by hand instead of through `thiserror`.
 - Continuous integration runs formatting, clippy, the tests on Linux, Windows and macOS, the minimum Rust versions, the example scripts, the documentation build and a packaging check.
 
 ## 0.1.1

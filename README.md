@@ -29,7 +29,7 @@ It does not provide:
 - **Large documents or other formats.** Documents are BSON, up to 16 MB, with an `_id` that is a string of at most 256 bytes or an ObjectId.
 - **Protection from tampering, encryption or repair.** Checksums detect accidental damage; damaged data is reported, not reconstructed.
 
-**Compared with SQLite.** On the same disk and the same 100,000 documents (SQLite in WAL mode with `synchronous = FULL`, storing the same BSON), Segmentum was faster at durable single-document commits (1.4x to 4.8x, depending on the run: fsync dominates), at loading in batches of 1,000 (1.5x to 7x, again with the disk), at random lookups by id (1.6x to 1.9x) and at counting a prefix (8x to 10x). SQLite was 1.3x faster at scanning a prefix whose ids were written in random order, because it keeps rows in key order and Segmentum's log is in write order; after a compaction, which writes documents in key order, the two were level. SQLite was 20x to 40x faster to open (about 3 ms against well under one for 100,000 documents), because it reads pages on demand and Segmentum loads its whole index. SQLite has queries, secondary indexes and access from many processes, which Segmentum does not. The program, the method and the full table are in [compare/](./compare/README.md).
+**Compared with SQLite.** On the same disk and the same 100,000 documents (SQLite in WAL mode with `synchronous = FULL`, storing the same BSON), Segmentum was faster at durable single-document commits (1.4x to 4.8x, depending on the run: fsync dominates), at loading in batches of 1,000 (1.5x to 7x, again with the disk), at random lookups by id (1.6x to 1.9x) and at counting a prefix (8x to 10x). SQLite was 1.2x to 1.4x faster at scanning a prefix whose ids were written in random order, because it keeps rows in key order and Segmentum's log is in write order; after a compaction, which writes documents in key order, the two were level. SQLite was 20x to 47x faster to open (about 3 ms against well under one for 100,000 documents), because it reads pages on demand and Segmentum loads its whole index. SQLite has queries, secondary indexes and access from many processes, which Segmentum does not. The program, the method and the full table are in [compare/](./compare/README.md).
 
 The sections below on [durability](#durability-and-recovery), [concurrency](#concurrency), [snapshots](#index-snapshots-and-fast-open), [compaction](#automatic-compaction-and-trimming), [backups](#online-backup), the [lock file](#the-lock-file), the [file format](#file-format) and the [benchmark](#benchmark) say exactly what each of these means and what was measured.
 
@@ -43,7 +43,9 @@ bson = "3.1"
 segmentum = "0.2"
 ```
 
-The library also re-exports the `bson` it is built against as `segmentum::bson`, for a program that would rather not keep the two versions in step itself.
+The library also re-exports the `bson` it is built against as `segmentum::bson`, for a program that would rather not keep the two versions in step itself. Segmentum does not turn on `bson`'s `serde` feature; a program that converts its own types to documents with serde turns it on in its own `Cargo.toml` (`bson = { version = "3.1", features = ["serde"] }`), and Cargo builds one `bson` with the feature for both.
+
+The library depends on `bson` and `log` and nothing else: the CRC-32C is its own, using the CPU's CRC instruction on x86-64 and AArch64 and a table elsewhere.
 
 Open a database, insert a document, commit a batch and scan a prefix:
 
@@ -133,6 +135,8 @@ The commands:
 `--verify` on the command line does the same check without opening the file as a database, so it works on a file that `open` refuses (a damaged middle, a wrong version) and never cuts a torn tail. It prints the report, or the first problem and a non-zero exit code.
 
 A script is a file of the same commands, one per line (`#` starts a comment), run with `--script`; a failing command stops it with a non-zero exit code. `examples/` has ready-to-run ones: `blog.sdbl`, `ecommerce.sdbl`, `fragmentation_demo.sdbl` (fragmentation and compaction) and `error_handling_demo.sdbl` (fails on purpose). The other scripts there are sample data (`analytics_dashboard`, `sales_revenue`, `time_series_sensors`) and rough load scripts (`benchmark`, `bench_*`, `comprehensive_bench`); the figures in this document come from `core/examples/bench.rs`, not from them.
+
+The library logs a failed automatic compaction or snapshot, and the moment it stops accepting writes, at `warn` and `error`; the command-line tool prints those on stderr. Set `SEGMENTUM_LOG` to `error`, `warn` (the default), `info` or `debug` to choose how much.
 
 
 ## Batches
@@ -625,10 +629,8 @@ use segmentum::{CompactionPolicy, Database, Options};
 
 let db = Database::open_with(
     "state.sdb",
-    Options::new().auto_compaction(Some(CompactionPolicy {
-        min_dead_share: 0.5,                 // at least half of the file is dead...
-        min_dead_bytes: 64 * 1024 * 1024,    // ...and at least 64 MiB of it
-    })),
+    // Compact when at least half of the file is dead, and at least 64 MiB of it.
+    Options::new().auto_compaction(Some(CompactionPolicy::new(0.5, 64 * 1024 * 1024))),
 )?;
 db.set_auto_compaction(None); // or change it later; None turns it off
 ```
