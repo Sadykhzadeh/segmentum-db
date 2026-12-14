@@ -114,6 +114,7 @@ fn check_after_failed_write(
         };
         stopped(db.insert(doc! { "_id": "new" }).map(|_| ()), "insert");
         stopped(db.update(doc! { "_id": "k1", "v": 9 }), "update");
+        stopped(db.update_with("k1", |_| {}).map(|_| ()), "update_with");
         stopped(db.delete("k1").map(|_| ()), "delete");
         stopped(
             db.delete("no-such-id").map(|_| ()),
@@ -230,6 +231,16 @@ fn every_point_of_a_single_insert() {
 #[test]
 fn every_point_of_an_update() {
     walk_commit("update", |db| db.update(doc! { "_id": "k3", "v": 333 }));
+}
+
+#[test]
+fn every_point_of_an_update_with() {
+    walk_commit("update_with", |db| {
+        assert!(db.update_with("k3", |doc| {
+            doc.insert("v", 333);
+        })?);
+        Ok(())
+    });
 }
 
 #[test]
