@@ -1189,6 +1189,12 @@ impl Database {
     /// as for any database), so it fails with `WouldBlock` if a database is
     /// open at `dest`, this one included, instead of overwriting it.
     ///
+    /// # Errors
+    ///
+    /// [`DbError::Io`]: with [`ErrorKind::WouldBlock`](std::io::ErrorKind::WouldBlock)
+    /// as above, or for any failure to write, sync or rename the copy or its
+    /// snapshot. The database itself is never affected by a failed backup.
+    ///
     /// ```
     /// use bson::doc;
     /// use segmentum::{Database, Result};
@@ -2298,6 +2304,17 @@ impl Database {
     /// new file is built while they read the old one, and they only wait for
     /// the pointer swap at the end. Readers that already hold a snapshot (a
     /// scan, say) keep reading the old file through their own handle.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::WriteStopped`] if the database's writes are stopped, and
+    /// [`DbError::Io`] if the new file cannot be written, synced or renamed
+    /// over the old one; then the temporary `.compact` file is removed and the
+    /// database is unchanged. If the rename succeeded but the directory
+    /// cannot be synced, the compacted file is already in use and the error is
+    /// returned with the database's writes stopped, as a crash could still
+    /// bring the old file back. A snapshot that cannot be written afterwards
+    /// is only logged.
     pub fn compact(&self) -> Result<()> {
         log::info!("Starting compaction...");
         let mut writer = self.lock_writer();
