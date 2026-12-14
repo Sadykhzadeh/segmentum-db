@@ -14,7 +14,7 @@ cargo fmt --all -- --check
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 ```
 
-All of these must pass; CI runs them on Linux, Windows and macOS. The minimum supported Rust version is in the README and in `rust-version` of each package, and CI tests it. Do not use a language or library feature that needs a newer one without raising it, in the same change, and saying so in the CHANGELOG.
+All of these must pass; CI runs them on Linux, Windows and macOS. CI also runs `cargo deny --locked check` against `deny.toml` (licences, advisories, yanked versions and crate sources); a new dependency has to pass it, and is a decision to explain in the pull request, since the library depends on `bson` and `log` only. The minimum supported Rust version is in the README and in `rust-version` of each package, and CI tests it. Do not use a language or library feature that needs a newer one without raising it, in the same change, and saying so in the CHANGELOG.
 
 The scripts in `examples/` are run through the built binary by CI. To run them yourself:
 
