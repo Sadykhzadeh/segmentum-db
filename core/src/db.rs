@@ -382,7 +382,7 @@ impl CommitError {
 struct Files {
     write: File,
     readers: Vec<File>,
-    /// The database id in this file's header (see FORMAT.md).
+    /// The database id in this file's header (see [FORMAT.md](https://github.com/Sadykhzadeh/segmentum-db/blob/master/FORMAT.md)).
     id: u64,
     /// The lock file, locked exclusively: see [`acquire_lock`].
     _lock: Arc<File>,
@@ -543,7 +543,7 @@ pub(crate) struct Hooks {
 ///
 /// Every method takes `&self`, and `Database` is `Send + Sync`, so an
 /// `Arc<Database>` can be used from many threads: any number of them read
-/// while one writes. See the README for exactly what is guaranteed.
+/// while one writes. See the [README](https://github.com/Sadykhzadeh/segmentum-db/blob/master/README.md#concurrency) for exactly what is guaranteed.
 ///
 /// Inside there are two locks. A mutex lets one writer at a time append: it
 /// covers validation, the write, the fsync and (for compaction) the whole
@@ -609,7 +609,10 @@ pub struct Database {
 const DELETE_CHUNK_OPS: usize = 1000;
 
 /// When a commit is followed by a compaction: see [`Options::auto_compaction`].
+/// Build one with [`CompactionPolicy::new`] or take the [`Default`]; more
+/// conditions may be added in later versions.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct CompactionPolicy {
     /// Compact when at least this share of the file (0.0 to 1.0) is dead:
     /// bytes that compaction would not write again, estimated the way
@@ -618,6 +621,17 @@ pub struct CompactionPolicy {
     /// ...and at least this many bytes are dead. This keeps a small file from
     /// being rewritten over and over.
     pub min_dead_bytes: u64,
+}
+
+impl CompactionPolicy {
+    /// Compact when at least `min_dead_share` of the file (0.0 to 1.0) and at
+    /// least `min_dead_bytes` bytes of it are dead.
+    pub const fn new(min_dead_share: f64, min_dead_bytes: u64) -> Self {
+        CompactionPolicy {
+            min_dead_share,
+            min_dead_bytes,
+        }
+    }
 }
 
 impl Default for CompactionPolicy {
@@ -730,7 +744,7 @@ impl Options {
     ///
     /// # fn main() -> Result<()> {
     /// # let dir = tempfile::tempdir().unwrap();
-    /// let policy = CompactionPolicy { min_dead_share: 0.5, min_dead_bytes: 4096 };
+    /// let policy = CompactionPolicy::new(0.5, 4096);
     /// let db = Database::open_with(
     ///     dir.path().join("state.sdb"),
     ///     Options::new().auto_compaction(Some(policy)),

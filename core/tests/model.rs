@@ -78,10 +78,7 @@ impl Harness {
         // Compact after commits too, so that the policy runs among everything
         // else (and again after every reopen, which resets it to the default).
         self.db()
-            .set_auto_compaction(Some(segmentum::CompactionPolicy {
-                min_dead_share: 0.4,
-                min_dead_bytes: 3000,
-            }));
+            .set_auto_compaction(Some(segmentum::CompactionPolicy::new(0.4, 3000)));
         let roll = self.rng.below(100);
         match roll {
             0..=27 => self.insert(),

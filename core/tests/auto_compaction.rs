@@ -12,10 +12,7 @@ use segmentum::{CompactionPolicy, Database, Options};
 use tempfile::tempdir;
 
 fn policy(share: f64, bytes: u64) -> Option<CompactionPolicy> {
-    Some(CompactionPolicy {
-        min_dead_share: share,
-        min_dead_bytes: bytes,
-    })
+    Some(CompactionPolicy::new(share, bytes))
 }
 
 fn hot(v: i64) -> bson::Document {
