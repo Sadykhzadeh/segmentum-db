@@ -126,7 +126,7 @@ The commands:
 
 - `insert <JSON>`, `update <id> <JSON>`, `delete <id>`, and `put <JSON>`, which stores a document under its `_id` whether or not it exists
 - `select` shows up to 50 documents in a table, `select *` shows all of them, `select <id>` shows one as JSON (relaxed extended JSON, which `put` takes back)
-- `scan <prefix>` shows the documents whose id starts with `<prefix>`, in key order (the first 50; `scan <prefix> *` shows all), and `count <prefix>` counts them
+- `scan <prefix>` shows the documents whose id starts with `<prefix>`, in key order (the first 50; `scan <prefix> *` shows all), and `count <prefix>` counts them (`count` alone counts every document)
 - `info` shows the format version, the number of documents, the file size and the fragmentation; `compact` reclaims the dead space; `backup <path>` writes a consistent copy (see [Online backup](#online-backup))
 - `export <path>` writes every document to a new file (it never replaces one), one per line as canonical extended JSON (an Int64 stays an Int64, a date a date), and `import <path>` stores the documents of such a file, or of any file of one JSON document per line: an `_id` replaces the document stored under it, a document without one gets a new ObjectId, and every document is checked (its `_id`, its size) before anything is written, so a bad line imports nothing
 - `verify` checks the header and every checksum and changes nothing; `help` lists the commands; `exit` leaves

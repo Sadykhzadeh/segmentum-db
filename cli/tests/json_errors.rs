@@ -50,7 +50,6 @@ fn a_line_that_is_not_a_command_or_lacks_an_argument_says_so() {
         ("delete", "delete <id>"),
         ("backup", "backup <path>"),
         ("scan", "scan <prefix> [*]"),
-        ("count", "count <prefix>"),
     ] {
         let message = execute_command(&db, command).unwrap_err().to_string();
         assert_eq!(message, format!("Usage: {usage}"), "{command}");

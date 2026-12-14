@@ -420,11 +420,16 @@ fn handle_scan(db: &Database, args: &str) -> Result<String, CommandError> {
     Ok(output)
 }
 
-/// `count <prefix>`: how many documents have an id that starts with the prefix.
+/// `count [<prefix>]`: how many documents have an id that starts with the
+/// prefix, or how many there are without one.
 fn handle_count(db: &Database, args: &str) -> Result<String, CommandError> {
     let prefix = args.trim();
     if prefix.is_empty() {
-        return Err(CommandError::Usage("count <prefix>"));
+        let count = db.count();
+        return Ok(format!(
+            "{count} {}",
+            if count == 1 { "document" } else { "documents" }
+        ));
     }
     let count = db.count_prefix(prefix);
     Ok(format!(
@@ -682,7 +687,8 @@ fn handle_help() -> Result<String, CommandError> {
                          scan ws/alpha/   - the first 50 of them
                          scan ws/alpha/ * - all of them
 
-  count <prefix>         Count the documents whose id starts with <prefix>
+  count [<prefix>]       Count the documents whose id starts with <prefix>,
+                         or all of them
                          Example: count ws/alpha/
 
   info                   Show database statistics and fragmentation
@@ -1147,16 +1153,17 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_and_count_need_a_prefix() {
+    fn test_scan_needs_a_prefix_and_count_without_one_counts_all() {
         let (db, _dir) = create_test_db();
         assert!(matches!(
             execute_command(&db, "scan"),
             Err(CommandError::Usage(_))
         ));
-        assert!(matches!(
-            execute_command(&db, "count"),
-            Err(CommandError::Usage(_))
-        ));
+        assert_eq!(execute_command(&db, "count").unwrap(), "0 documents");
+        fill(&db, &["ws/a/1", "other"]);
+        assert_eq!(execute_command(&db, "count").unwrap(), "2 documents");
+        db.delete("other").unwrap();
+        assert_eq!(execute_command(&db, "count").unwrap(), "1 document");
     }
 
     #[test]
@@ -1186,6 +1193,6 @@ mod tests {
         let (db, _dir) = create_test_db();
         let help = execute_command(&db, "help").unwrap();
         assert!(help.contains("scan <prefix>"));
-        assert!(help.contains("count <prefix>"));
+        assert!(help.contains("count [<prefix>]"));
     }
 }
