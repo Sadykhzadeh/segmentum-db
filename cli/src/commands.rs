@@ -6,8 +6,10 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 use tabled::{Table, Tabled, settings::Style};
 
-/// Why a command line was not carried out.
+/// Why a command line was not carried out. New kinds of failure may be added
+/// in a minor release.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum CommandError {
     /// The line starts with a word that is not a command.
     Unknown(String),

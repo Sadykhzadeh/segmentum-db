@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+The library's changes are additions. In the `segmentum-cli` package's library, `CommandError` has new variants and is now `#[non_exhaustive]`, which breaks a `match` on it that lists every variant.
+
 ### Library
 
 - `Database::update_with(id, f)` reads a document, lets `f` change it and stores it with no other write in between, so a read-modify-write from several threads loses nothing.
