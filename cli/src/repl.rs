@@ -1,7 +1,7 @@
 use segmentum::Database;
 use std::error::Error;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 
 use crate::commands::execute_command;
@@ -23,7 +23,11 @@ pub fn run_script(db: &Database, path: &PathBuf) -> Result<(), Box<dyn Error>> {
             .and_then(decode)
             .map_err(|e| format!("{}: {e}", path.display()))?
     };
-    for line in script_content.lines() {
+    // Written with `writeln!`, not `println!`, which panics when the reader
+    // of a pipe has gone (`segmentum -s dump.sdbl | head`): the script then
+    // stops with an error like any other.
+    let mut out = std::io::stdout().lock();
+    for (number, line) in script_content.lines().enumerate() {
         let trimmed = line.trim();
         // Skip empty lines and comments
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -34,15 +38,14 @@ pub fn run_script(db: &Database, path: &PathBuf) -> Result<(), Box<dyn Error>> {
             break;
         }
 
-        println!("> {}", trimmed);
-        match execute_command(db, trimmed) {
-            Ok(response) => println!("{}", response),
-            Err(e) => {
-                eprintln!("Error: {}", e);
-                return Err(format!("Script execution stopped due to error: {e}").into());
-            }
-        }
+        let stopped = |e: &dyn std::fmt::Display| {
+            format!("{e}\nScript execution stopped at line {}", number + 1)
+        };
+        writeln!(out, "> {trimmed}").map_err(|e| stopped(&e))?;
+        let response = execute_command(db, trimmed).map_err(|e| stopped(&e))?;
+        writeln!(out, "{response}").map_err(|e| stopped(&e))?;
     }
+    out.flush()?;
     Ok(())
 }
 
@@ -85,9 +88,13 @@ pub fn run_lines(db: &Database, input: &str) -> Flow {
         if trimmed.eq_ignore_ascii_case("exit") {
             return Flow::Exit;
         }
-        match execute_command(db, trimmed) {
-            Ok(response) => println!("{}", response),
-            Err(e) => eprintln!("Error: {}", e),
+        let shown = match execute_command(db, trimmed) {
+            Ok(response) => writeln!(std::io::stdout(), "{response}"),
+            Err(e) => writeln!(std::io::stderr(), "Error: {e}"),
+        };
+        // Nowhere left to show the results: leave as at the end of input.
+        if shown.is_err() {
+            return Flow::Exit;
         }
     }
     Flow::Continue

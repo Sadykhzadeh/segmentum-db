@@ -265,3 +265,55 @@ fn a_utf16_script_runs() {
     run_script(&db, &script).unwrap();
     assert_eq!(db.count(), 2);
 }
+
+/// A failing command is reported once, with the line it was on.
+#[test]
+fn a_failing_line_is_named_once() {
+    let dir = tempdir().unwrap();
+    let script = dir.path().join("fails.sdbl");
+    fs::write(
+        &script,
+        "# setup\nput {\"_id\": \"a\"}\n\ninsert {\"_id\": \"a\"}\ncount\n",
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_segmentum"))
+        .arg("--file")
+        .arg(dir.path().join("db.sdb"))
+        .arg("--script")
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(err.matches("already exists").count(), 1, "{err}");
+    assert!(err.contains("Script execution stopped at line 4"), "{err}");
+}
+
+/// A reader that goes away (`| head -1`) stops the script with an error
+/// instead of a panic.
+#[cfg(unix)]
+#[test]
+fn a_closed_output_stops_the_script_without_a_panic() {
+    use std::process::{Command, Stdio};
+    let dir = tempdir().unwrap();
+    let script = dir.path().join("long.sdbl");
+    let lines: String = (0..2000)
+        .map(|i| format!("put {{\"_id\": \"k{i}\"}}\n"))
+        .collect();
+    fs::write(&script, lines).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_segmentum"))
+        .arg("--file")
+        .arg(dir.path().join("db.sdb"))
+        .arg("--script")
+        .arg(&script)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
+    assert!(err.contains("Script execution stopped at line"), "{err}");
+}

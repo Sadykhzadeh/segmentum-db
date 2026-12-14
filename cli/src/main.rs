@@ -5,6 +5,7 @@ mod text;
 use commands::{CommandError, verify_path};
 use segmentum::Database;
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -130,7 +131,8 @@ fn main() -> ExitCode {
     let cli = match parse(std::env::args_os().skip(1)) {
         Ok(Parsed::Run(cli)) => cli,
         Ok(Parsed::Exit(text)) => {
-            println!("{text}");
+            // `segmentum --help | head -1` must not panic on the closed pipe.
+            let _ = writeln!(std::io::stdout(), "{text}");
             return ExitCode::SUCCESS;
         }
         Err(message) => {
@@ -143,7 +145,12 @@ fn main() -> ExitCode {
         // An I/O error already names the file; damage is named here, so that
         // a check of several files says which one failed.
         verify_path(&cli.file)
-            .map(|report| println!("{report}"))
+            .and_then(|report| {
+                writeln!(std::io::stdout(), "{report}").map_err(|error| CommandError::File {
+                    path: "standard output".to_string(),
+                    error,
+                })
+            })
             .map_err(|e| match e {
                 CommandError::File { .. } => e.into(),
                 e => format!("{}: {e}", cli.file.display()).into(),
