@@ -590,6 +590,34 @@ fn handle_info(db: &Database) -> Result<String, CommandError> {
         info.fragmentation_percent
     );
 
+    // How this open found the log: why a slow open was slow.
+    let report = db.open_report();
+    let replayed = format!(
+        "{} {} ({:.2} KB)",
+        report.frames_replayed,
+        if report.frames_replayed == 1 {
+            "frame"
+        } else {
+            "frames"
+        },
+        report.bytes_replayed as f64 / 1024.0
+    );
+    output.push_str(&match (report.snapshot_offset, &report.snapshot_ignored) {
+        (Some(_), _) => format!(
+            "\n├─ Opened from the index snapshot ({} {}), then read {replayed}",
+            report.snapshot_entries,
+            if report.snapshot_entries == 1 {
+                "id"
+            } else {
+                "ids"
+            }
+        ),
+        (None, Some(reason)) => {
+            format!("\n├─ Opened by reading {replayed}; index snapshot not used: {reason}")
+        }
+        (None, None) => format!("\n├─ Opened by reading {replayed}; no index snapshot"),
+    });
+
     // Add recommendation if fragmentation is high
     if info.fragmentation_percent > 30.0 {
         output.push_str(&format!(
@@ -878,6 +906,33 @@ mod tests {
         let result = execute_command(&db, "info");
         assert!(result.is_ok());
         assert!(result.unwrap().contains("Database Statistics"));
+    }
+
+    #[test]
+    fn test_info_says_how_the_database_was_opened() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("open.sdb");
+        let db = Database::open(&path).unwrap();
+        let info = execute_command(&db, "info").unwrap();
+        assert!(info.contains("Opened by reading 0 frames"), "{info}");
+        assert!(info.contains("no index snapshot"), "{info}");
+        db.insert(bson::doc! { "_id": "a" }).unwrap();
+        db.close().unwrap();
+
+        let db = Database::open(&path).unwrap();
+        let info = execute_command(&db, "info").unwrap();
+        assert!(
+            info.contains("Opened from the index snapshot (1 id), then read 0 frames"),
+            "{info}"
+        );
+        db.insert(bson::doc! { "_id": "b" }).unwrap();
+        drop(db);
+        std::fs::write(format!("{}.index", path.display()), b"not a snapshot").unwrap();
+
+        let db = Database::open(&path).unwrap();
+        let info = execute_command(&db, "info").unwrap();
+        assert!(info.contains("Opened by reading 2 frames"), "{info}");
+        assert!(info.contains("index snapshot not used: "), "{info}");
     }
 
     #[test]
