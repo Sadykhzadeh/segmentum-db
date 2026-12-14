@@ -252,8 +252,17 @@ fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
         return Err(CommandError::Usage("import <path>"));
     }
     let io = |e: std::io::Error| CommandError::Db(e.into());
-    let read = || -> Result<std::io::Lines<std::io::BufReader<std::fs::File>>, CommandError> {
-        Ok(std::io::BufReader::new(std::fs::File::open(args).map_err(io)?).lines())
+    // The lines of the file, CRLF or LF, without the byte order mark that a
+    // file saved on Windows (PowerShell 5.1's Out-File, Notepad's "UTF-8 with
+    // BOM") starts with, which is not JSON.
+    let read = || -> Result<_, CommandError> {
+        let lines = std::io::BufReader::new(std::fs::File::open(args).map_err(io)?).lines();
+        Ok(lines.enumerate().map(|(i, line)| {
+            line.map(|line| match line.strip_prefix('\u{feff}') {
+                Some(rest) if i == 0 => rest.to_string(),
+                _ => line,
+            })
+        }))
     };
     for (i, line) in read()?.enumerate() {
         let line = line.map_err(io)?;

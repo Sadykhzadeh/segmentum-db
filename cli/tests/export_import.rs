@@ -168,3 +168,28 @@ fn both_need_a_path() {
     let err = execute_command(&db, "import /no/such/file.jsonl").unwrap_err();
     assert!(matches!(err, CommandError::Db(_)), "{err}");
 }
+
+/// A file saved on Windows with a byte order mark and CRLF line ends imports
+/// as the same file without them would.
+#[test]
+fn a_byte_order_mark_and_crlf_line_ends_are_accepted() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
+    let file = dir.path().join("windows.jsonl");
+    std::fs::write(
+        &file,
+        "\u{feff}{\"_id\": \"a\", \"n\": 1}\r\n\r\n{\"_id\": \"b\", \"n\": 2}\r\n",
+    )
+    .unwrap();
+    let out = execute_command(&db, &format!("import {}", file.display())).unwrap();
+    assert!(out.starts_with("Imported 2 documents"), "{out}");
+    assert_eq!(db.find("a").unwrap().unwrap().get_i32("n").unwrap(), 1);
+
+    // A mark anywhere but at the start is still an error, on its line.
+    let file = dir.path().join("late.jsonl");
+    std::fs::write(&file, "{\"_id\": \"c\"}\n\u{feff}{\"_id\": \"d\"}\n").unwrap();
+    assert!(matches!(
+        execute_command(&db, &format!("import {}", file.display())),
+        Err(CommandError::Import { line: 2, .. })
+    ));
+}

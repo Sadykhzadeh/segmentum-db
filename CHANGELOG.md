@@ -22,7 +22,7 @@
 - The table of `select` and `scan` shows each document's fields in the document's order, as `select <id>` and `export` do, instead of sorted by name.
 - `--script -` reads the script from standard input.
 - `exit` in a script stops it without an error, where it was an unknown command that failed the script.
-- A script that starts with a byte order mark (Notepad, PowerShell 5.1) runs from its first line.
+- A script or an import file that starts with a byte order mark (Notepad, PowerShell 5.1) is read from its first line.
 - In the REPL, Ctrl-C drops the line being typed instead of leaving, and `#` comments in pasted lines are skipped.
 
 ## 0.2.0 (2026-12-15)
