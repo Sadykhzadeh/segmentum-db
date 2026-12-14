@@ -120,11 +120,7 @@ fn handle_put(db: &Database, args: &str) -> Result<String, CommandError> {
 }
 
 fn handle_update(db: &Database, args: &str) -> Result<String, CommandError> {
-    let (id, json) = args
-        .split_once(char::is_whitespace)
-        .ok_or(CommandError::Usage("update <id> <JSON>"))?;
-
-    let mut doc: bson::Document = serde_json::from_str(json.trim()).map_err(CommandError::Json)?;
+    let (id, mut doc) = split_id_and_document(args)?;
 
     // Ensure _id matches provided id. The id of a document that was stored
     // without one is printed as hex but stored as an ObjectId, and it stays one.
@@ -145,6 +141,26 @@ fn handle_update(db: &Database, args: &str) -> Result<String, CommandError> {
     updated.extend(doc);
     db.update(updated)?;
     Ok(format!("Updated doc {}", id))
+}
+
+/// Splits `<id> <JSON>`. An id may contain spaces, as `select` and `delete`
+/// allow: the document is the first `{` after a space from which the rest of
+/// the line is a JSON object, and the id is what comes before it.
+fn split_id_and_document(args: &str) -> Result<(&str, bson::Document), CommandError> {
+    let usage = CommandError::Usage("update <id> <JSON>");
+    let starts = args.char_indices().filter(|&(i, c)| {
+        c == '{' && args[..i].ends_with(char::is_whitespace) && !args[..i].trim().is_empty()
+    });
+    for (i, _) in starts {
+        if let Ok(doc) = serde_json::from_str::<bson::Document>(&args[i..]) {
+            return Ok((args[..i].trim_end(), doc));
+        }
+    }
+    // No split gives a document: the error is that of the JSON after the
+    // first space, as it was before ids with spaces were allowed.
+    let (id, json) = args.split_once(char::is_whitespace).ok_or(usage)?;
+    let doc = serde_json::from_str(json.trim()).map_err(CommandError::Json)?;
+    Ok((id, doc))
 }
 
 fn handle_delete(db: &Database, args: &str) -> Result<String, CommandError> {
@@ -898,6 +914,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_update_takes_ids_with_spaces() {
+        let (db, _dir) = create_test_db();
+        execute_command(&db, r#"put {"_id": "my doc", "v": 1}"#).unwrap();
+        execute_command(&db, r#"put {"_id": "a {b} c", "v": 1}"#).unwrap();
+        execute_command(&db, r#"update my doc {"v": 2}"#).unwrap();
+        execute_command(&db, r#"update a {b} c   {"v": 3}"#).unwrap();
+        assert_eq!(db.find("my doc").unwrap().unwrap().get_i32("v").unwrap(), 2);
+        assert_eq!(
+            db.find("a {b} c").unwrap().unwrap().get_i32("v").unwrap(),
+            3
+        );
+
+        // Errors are what they were: no JSON, bad JSON, no such document.
+        assert!(matches!(
+            execute_command(&db, "update my"),
+            Err(CommandError::Usage(_))
+        ));
+        assert!(matches!(
+            execute_command(&db, "update my doc {nope"),
+            Err(CommandError::Json(_))
+        ));
+        assert!(matches!(
+            execute_command(&db, r#"update missing {"v": 1}"#),
+            Err(CommandError::Db(DbError::NotFound(_)))
+        ));
     }
 
     #[test]
