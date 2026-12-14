@@ -16,6 +16,8 @@ pub enum CommandError {
     Json(serde_json::Error),
     /// The database refused the command.
     Db(DbError),
+    /// The file an export would write exists already.
+    Exists(String),
     /// Line `line` of a file being imported is not a document; nothing was
     /// imported.
     Import { line: usize, reason: String },
@@ -30,6 +32,12 @@ impl std::fmt::Display for CommandError {
             CommandError::Usage(usage) => write!(f, "Usage: {usage}"),
             CommandError::Json(e) => write!(f, "Invalid document: {e}"),
             CommandError::Db(e) => e.fmt(f),
+            CommandError::Exists(path) => {
+                write!(
+                    f,
+                    "{path} exists; export writes a new file and never replaces one"
+                )
+            }
             CommandError::Import { line, reason } => {
                 write!(
                     f,
@@ -151,13 +159,23 @@ fn handle_backup(db: &Database, args: &str) -> Result<String, CommandError> {
 
 /// `export <path>`: every document, in key order, one per line as canonical
 /// extended JSON, which keeps every BSON type (an Int64 stays an Int64, a date
-/// a date), so that `import` gives back the same documents.
+/// a date), so that `import` gives back the same documents. An existing file
+/// is never overwritten: `<path>` could be the database itself or one of its
+/// own files, and truncating that would destroy it.
 fn handle_export(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
         return Err(CommandError::Usage("export <path>"));
     }
     let io = |e: std::io::Error| CommandError::Db(e.into());
-    let mut out = std::io::BufWriter::new(std::fs::File::create(args).map_err(io)?);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(args)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => CommandError::Exists(args.to_string()),
+            _ => io(e),
+        })?;
+    let mut out = std::io::BufWriter::new(file);
     let mut count = 0usize;
     for item in db.scan_prefix("") {
         let (_, doc) = item?;
@@ -599,8 +617,8 @@ fn handle_help() -> Result<String, CommandError> {
   backup <path>          Write a consistent copy of the database to <path>
                          (with its own index snapshot); reads and writes go on
 
-  export <path>          Write every document to <path>, one per line as
-                         extended JSON that keeps every BSON type
+  export <path>          Write every document to a new file <path>, one per line
+                         as extended JSON that keeps every BSON type
 
   import <path>          Store the documents of a file written by export (or any
                          file of one JSON document per line); an _id replaces

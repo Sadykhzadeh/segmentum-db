@@ -113,6 +113,27 @@ fn import_replaces_by_id_and_skips_blank_lines() {
 }
 
 #[test]
+fn export_never_overwrites_a_file() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a", "n": 1 }).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    // The database's own file: refused, and left as it was.
+    let err = execute_command(&db, &format!("export {}", path.display())).unwrap_err();
+    assert!(matches!(err, CommandError::Exists(_)), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(db.find("a").unwrap().unwrap().get_i32("n").unwrap(), 1);
+
+    let other = dir.path().join("notes.txt");
+    std::fs::write(&other, "keep me").unwrap();
+    let err = execute_command(&db, &format!("export {}", other.display())).unwrap_err();
+    assert!(matches!(err, CommandError::Exists(_)), "{err}");
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep me");
+}
+
+#[test]
 fn both_need_a_path() {
     let dir = tempdir().unwrap();
     let db = Database::open(dir.path().join("db.sdb")).unwrap();
