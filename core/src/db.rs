@@ -853,6 +853,21 @@ impl Database {
     /// damaged record is read (`find` verifies each record's checksum) and by
     /// [`Database::verify`], which always walks everything. `full_walk(true)`
     /// gives the old behaviour.
+    ///
+    /// # Errors
+    ///
+    /// - [`DbError::Io`] with [`ErrorKind::WouldBlock`](std::io::ErrorKind::WouldBlock)
+    ///   if the database is already open, in this process or another; other
+    ///   [`DbError::Io`] errors if the file or its lock file cannot be created,
+    ///   opened or read.
+    /// - [`DbError::NotADatabase`] for a file that is not a Segmentum database,
+    ///   [`DbError::UnsupportedVersion`] and [`DbError::UnsupportedFeatures`]
+    ///   for one written by another version.
+    /// - [`DbError::CorruptedData`] for a header that fails its checksum, or
+    ///   damage in the log that a crash cannot explain (a bad frame that a
+    ///   valid one follows); the file is left as it is, and
+    ///   [`Database::verify_file`] reports it in full. A torn tail is not an
+    ///   error: it is cut off and kept, see [`Database::recovery`].
     pub fn open_with<P: AsRef<Path>>(path: P, options: Options) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let lock = acquire_lock(&path)?;
