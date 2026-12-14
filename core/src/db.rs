@@ -990,6 +990,15 @@ impl Database {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::WriteStopped`] if the database's writes are stopped, and
+    /// [`DbError::Io`] if the snapshot cannot be written. The log is synced
+    /// first, and a failure of that fsync stops the database's writes, as
+    /// after a failed commit. A failure while the snapshot is written leaves
+    /// the database as it was: whatever snapshot file is then in place is
+    /// checked at open like any other, and costs time at worst.
     pub fn checkpoint(&self) -> Result<()> {
         self.check_writable()?;
         let _guard = self
@@ -2432,6 +2441,12 @@ impl Database {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Database::commit`] other than a refused operation:
+    /// [`DbError::WriteStopped`] and [`DbError::Io`]. The frames committed
+    /// before the error stay committed, as described above.
     pub fn delete_prefix(&self, prefix: &str) -> Result<usize> {
         self.delete_matching(Bound::Included(prefix.to_string()), |id| {
             id.starts_with(prefix)
@@ -2441,7 +2456,8 @@ impl Database {
     /// Deletes every document whose id lies in `bounds` (any standard range of
     /// `&str`, as for [`Database::range`]) and returns how many there were.
     /// A backwards or empty range deletes nothing. Atomicity is as described
-    /// for [`Database::delete_prefix`]: frame by frame, in key order.
+    /// for [`Database::delete_prefix`]: frame by frame, in key order, and so
+    /// are its errors.
     pub fn delete_range<'a, R: RangeBounds<&'a str>>(&self, bounds: R) -> Result<usize> {
         let bounds = (
             copied_bound(bounds.start_bound()),
