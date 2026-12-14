@@ -16,7 +16,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 
 All of these must pass. CI runs the tests on Linux, Windows and macOS and the other checks on Linux. CI also runs `cargo deny --locked check` against `deny.toml` (licences, advisories, yanked versions and crate sources); a new dependency has to pass it, and is a decision to explain in the pull request, since the library depends on `bson` and `log` only. The minimum supported Rust version is in the README and in `rust-version` of each package, and CI tests it. Do not use a language or library feature that needs a newer one without raising it, in the same change, and saying so in the CHANGELOG.
 
-CI runs `blog`, `ecommerce` and `fragmentation_demo` from `examples/` through the built binary, and `error_handling_demo`, which must fail. To run one yourself:
+CI runs every script in `examples/` through the built binary, each on a new file; `error_handling_demo` must fail and the others must succeed. To run one yourself:
 
 ```bash
 cargo build --release

@@ -124,8 +124,11 @@ jobs:
       - name: Run the scripts
         run: |
           dir=$(mktemp -d)
-          for name in blog ecommerce fragmentation_demo; do
-            ./target/release/segmentum --file "$dir/$name.sdb" --script "examples/$name.sdbl"
+          # Every script but the one that fails on purpose, each on a new file.
+          for script in examples/*.sdbl; do
+            name=$(basename "$script" .sdbl)
+            [ "$name" = error_handling_demo ] && continue
+            ./target/release/segmentum --file "$dir/$name.sdb" --script "$script" > /dev/null
           done
           ./target/release/segmentum --file "$dir/blog.sdb" --verify
           # This one is meant to fail; the script must stop with a non-zero exit code.
