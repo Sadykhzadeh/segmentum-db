@@ -242,7 +242,7 @@ fn handle_export(db: &Database, args: &str) -> Result<String, CommandError> {
         .map_err(|e| io(e.into_error()))?
         .sync_all()
         .map_err(io)?;
-    Ok(format!("Exported {count} documents to {args}"))
+    Ok(format!("Exported {} to {args}", documents(count)))
 }
 
 /// Documents an import commits together, at most; a batch is also kept under
@@ -325,7 +325,7 @@ fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
     if !batch.is_empty() {
         commit(batch, &mut count)?;
     }
-    Ok(format!("Imported {count} documents from {args}"))
+    Ok(format!("Imported {} from {args}", documents(count)))
 }
 
 /// Checks a document of an import file as a commit would, and returns the
@@ -473,19 +473,22 @@ fn handle_scan(db: &Database, args: &str) -> Result<String, CommandError> {
 
 /// `count [<prefix>]`: how many documents have an id that starts with the
 /// prefix, or how many there are without one.
+/// "1 document", "2 documents".
+fn documents(count: usize) -> String {
+    format!(
+        "{count} {}",
+        if count == 1 { "document" } else { "documents" }
+    )
+}
+
 fn handle_count(db: &Database, args: &str) -> Result<String, CommandError> {
     let prefix = args.trim();
     if prefix.is_empty() {
-        let count = db.count();
-        return Ok(format!(
-            "{count} {}",
-            if count == 1 { "document" } else { "documents" }
-        ));
+        return Ok(documents(db.count()));
     }
-    let count = db.count_prefix(prefix);
     Ok(format!(
-        "{count} {} with prefix '{prefix}'",
-        if count == 1 { "document" } else { "documents" }
+        "{} with prefix '{prefix}'",
+        documents(db.count_prefix(prefix))
     ))
 }
 
