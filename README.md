@@ -23,6 +23,7 @@ It does not provide:
 
 - **Access from more than one process.** A lock file allows one opener at a time. There is no server and no async API.
 - **Keys that do not fit in memory.** The index of every key and its offset is held in memory. Open reads only the log written since the last index snapshot, but it must read all of it when there is no snapshot.
+- **Transactions that read.** A `WriteBatch` commits its writes together, but nothing checks that what was read before it is still current. `update_with` ties the read and the write of one document together; there is nothing like it for several documents.
 - **Secondary indexes or queries.** Documents are found by `_id`, and by a prefix or a range of `_id`. There is no query on other fields.
 - **Large documents or other formats.** Documents are BSON, up to 16 MB, with an `_id` that is a string of at most 256 bytes or an ObjectId.
 - **Protection from tampering, encryption or repair.** Checksums detect accidental damage; damaged data is reported, not reconstructed.
