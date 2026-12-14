@@ -47,6 +47,24 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy
       - run: cargo clippy --all-targets --locked -- -D warnings
 
+  deny:
+    name: Dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # taiki-e/install-action v2
+      - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91
+        with:
+          tool: cargo-deny@0.19.8
+      # Licences, known advisories and yanked versions, and where crates come
+      # from, as deny.toml sets them. Advisories are published at any time,
+      # so this can fail on a commit that changed nothing.
+      - run: cargo deny --locked check
+
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
