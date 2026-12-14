@@ -28,7 +28,7 @@ cargo run --release -- --dir /path/on/the/disk --docs 100000 --runs 3
 | open, then one lookup | 3.76 ms | 0.19 ms | SQLite 20x faster |
 | prefix scan of 10,000, after `compact` / `VACUUM` | 7.9 ms | 8.2 ms | about the same |
 
-The two durable rows move with the disk from run to run: an earlier run of the same program gave 1.77 ms against 2.55 ms (Segmentum 1.4x faster) for single commits and 363 ms against 2,520 ms (6.9x) for the load. The other rows were within 30 % between runs.
+The two durable rows move with the disk from run to run: an earlier run of the same program gave 1.77 ms against 2.55 ms (Segmentum 1.4x faster) for single commits and 363 ms against 2,520 ms (6.9x) for the load, and a later run (14.12.2026) gave 4.41 ms against 7.16 ms (1.6x) and 1,327 ms against 1,951 ms (1.5x). In that run open was 2.9 ms against 0.07 ms (SQLite 41x faster) and the other rows were within 30 % of the table.
 
 On disk: Segmentum 22.0 MB of log and a 3.5 MB index snapshot, SQLite 22.8 MB after `VACUUM`.
 
