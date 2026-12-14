@@ -35,11 +35,24 @@ fn json_that_is_not_an_object_is_explained() {
 }
 
 #[test]
-fn lines_that_are_not_commands_keep_the_short_message() {
+fn a_line_that_is_not_a_command_or_lacks_an_argument_says_so() {
     let dir = tempdir().unwrap();
     let db = Database::open(dir.path().join("json.sdb")).unwrap();
-    for command in ["frobnicate", "insert", "update a"] {
+    let message = execute_command(&db, "frobnicate").unwrap_err().to_string();
+    assert_eq!(
+        message,
+        "Unknown command 'frobnicate'; type 'help' for the list"
+    );
+    for (command, usage) in [
+        ("insert", "insert <JSON>"),
+        ("put", "put <JSON>"),
+        ("update a", "update <id> <JSON>"),
+        ("delete", "delete <id>"),
+        ("backup", "backup <path>"),
+        ("scan", "scan <prefix> [*]"),
+        ("count", "count <prefix>"),
+    ] {
         let message = execute_command(&db, command).unwrap_err().to_string();
-        assert_eq!(message, "Invalid command format", "{command}");
+        assert_eq!(message, format!("Usage: {usage}"), "{command}");
     }
 }

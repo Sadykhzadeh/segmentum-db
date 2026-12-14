@@ -6,8 +6,10 @@ use tabled::{Table, Tabled, settings::Style};
 /// Why a command line was not carried out.
 #[derive(Debug)]
 pub enum CommandError {
-    /// The line is not a command, or its arguments cannot be read.
-    Invalid,
+    /// The line starts with a word that is not a command.
+    Unknown(String),
+    /// The command lacks an argument it needs; this is how it is written.
+    Usage(&'static str),
     /// The document is not valid JSON for a document; the parser says why and
     /// where.
     Json(serde_json::Error),
@@ -18,7 +20,10 @@ pub enum CommandError {
 impl std::fmt::Display for CommandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CommandError::Invalid => f.write_str("Invalid command format"),
+            CommandError::Unknown(command) => {
+                write!(f, "Unknown command '{command}'; type 'help' for the list")
+            }
+            CommandError::Usage(usage) => write!(f, "Usage: {usage}"),
             CommandError::Json(e) => write!(f, "Invalid document: {e}"),
             CommandError::Db(e) => e.fmt(f),
         }
@@ -37,7 +42,9 @@ impl From<DbError> for CommandError {
 pub fn execute_command(db: &Database, line: &str) -> Result<String, CommandError> {
     let line = line.trim();
     if line.is_empty() {
-        return Err(CommandError::Invalid);
+        return Err(CommandError::Usage(
+            "<command> [arguments]; type 'help' for the list",
+        ));
     }
 
     let (cmd, rest) = match line.split_once(char::is_whitespace) {
@@ -58,13 +65,13 @@ pub fn execute_command(db: &Database, line: &str) -> Result<String, CommandError
         "info" => handle_info(db),
         "verify" => handle_verify(db),
         "help" => handle_help(),
-        _ => Err(CommandError::Invalid),
+        _ => Err(CommandError::Unknown(cmd.clone())),
     }
 }
 
 fn handle_insert(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
-        return Err(CommandError::Invalid);
+        return Err(CommandError::Usage("insert <JSON>"));
     }
 
     let bson_doc: bson::Document = serde_json::from_str(args).map_err(CommandError::Json)?;
@@ -74,7 +81,7 @@ fn handle_insert(db: &Database, args: &str) -> Result<String, CommandError> {
 
 fn handle_put(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
-        return Err(CommandError::Invalid);
+        return Err(CommandError::Usage("put <JSON>"));
     }
 
     let bson_doc: bson::Document = serde_json::from_str(args).map_err(CommandError::Json)?;
@@ -85,7 +92,7 @@ fn handle_put(db: &Database, args: &str) -> Result<String, CommandError> {
 fn handle_update(db: &Database, args: &str) -> Result<String, CommandError> {
     let (id, json) = args
         .split_once(char::is_whitespace)
-        .ok_or(CommandError::Invalid)?;
+        .ok_or(CommandError::Usage("update <id> <JSON>"))?;
 
     let mut doc: bson::Document = serde_json::from_str(json.trim()).map_err(CommandError::Json)?;
 
@@ -112,7 +119,7 @@ fn handle_update(db: &Database, args: &str) -> Result<String, CommandError> {
 
 fn handle_delete(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
-        return Err(CommandError::Invalid);
+        return Err(CommandError::Usage("delete <id>"));
     }
 
     if db.delete(args)? {
@@ -124,7 +131,7 @@ fn handle_delete(db: &Database, args: &str) -> Result<String, CommandError> {
 
 fn handle_backup(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
-        return Err(CommandError::Invalid);
+        return Err(CommandError::Usage("backup <path>"));
     }
     let bytes = db.backup(args)?;
     Ok(format!("Backed up {} bytes to {}", bytes, args))
@@ -190,7 +197,7 @@ fn handle_scan(db: &Database, args: &str) -> Result<String, CommandError> {
         _ => (args, false),
     };
     if prefix.is_empty() {
-        return Err(CommandError::Invalid);
+        return Err(CommandError::Usage("scan <prefix> [*]"));
     }
 
     let total = db.count_prefix(prefix);
@@ -223,7 +230,7 @@ fn handle_scan(db: &Database, args: &str) -> Result<String, CommandError> {
 fn handle_count(db: &Database, args: &str) -> Result<String, CommandError> {
     let prefix = args.trim();
     if prefix.is_empty() {
-        return Err(CommandError::Invalid);
+        return Err(CommandError::Usage("count <prefix>"));
     }
     let count = db.count_prefix(prefix);
     Ok(format!(
@@ -464,7 +471,8 @@ fn handle_help() -> Result<String, CommandError> {
   put <JSON>             Store a document under its _id, replacing one that exists
                          Example: put {"_id": "user-123", "name": "Bob"}
 
-  update <id> <JSON>     Update an existing document
+  update <id> <JSON>     Replace an existing document with <JSON>; fields not in
+                         it are dropped, and an _id in it is ignored
                          Example: update user-123 {"name": "Bob", "age": 31}
 
   delete <id>            Delete document by ID
@@ -889,11 +897,11 @@ mod tests {
         let (db, _dir) = create_test_db();
         assert!(matches!(
             execute_command(&db, "scan"),
-            Err(CommandError::Invalid)
+            Err(CommandError::Usage(_))
         ));
         assert!(matches!(
             execute_command(&db, "count"),
-            Err(CommandError::Invalid)
+            Err(CommandError::Usage(_))
         ));
     }
 
