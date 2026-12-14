@@ -678,8 +678,11 @@ compaction would write. The compaction runs in the committing thread, after the
 commit and after the writer mutex is released, exactly like `compact()`:
 readers go on reading the old file and swap to the new one in a pointer
 swap; other writers wait for it. It cannot thrash: after any compaction the next
-automatic one waits until the file has grown by `min_dead_bytes`, whatever the
-estimate says (tested with a policy that would compact at every commit), and an
+automatic one waits until the file has grown by `min_dead_bytes` and by an
+eighth of what that compaction left, whichever is more, whatever the estimate
+says, so compactions copy at most about nine bytes per byte committed (tested
+with policies that would compact at every commit, `CompactionPolicy::new(0.0, 0)`
+included), and an
 automatic compaction that fails does not fail the commit that triggered it.
 
 How long a compaction holds writers (`bench --compaction`, release build,
