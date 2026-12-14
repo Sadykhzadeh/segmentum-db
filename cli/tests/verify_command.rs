@@ -128,11 +128,13 @@ fn a_file_that_is_not_a_database_is_reported() {
 
     let out = verify(&path);
     assert!(!out.status.success());
+    // The message names the file, as an I/O error does.
+    let err = stderr(&out);
     assert!(
-        stderr(&out).contains("Not a segmentum database"),
-        "{}",
-        stderr(&out)
+        err.contains(&format!("Error: {}: ", path.display())),
+        "{err}"
     );
+    assert!(err.contains("Not a segmentum database"), "{err}");
     assert_eq!(names_in(dir.path()), vec!["notes.txt".to_string()]);
 }
 

@@ -2,7 +2,7 @@ mod commands;
 mod repl;
 mod text;
 
-use commands::verify_path;
+use commands::{CommandError, verify_path};
 use segmentum::Database;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -140,9 +140,14 @@ fn main() -> ExitCode {
     };
 
     let result = if cli.verify {
+        // An I/O error already names the file; damage is named here, so that
+        // a check of several files says which one failed.
         verify_path(&cli.file)
             .map(|report| println!("{report}"))
-            .map_err(Into::into)
+            .map_err(|e| match e {
+                CommandError::File { .. } => e.into(),
+                e => format!("{}: {e}", cli.file.display()).into(),
+            })
     } else {
         match Database::open(&cli.file) {
             Ok(db) => match cli.script {
