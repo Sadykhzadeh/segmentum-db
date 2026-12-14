@@ -4,14 +4,24 @@
 use std::sync::Arc;
 
 use bson::{Bson, doc};
-use segmentum::{Database, DbError};
+use segmentum::{CompactionPolicy, Database, DbError, Options};
 use tempfile::tempdir;
 
-/// Threads that each increment a counter never lose an increment.
+/// Threads that each increment a counter never lose an increment, also while
+/// automatic compactions keep replacing the file under them.
 #[test]
 fn concurrent_increments_are_not_lost() {
+    for compaction in [None, Some(CompactionPolicy::new(0.1, 4096))] {
+        increment_from_eight_threads(compaction);
+    }
+}
+
+fn increment_from_eight_threads(compaction: Option<CompactionPolicy>) {
     let dir = tempdir().unwrap();
-    let db = Arc::new(Database::open(dir.path().join("counter.sdb")).unwrap());
+    let path = dir.path().join("counter.sdb");
+    let db =
+        Arc::new(Database::open_with(&path, Options::new().auto_compaction(compaction)).unwrap());
+    let id = db.database_id();
     db.set_sync_on_write(false);
     db.insert(doc! { "_id": "n", "n": 0_i64 }).unwrap();
 
@@ -37,6 +47,9 @@ fn concurrent_increments_are_not_lost() {
         thread.join().unwrap();
     }
     assert_eq!(db.find("n").unwrap().unwrap().get_i64("n").unwrap(), 1600);
+    if compaction.is_some() {
+        assert_ne!(db.database_id(), id, "no compaction ran");
+    }
 }
 
 /// The `_id` stays, an ObjectId one too, whatever the closure does with it.
