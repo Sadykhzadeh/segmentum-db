@@ -47,6 +47,32 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy
       - run: cargo clippy --all-targets --locked -- -D warnings
 
+  miri:
+    # The CRC-32C code is the only unsafe code in the library; Miri runs its
+    # tests on the portable path and on the SSE 4.2 and AArch64 CRC paths.
+    name: Miri (CRC-32C)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+      - run: cargo miri setup
+      - name: Portable path
+        run: cargo miri test --locked -p segmentum --lib crc::tests
+      - name: SSE 4.2 path
+        run: cargo miri test --locked -p segmentum --lib crc::tests
+        env:
+          RUSTFLAGS: -C target-feature=+sse4.2
+      - name: AArch64 CRC path
+        run: cargo miri test --locked --target aarch64-unknown-linux-gnu -p segmentum --lib crc::tests
+        env:
+          RUSTFLAGS: -C target-feature=+crc
+
   deny:
     name: Dependencies
     runs-on: ubuntu-latest
