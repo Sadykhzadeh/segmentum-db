@@ -1757,6 +1757,57 @@ impl Database {
         Ok(id)
     }
 
+    /// Reads the document `id`, lets `f` change it, and stores the result,
+    /// with no other write in between: two threads that each add one to a
+    /// counter this way never lose an increment, as they can with
+    /// [`Database::find`] followed by [`Database::update`]. Returns `Ok(false)`,
+    /// and calls nothing, if there is no such document.
+    ///
+    /// `f` runs while the writer mutex is held, so other writers wait for it:
+    /// keep it short, and do not write to the database from inside it, which
+    /// would wait for itself. Reads from inside it are fine. The document's
+    /// `_id` is kept whatever `f` does with it. If `f` panics, nothing is
+    /// written.
+    ///
+    /// ```
+    /// use bson::doc;
+    /// use segmentum::{Database, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// # let path = dir.path().join("counter.sdb");
+    /// let db = Database::open(&path)?;
+    /// db.insert(doc! { "_id": "visits", "n": 0_i64 })?;
+    /// let found = db.update_with("visits", |doc| {
+    ///     let n = doc.get_i64("n").unwrap_or(0);
+    ///     doc.insert("n", n + 1);
+    /// })?;
+    /// assert!(found);
+    /// assert_eq!(db.find("visits")?.unwrap().get_i64("n").unwrap(), 1);
+    /// assert!(!db.update_with("missing", |_| unreachable!())?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn update_with(&self, id: &str, f: impl FnOnce(&mut Document)) -> Result<bool> {
+        self.check_writable()?;
+        let result = {
+            let mut writer = self.lock_writer();
+            let Some(mut doc) = self.find(id)? else {
+                return Ok(false);
+            };
+            let stored_id = doc.get("_id").cloned();
+            f(&mut doc);
+            if let Some(stored_id) = stored_id {
+                doc.insert("_id", stored_id);
+            }
+            self.commit_locked(&mut writer, vec![BatchOp::Update(doc)])
+                .map_err(CommitError::into_single)
+        };
+        result?;
+        self.after_commit();
+        Ok(true)
+    }
+
     /// Finds a document by `_id`. The record's checksum is verified on every
     /// read, so damaged data is reported instead of returned.
     ///

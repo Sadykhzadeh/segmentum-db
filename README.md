@@ -474,6 +474,13 @@ What is guaranteed:
   deletions and compactions that happen meanwhile do not change what it
   returns. Two calls are two moments: a scan followed by a `find` (or by
   another scan) can see different states, and nothing ties them together.
+- **A read and a write can be tied together with `update_with`.** A `find`
+  followed by an `update` can lose a change another thread made in between.
+  `db.update_with(id, |doc| ...)` reads the document, lets the closure change
+  it and writes it, all under the writer mutex, so no other write gets in
+  between (two threads incrementing a counter never lose an increment). The
+  closure holds up other writers while it runs, and must not write to the
+  database itself.
 - **Compaction does not stop readers.** It runs under the writer mutex (writes
   wait), builds the new file while readers go on reading the old one, and then
   swaps the file and the index under the write lock, which is a pointer swap. A
