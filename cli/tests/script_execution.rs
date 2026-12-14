@@ -152,3 +152,23 @@ insert {"_id": "should-not-insert", "value": 2}
     assert!(db.find("exists").unwrap().is_some());
     assert!(db.find("should-not-insert").unwrap().is_none());
 }
+
+/// A script saved with a byte order mark (Notepad's "UTF-8 with BOM",
+/// PowerShell 5.1's Out-File) runs from its first line, whether that is a
+/// command or a comment.
+#[test]
+fn a_byte_order_mark_does_not_hide_the_first_line() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("bom.sdb")).unwrap();
+    for (name, first) in [
+        ("command.sdbl", r#"insert {"_id": "first"}"#),
+        ("comment.sdbl", "# a comment"),
+    ] {
+        let path = dir.path().join(name);
+        let script = format!("\u{feff}{first}\ninsert {{\"_id\": \"{name}\"}}\n");
+        fs::write(&path, script).unwrap();
+        run_script(&db, &path).unwrap();
+        assert!(db.contains(name));
+    }
+    assert!(db.contains("first"));
+}

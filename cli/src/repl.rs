@@ -9,6 +9,12 @@ use crate::commands::execute_command;
 /// Stops execution on the first error.
 pub fn run_script(db: &Database, path: &PathBuf) -> Result<(), Box<dyn Error>> {
     let script_content = fs::read_to_string(path)?;
+    // Editors on Windows (Notepad's "UTF-8 with BOM", PowerShell 5.1's
+    // Out-File and Set-Content) start the file with a byte order mark, which
+    // `trim` keeps: the first command would not be recognised.
+    let script_content = script_content
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&script_content);
     for line in script_content.lines() {
         let trimmed = line.trim();
         // Skip empty lines and comments
