@@ -49,6 +49,8 @@ The file parser and the index snapshot loader read bytes that may be damaged, so
 - `open_file` writes the input to a file and runs `Database::verify_file` and `Database::open` on it. Both must return `Ok` or `Err` and never panic, hang or grow without bound; a file that `verify_file` calls clean must open; a file that opened must verify clean afterwards (a torn tail having been cut) and open again with the same ids.
 - `snapshot_index` puts the input next to a valid log as its `.index` file. Open must succeed, and give the documents a full walk of the log gives.
 
+The command parser of the CLI gets the same treatment in a smaller way: `cli/tests/command_noise.rs` runs 20,000 seeded lines made of quotes, braces, escapes and multi-byte characters through `execute_command`, none of which may panic. A parsing bug found elsewhere gets its line added to that test's pieces.
+
 The first byte of an input is a mode, the rest are the bytes of the file. Bit 0 of the mode recomputes the checksums that the bytes still allow before the file is used, so that a mutated file gets past them to the checks behind (a fuzzer cannot guess a CRC-32C; with it a snapshot may lie about its entries, which its checksum is not meant to catch, so only the absence of a panic is checked). Mode 3 also compacts the database.
 
 The same checks run as an ordinary test, `core/tests/fuzz`, on mutated copies of valid files made with a seeded generator: 1,500 inputs for the first target and 20,000 for the second, or the number in `SEGMENTUM_FUZZ_INPUTS`. To run longer, or under cargo-fuzz (nightly Rust and `cargo install cargo-fuzz`):
