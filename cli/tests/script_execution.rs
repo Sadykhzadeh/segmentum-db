@@ -193,3 +193,43 @@ fn pasted_lines_run_like_a_script() {
     assert!(db.contains("c"));
     assert!(!db.contains("d"));
 }
+
+/// `--script -` reads the script from standard input, with the same rules as a
+/// file: it stops at the first failing command with a non-zero exit code.
+#[test]
+fn a_script_can_come_from_standard_input() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("stdin.sdb");
+    let run = |script: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_segmentum"))
+            .args(["--file", path.to_str().unwrap(), "--script", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let out = run("# from a pipe\nput {\"_id\": \"a\"}\nput {\"_id\": \"b\"}\ncount\n");
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("2 documents"));
+
+    let out = run("insert {\"_id\": \"a\"}\nput {\"_id\": \"c\"}\n");
+    assert!(!out.status.success());
+    let db = Database::open(&path).unwrap();
+    assert_eq!(
+        db.count(),
+        2,
+        "the command after the failing one did not run"
+    );
+}

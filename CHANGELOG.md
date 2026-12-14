@@ -14,6 +14,7 @@
 - `select <id>` prints the document as relaxed extended JSON, which `put` and `insert` take back, instead of bson's display form.
 - `update <id> <JSON>` takes ids that contain spaces, as `select` and `delete` do.
 - `count` without a prefix counts every document.
+- `--script -` reads the script from standard input.
 - A script that starts with a byte order mark (Notepad, PowerShell 5.1) runs from its first line.
 - In the REPL, Ctrl-C drops the line being typed instead of leaving, and `#` comments in pasted lines are skipped.
 

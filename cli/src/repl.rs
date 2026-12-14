@@ -1,14 +1,21 @@
 use segmentum::Database;
 use std::error::Error;
 use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
 
 use crate::commands::execute_command;
 
-/// Runs commands from a script file.
-/// Stops execution on the first error.
+/// Runs commands from a script file, or from standard input if the path is
+/// `-`. Stops execution on the first error.
 pub fn run_script(db: &Database, path: &PathBuf) -> Result<(), Box<dyn Error>> {
-    let script_content = fs::read_to_string(path)?;
+    let script_content = if path.as_os_str() == "-" {
+        let mut text = String::new();
+        std::io::stdin().read_to_string(&mut text)?;
+        text
+    } else {
+        fs::read_to_string(path)?
+    };
     // Editors on Windows (Notepad's "UTF-8 with BOM", PowerShell 5.1's
     // Out-File and Set-Content) start the file with a byte order mark, which
     // `trim` keeps: the first command would not be recognised.

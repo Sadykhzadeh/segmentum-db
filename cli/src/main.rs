@@ -16,7 +16,7 @@ Usage: segmentum [OPTIONS]
 
 Options:
   -f, --file <FILE>      Path to the database file [default: default.sdb]
-  -s, --script <SCRIPT>  Path to a script file to execute
+  -s, --script <SCRIPT>  Path to a script file to execute, or - to read it from standard input
       --verify           Check the file's header and every checksum and exit, without opening it
                          as a database (works on a file that cannot be opened; changes nothing)
   -h, --help             Print help
