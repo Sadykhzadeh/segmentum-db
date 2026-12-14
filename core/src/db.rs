@@ -1105,7 +1105,9 @@ impl Database {
     /// fast, and reports whether that worked. Dropping a database does the
     /// same on a best-effort basis and ignores failure; call this when the
     /// failure matters. Nothing else is needed for the data to be safe: every
-    /// commit is durable when it returns.
+    /// commit is durable when it returns, and with
+    /// [`Database::set_sync_on_write`] off, the snapshot that `close` writes
+    /// syncs the log first, so unsynced commits are on disk once it succeeds.
     ///
     /// ```
     /// use bson::doc;
