@@ -31,6 +31,9 @@ struct Harness {
     /// Decides which inserts and updates are made as puts instead, on its own
     /// for the same reason.
     put_rng: Rng,
+    /// Picks which updates go through `update_with`, apart from `rng`, so
+    /// that the main sequence of a seed stays what it was.
+    with_rng: Rng,
 }
 
 impl Harness {
@@ -49,6 +52,7 @@ impl Harness {
             sync,
             snap_rng: Rng::new(seed ^ 0x5EED_5EED),
             put_rng: Rng::new(seed ^ 0x0BAD_CAFE),
+            with_rng: Rng::new(seed ^ 0x5EED_0F0F),
         }
     }
 
@@ -148,6 +152,22 @@ impl Harness {
             return self.put(id, doc);
         }
         let len = self.file_len();
+        if self.with_rng.below(3) == 0 {
+            // The closure replaces the stored document; it is not called for
+            // a missing id.
+            let replacement = doc.clone();
+            let found = self
+                .db()
+                .update_with(&id, |stored| *stored = replacement)
+                .unwrap();
+            assert_eq!(found, self.model.contains_key(&id));
+            if found {
+                self.model.insert(id, bytes_of(&doc));
+            } else {
+                assert_eq!(self.file_len(), len);
+            }
+            return;
+        }
         let result = self.db().update(doc.clone());
         match self.model.entry(id) {
             Entry::Occupied(mut slot) => {
