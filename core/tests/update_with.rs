@@ -59,6 +59,7 @@ fn the_id_is_kept() {
 
     let doc = db.find(&oid).unwrap().unwrap();
     assert!(matches!(doc.get("_id"), Some(Bson::ObjectId(_))));
+    assert_eq!(doc.keys().next().unwrap(), "_id", "the _id stays first");
     assert_eq!(doc.get_i32("v").unwrap(), 2);
     assert_eq!(db.find("s").unwrap().unwrap().get_str("_id").unwrap(), "s");
     assert!(!db.contains("other"));

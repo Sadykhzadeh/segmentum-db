@@ -1764,10 +1764,11 @@ impl Database {
     /// and calls nothing, if there is no such document.
     ///
     /// `f` runs while the writer mutex is held, so other writers wait for it:
-    /// keep it short, and do not write to the database from inside it, which
-    /// would wait for itself. Reads from inside it are fine. The document's
-    /// `_id` is kept whatever `f` does with it. If `f` panics, nothing is
-    /// written.
+    /// keep it short, and do not call anything from inside it that takes that
+    /// mutex (a write, `compact`, `delete_prefix`, `delete_range` or
+    /// `subscribe`), which would wait for itself. Reads from inside it are
+    /// fine. The document's `_id` is kept, first, whatever `f` does with it.
+    /// If `f` panics, nothing is written.
     ///
     /// ```
     /// use bson::doc;
@@ -1798,7 +1799,16 @@ impl Database {
             let stored_id = doc.get("_id").cloned();
             f(&mut doc);
             if let Some(stored_id) = stored_id {
-                doc.insert("_id", stored_id);
+                if doc.keys().next().map(String::as_str) == Some("_id") {
+                    doc.insert("_id", stored_id);
+                } else {
+                    // Removed, or moved: put it back first, where it was.
+                    doc.remove("_id");
+                    let mut first = Document::new();
+                    first.insert("_id", stored_id);
+                    first.extend(doc);
+                    doc = first;
+                }
             }
             self.commit_locked(&mut writer, vec![BatchOp::Update(doc)])
                 .map_err(CommitError::into_single)
