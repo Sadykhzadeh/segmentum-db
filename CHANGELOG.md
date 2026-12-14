@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-The library's changes are additions. In the `segmentum-cli` package's library, `CommandError` has new variants and is now `#[non_exhaustive]`, which breaks a `match` on it that lists every variant.
+The library's changes are additions. In the `segmentum-cli` package's library, `CommandError` has new variants and is now `#[non_exhaustive]`, which breaks a `match` on it that lists every variant. It also has a new module, `text`, with the decoding of scripts and import files.
 
 ### Library
 

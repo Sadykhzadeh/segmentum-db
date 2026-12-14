@@ -14,8 +14,10 @@ pub fn run_script(db: &Database, path: &PathBuf) -> Result<(), Box<dyn Error>> {
     // PowerShell 5.1 writes it; see `text::decode`.
     let script_content = if path.as_os_str() == "-" {
         let mut bytes = Vec::new();
-        std::io::stdin().read_to_end(&mut bytes)?;
-        decode(bytes)?
+        std::io::stdin()
+            .read_to_end(&mut bytes)
+            .and_then(|_| decode(bytes))
+            .map_err(|e| format!("standard input: {e}"))?
     } else {
         fs::read(path)
             .and_then(decode)

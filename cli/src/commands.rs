@@ -471,8 +471,6 @@ fn handle_scan(db: &Database, args: &str) -> Result<String, CommandError> {
     Ok(output)
 }
 
-/// `count [<prefix>]`: how many documents have an id that starts with the
-/// prefix, or how many there are without one.
 /// "1 document", "2 documents".
 fn documents(count: usize) -> String {
     format!(
@@ -481,6 +479,8 @@ fn documents(count: usize) -> String {
     )
 }
 
+/// `count [<prefix>]`: how many documents have an id that starts with the
+/// prefix, or how many there are without one.
 fn handle_count(db: &Database, args: &str) -> Result<String, CommandError> {
     let prefix = args.trim();
     if prefix.is_empty() {
