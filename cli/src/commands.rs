@@ -246,10 +246,11 @@ fn handle_select(db: &Database, args: &str) -> Result<String, CommandError> {
 
     let args = args.trim();
 
-    // Case 1: select <id> - show specific document (replaces find)
+    // Case 1: select <id> - show one document as relaxed extended JSON, which
+    // is JSON that `put` and `insert` take back.
     if !args.is_empty() && args != "*" {
         match db.find(args)? {
-            Some(doc) => return Ok(format!("{}", doc)),
+            Some(doc) => return Ok(bson::Bson::Document(doc).into_relaxed_extjson().to_string()),
             None => return Err(DbError::NotFound(args.to_string()).into()),
         }
     }
@@ -579,7 +580,8 @@ fn handle_help() -> Result<String, CommandError> {
 
   select [<id>|*]        Query and display documents
                          select          - show first 50 documents (or all if ≤50)
-                         select user-123 - show specific document by ID
+                         select user-123 - show one document by ID, as JSON
+                                           that put takes back
                          select *        - show all documents without limit
 
   scan <prefix> [*]      Show the documents whose id starts with <prefix>, in key order
@@ -831,14 +833,14 @@ mod tests {
         execute_command(&db, r#"update user-1 {"name": "Alice", "age": 31}"#).unwrap();
         assert_eq!(
             execute_command(&db, "select user-1").unwrap(),
-            r#"{ "_id": "user-1", "name": "Alice", "age": 31 }"#
+            r#"{"_id":"user-1","name":"Alice","age":31}"#
         );
 
         // An `_id` in the JSON is replaced by the id of the command.
         execute_command(&db, r#"update user-1 {"age": 32, "_id": "other"}"#).unwrap();
         assert_eq!(
             execute_command(&db, "select user-1").unwrap(),
-            r#"{ "_id": "user-1", "age": 32 }"#
+            r#"{"_id":"user-1","age":32}"#
         );
     }
 
@@ -906,13 +908,37 @@ mod tests {
     }
 
     #[test]
+    fn test_select_shows_json_that_put_takes_back() {
+        let (db, _dir) = create_test_db();
+        let doc = bson::doc! {
+            "_id": bson::oid::ObjectId::from_bytes([7; 12]),
+            "name": "Alice",
+            "when": bson::DateTime::from_millis(1_700_000_000_000),
+            "nested": { "list": [1, "two", 3.5] },
+        };
+        let id = db.insert(doc.clone()).unwrap();
+        let shown = execute_command(&db, &format!("select {id}")).unwrap();
+        assert!(
+            shown.contains(r#""$oid":"070707070707070707070707""#),
+            "{shown}"
+        );
+        db.delete(&id).unwrap();
+        execute_command(&db, &format!("put {shown}")).unwrap();
+        // The bytes, so that the order of the fields counts too.
+        assert_eq!(
+            db.find_raw(&id).unwrap().unwrap().into_bytes(),
+            doc.to_vec().unwrap()
+        );
+    }
+
+    #[test]
     fn test_put_inserts_and_replaces() {
         let (db, _dir) = create_test_db();
         let result = execute_command(&db, r#"put {"_id": "k", "v": 1}"#).unwrap();
         assert_eq!(result, "Stored with id: k");
         execute_command(&db, r#"put {"_id": "k", "v": 2}"#).unwrap();
         let shown = execute_command(&db, "select k").unwrap();
-        assert!(shown.contains("\"v\": 2"), "{shown}");
+        assert_eq!(shown, r#"{"_id":"k","v":2}"#);
         assert_eq!(db.count(), 1);
         assert!(execute_command(&db, "put {not json").is_err());
     }
