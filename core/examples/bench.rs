@@ -1054,6 +1054,33 @@ impl Bench {
                 secs.max * 1e3
             );
         }
+        // The same scan reading one field from each document's stored bytes,
+        // against decoding each document and reading the same field.
+        let decoded = measure(self.runs, || {
+            let t = Instant::now();
+            let sum: i64 = db
+                .scan_prefix("op/")
+                .map(|item| item.unwrap().1.get_i64("t").unwrap())
+                .sum();
+            assert_eq!(sum, (n * (n - 1) / 2) as i64);
+            t.elapsed().as_secs_f64()
+        });
+        let raw = measure(self.runs, || {
+            let t = Instant::now();
+            let sum: i64 = db
+                .scan_prefix("op/")
+                .raw()
+                .map(|item| item.unwrap().1.get_i64("t").unwrap())
+                .sum();
+            assert_eq!(sum, (n * (n - 1) / 2) as i64);
+            t.elapsed().as_secs_f64()
+        });
+        println!(
+            "  one field of each of them: decoded {:.3} ms, raw {:.3} ms per scan ({:.1}x)",
+            decoded.median * 1e3,
+            raw.median * 1e3,
+            decoded.median / raw.median
+        );
         let last = measure(self.runs, || {
             let t = Instant::now();
             for _ in 0..1000 {

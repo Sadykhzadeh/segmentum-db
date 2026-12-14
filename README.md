@@ -831,7 +831,7 @@ Besides the database file, an open database has up to five files next to it, nam
 
 ## Benchmark
 
-`core/examples/bench.rs` measures single and batched commits (with and without fsync), open time, reads, compaction and file size per document, and with `ws/...` keys: open time, memory per key, lookups from 1, 4 and 8 threads with and without a committing writer (with latencies), prefix scans (ids spread over the file, and a journal written in key order, from both ends; `--scans`), open with an index snapshot, the cost of writing one, how long a compaction holds writers and readers (`--snapshots`, `--compaction`), what long read-lock holders do to a writer (`--starvation`) and the cost of the recovery search (`--recovery`). Every figure is the median of several runs. Point `--dir` at the disk you care about, because fsync cost is the disk's:
+`core/examples/bench.rs` measures single and batched commits (with and without fsync), open time, reads, compaction and file size per document, and with `ws/...` keys: open time, memory per key, lookups from 1, 4 and 8 threads with and without a committing writer (with latencies), prefix scans (ids spread over the file, and a journal written in key order, from both ends, and one field of each document read decoded or raw; `--scans`), open with an index snapshot, the cost of writing one, how long a compaction holds writers and readers (`--snapshots`, `--compaction`), what long read-lock holders do to a writer (`--starvation`) and the cost of the recovery search (`--recovery`). Every figure is the median of several runs. Point `--dir` at the disk you care about, because fsync cost is the disk's:
 
 ```bash
 cargo run --release -p segmentum --example bench -- --dir /path/on/the/disk
