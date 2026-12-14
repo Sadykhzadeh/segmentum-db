@@ -5,6 +5,7 @@
 ### Library
 
 - `Database::find_raw`, `Database::get_many_raw` and `Scan::raw` read documents as the BSON bytes stored in the file (`bson::RawDocumentBuf`), checksums verified, without decoding them into a `Document`. A scan that reads one field from each document is several times faster this way.
+- `Database`, `Scan` and `RawScan` implement `Debug` (the path and whether writes are stopped; the documents a scan has left), so a struct holding one can derive it.
 - An automatic snapshot that fails (a full disk, a read-only directory) is tried again once the log has grown by the threshold once more, not after every commit; each try serialised the whole index.
 - A checkpoint that a compaction overtook (it copied the index of the old file and finished after the swap) no longer records its length in the old file as the snapshot mark of the new one, which could hold automatic snapshots back.
 

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError, remove_file};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::ops::{Bound, RangeBounds};
@@ -2424,6 +2425,18 @@ impl Database {
     }
 }
 
+/// Shows the path and whether the database still accepts writes; it takes no
+/// lock, so it can be printed from anywhere, a panic message included.
+impl fmt::Debug for Database {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Database")
+            .field("path", &self.path)
+            .field("sync_on_write", &self.sync_on_write.load(Ordering::Relaxed))
+            .field("stopped", &self.stopped.get())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for Database {
     /// Writes a snapshot on a best-effort basis (see [`Database::close`]):
     /// failure is ignored, and nothing is written if the log has grown by less
@@ -2734,6 +2747,15 @@ impl DoubleEndedIterator for Scan {
 
 impl ExactSizeIterator for Scan {}
 
+/// Shows how many documents the scan has left to return.
+impl fmt::Debug for Scan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Scan")
+            .field("remaining", &(self.back - self.front))
+            .finish_non_exhaustive()
+    }
+}
+
 /// A [`Scan`] that gives each document as the BSON bytes stored in the file,
 /// made by [`Scan::raw`]. Nothing else changes: the same documents in the same
 /// order, read ahead the same way, and every record's checksum verified. What
@@ -2763,6 +2785,7 @@ impl ExactSizeIterator for Scan {}
 /// # Ok(())
 /// # }
 /// ```
+#[derive(Debug)]
 pub struct RawScan(Scan);
 
 impl Iterator for RawScan {

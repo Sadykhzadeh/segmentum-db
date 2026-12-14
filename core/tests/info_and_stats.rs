@@ -177,3 +177,28 @@ fn test_info_estimated_size_calculation() {
     let info = db.info().unwrap();
     assert_eq!(info.file_size_bytes, info.estimated_compacted_size);
 }
+
+/// `Database`, `Scan` and `RawScan` print something useful with `{:?}`, so a
+/// struct that holds one can derive `Debug`.
+#[test]
+fn database_and_scans_implement_debug() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("debug.sdb");
+    let db = segmentum::Database::open(&path).unwrap();
+    for id in ["a", "b", "c"] {
+        db.insert(bson::doc! { "_id": id }).unwrap();
+    }
+
+    let shown = format!("{db:?}");
+    assert!(shown.starts_with("Database {"), "{shown}");
+    assert!(shown.contains("debug.sdb"), "{shown}");
+    assert!(shown.contains("stopped: None"), "{shown}");
+
+    let mut scan = db.scan_prefix("");
+    scan.next();
+    assert_eq!(format!("{scan:?}"), "Scan { remaining: 2, .. }");
+    assert_eq!(
+        format!("{:?}", db.scan_prefix("").raw()),
+        "RawScan(Scan { remaining: 3, .. })"
+    );
+}
