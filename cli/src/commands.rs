@@ -121,6 +121,7 @@ fn handle_put(db: &Database, args: &str) -> Result<String, CommandError> {
 
 fn handle_update(db: &Database, args: &str) -> Result<String, CommandError> {
     let (id, mut doc) = split_id_and_document(args)?;
+    let id = id.as_str();
 
     // Ensure _id matches provided id. The id of a document that was stored
     // without one is printed as hex but stored as an ObjectId, and it stays one.
@@ -143,23 +144,25 @@ fn handle_update(db: &Database, args: &str) -> Result<String, CommandError> {
     Ok(format!("Updated doc {}", id))
 }
 
-/// Splits `<id> <JSON>`. An id may contain spaces, as `select` and `delete`
-/// allow: the document is the first `{` after a space from which the rest of
-/// the line is a JSON object, and the id is what comes before it.
-fn split_id_and_document(args: &str) -> Result<(&str, bson::Document), CommandError> {
+/// Splits `<id> <JSON>` at the first space. An id that contains spaces is
+/// written as a JSON string, `update "my doc" {...}`, so that a malformed
+/// document is never read as part of the id.
+fn split_id_and_document(args: &str) -> Result<(String, bson::Document), CommandError> {
     let usage = CommandError::Usage("update <id> <JSON>");
-    let starts = args.char_indices().filter(|&(i, c)| {
-        c == '{' && args[..i].ends_with(char::is_whitespace) && !args[..i].trim().is_empty()
-    });
-    for (i, _) in starts {
-        if let Ok(doc) = serde_json::from_str::<bson::Document>(&args[i..]) {
-            return Ok((args[..i].trim_end(), doc));
-        }
+    let args = args.trim();
+    let (id, json) = if args.starts_with('"') {
+        let mut strings = serde_json::Deserializer::from_str(args).into_iter::<String>();
+        let id = strings.next().ok_or(usage)?.map_err(CommandError::Json)?;
+        (id, &args[strings.byte_offset()..])
+    } else {
+        let (id, json) = args.split_once(char::is_whitespace).ok_or(usage)?;
+        (id.to_string(), json)
+    };
+    let json = json.trim();
+    if json.is_empty() {
+        return Err(CommandError::Usage("update <id> <JSON>"));
     }
-    // No split gives a document: the error is that of the JSON after the
-    // first space, as it was before ids with spaces were allowed.
-    let (id, json) = args.split_once(char::is_whitespace).ok_or(usage)?;
-    let doc = serde_json::from_str(json.trim()).map_err(CommandError::Json)?;
+    let doc = serde_json::from_str(json).map_err(CommandError::Json)?;
     Ok((id, doc))
 }
 
@@ -671,7 +674,8 @@ fn handle_help() -> Result<String, CommandError> {
                          Example: put {"_id": "user-123", "name": "Bob"}
 
   update <id> <JSON>     Replace an existing document with <JSON>; fields not in
-                         it are dropped, and an _id in it is ignored
+                         it are dropped, and an _id in it is ignored. An id
+                         with spaces is written in quotes: update "my doc" {...}
                          Example: update user-123 {"name": "Bob", "age": 31}
 
   delete <id>            Delete document by ID
@@ -923,27 +927,41 @@ mod tests {
     }
 
     #[test]
-    fn test_update_takes_ids_with_spaces() {
+    fn test_update_takes_ids_with_spaces_in_quotes() {
         let (db, _dir) = create_test_db();
         execute_command(&db, r#"put {"_id": "my doc", "v": 1}"#).unwrap();
-        execute_command(&db, r#"put {"_id": "a {b} c", "v": 1}"#).unwrap();
-        execute_command(&db, r#"update my doc {"v": 2}"#).unwrap();
-        execute_command(&db, r#"update a {b} c   {"v": 3}"#).unwrap();
+        execute_command(&db, r#"put {"_id": "a \"q\" {b}", "v": 1}"#).unwrap();
+        execute_command(&db, r#"update "my doc" {"v": 2}"#).unwrap();
+        execute_command(&db, r#"update "a \"q\" {b}"   {"v": 3}"#).unwrap();
         assert_eq!(db.find("my doc").unwrap().unwrap().get_i32("v").unwrap(), 2);
         assert_eq!(
-            db.find("a {b} c").unwrap().unwrap().get_i32("v").unwrap(),
+            db.find(r#"a "q" {b}"#)
+                .unwrap()
+                .unwrap()
+                .get_i32("v")
+                .unwrap(),
             3
         );
 
-        // Errors are what they were: no JSON, bad JSON, no such document.
-        assert!(matches!(
-            execute_command(&db, "update my"),
-            Err(CommandError::Usage(_))
-        ));
-        assert!(matches!(
-            execute_command(&db, "update my doc {nope"),
-            Err(CommandError::Json(_))
-        ));
+        // A malformed document is a JSON error, never part of the id, even
+        // when a later part of it would parse on its own.
+        for bad in [
+            r#"update my {"a": {"v": 1}"#,
+            r#"update my {"v": 1} {"w": 2}"#,
+            "update my doc {nope",
+            r#"update "my doc {"v": 1}"#,
+        ] {
+            assert!(
+                matches!(execute_command(&db, bad), Err(CommandError::Json(_))),
+                "{bad}"
+            );
+        }
+        for bad in ["update my", r#"update "my doc""#, r#"update "my doc"   "#] {
+            assert!(
+                matches!(execute_command(&db, bad), Err(CommandError::Usage(_))),
+                "{bad}"
+            );
+        }
         assert!(matches!(
             execute_command(&db, r#"update missing {"v": 1}"#),
             Err(CommandError::Db(DbError::NotFound(_)))

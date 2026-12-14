@@ -13,7 +13,7 @@
 
 - `export <path>` and `import <path>`: every document to a file of one extended-JSON document per line, and back, keeping every BSON type and the order of the fields. Every document of an import is checked (that it is an object, its `_id`, its size) before anything is written, so a bad line imports nothing; `export` never overwrites an existing file.
 - `select <id>` prints the document as relaxed extended JSON, which `put` and `insert` take back, instead of bson's display form.
-- `update <id> <JSON>` takes ids that contain spaces, as `select` and `delete` do.
+- `update` takes an id that contains spaces when it is written as a JSON string: `update "my doc" {...}`.
 - `count` without a prefix counts every document.
 - `--script -` reads the script from standard input.
 - A script that starts with a byte order mark (Notepad, PowerShell 5.1) runs from its first line.

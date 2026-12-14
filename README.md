@@ -124,7 +124,7 @@ Documents: 1
 
 The commands:
 
-- `insert <JSON>`, `update <id> <JSON>`, `delete <id>`, and `put <JSON>`, which stores a document under its `_id` whether or not it exists
+- `insert <JSON>`, `update <id> <JSON>` (an id with spaces in quotes: `update "my doc" {...}`), `delete <id>`, and `put <JSON>`, which stores a document under its `_id` whether or not it exists
 - `select` shows up to 50 documents in a table, `select *` shows all of them, `select <id>` shows one as JSON (relaxed extended JSON, which `put` takes back)
 - `scan <prefix>` shows the documents whose id starts with `<prefix>`, in key order (the first 50; `scan <prefix> *` shows all), and `count <prefix>` counts them (`count` alone counts every document)
 - `info` shows the format version, the number of documents, the file size and the fragmentation; `compact` reclaims the dead space; `backup <path>` writes a consistent copy (see [Online backup](#online-backup))
