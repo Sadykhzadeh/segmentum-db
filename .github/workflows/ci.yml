@@ -73,6 +73,25 @@ jobs:
         env:
           RUSTFLAGS: -C target-feature=+crc
 
+  side-packages:
+    # compare/ and fuzz/ are packages of their own, outside the workspace;
+    # check that they still build against the library.
+    name: Comparison and fuzz packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: compare
+      - run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: fuzz
+
   deny:
     name: Dependencies
     runs-on: ubuntu-latest
