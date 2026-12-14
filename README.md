@@ -257,6 +257,17 @@ fn main() -> Result<()> {
         println!("{id}: {}", document.get_str("state").unwrap_or("?"));
     }
 
+    // The same scan without decoding each document: read one field from the
+    // stored bytes. Much cheaper when only a field or two is wanted.
+    let mut queued = Vec::new();
+    for item in db.scan_prefix("ws/").raw() {
+        let (id, raw) = item?;
+        if raw.get_str("state")? == "queued" {
+            queued.push(id);
+        }
+    }
+    println!("queued: {queued:?}");
+
     // Ids and counts read no documents at all.
     println!("{} under ws/", db.count_prefix("ws/"));
     println!("{:?}", db.ids_with_prefix("ws/beta/"));
