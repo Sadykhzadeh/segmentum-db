@@ -59,9 +59,13 @@
 //!   [`Database::set_sync_on_write`] turns that off for bulk loads.
 //! - **Damage is reported, not hidden.** A torn write at the end of the file is cut
 //!   off on open (and kept in a `.torn` sidecar, see [`Database::recovery`]);
-//!   damage in the middle of the file makes `open` fail with
-//!   [`DbError::CorruptedData`]. [`Database::verify_file`] checks a file without
-//!   opening it.
+//!   damage in the middle of the part of the file that `open` reads makes it fail
+//!   with [`DbError::CorruptedData`], and a damaged document is an error when it is
+//!   read. [`Database::verify`] checks every record, and [`Database::verify_file`]
+//!   does so without opening the file.
+//! - **Reading without decoding.** [`Database::find_raw`] and [`Scan::raw`] return
+//!   the stored BSON as [`bson::RawDocumentBuf`], checksums verified, which is
+//!   several times faster when only a few fields are read.
 //!
 //! The [README](https://github.com/Sadykhzadeh/segmentum-db/blob/master/README.md) has the guarantees, the measurements and the
 //! limits in full.
