@@ -7,10 +7,10 @@ use std::process::Command;
 use tempfile::tempdir;
 
 #[test]
-fn the_quickstart_and_the_batch_program_run_and_succeed() {
+fn the_programs_the_readme_shows_run_and_succeed() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    for name in ["quickstart", "batch_usage"] {
+    for name in ["quickstart", "batch_usage", "scan_usage", "feed_usage"] {
         // The programs write their database in the working directory.
         let dir = tempdir().unwrap();
         let out = Command::new(&cargo)
