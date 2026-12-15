@@ -748,7 +748,8 @@ impl Options {
     /// the file has grown by the policy's `min_dead_bytes` and by an eighth of
     /// its size after that compaction, whichever is more, so no policy can
     /// make the database compact over and over: compactions copy at most about
-    /// nine bytes for each byte committed.
+    /// nine bytes for each byte committed. A delete adds only a few bytes to the file, so
+    /// after deleting most of a database call [`Database::compact`] yourself.
     ///
     /// ```
     /// use bson::doc;

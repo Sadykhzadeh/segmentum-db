@@ -684,6 +684,10 @@ says, so compactions copy at most about nine bytes per byte committed (tested
 with policies that would compact at every commit, `CompactionPolicy::new(0.0, 0)`
 included), and an
 automatic compaction that fails does not fail the commit that triggered it.
+The rule counts growth, not dead bytes, and a delete adds only a few bytes to
+the file: deleting most of a database (`delete_prefix("")` after a compaction,
+say) leaves it mostly dead without growing it enough to trigger anything. After
+a large deletion, call `compact()` yourself.
 
 How long a compaction holds writers (`bench --compaction`, release build,
 Windows 11, half of the documents deleted first, documents of about 30 bytes):
