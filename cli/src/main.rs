@@ -43,6 +43,11 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Parsed, String> {
         script: None,
         verify: false,
     };
+    // A second `--file` would have replaced the first without a word, and a
+    // script meant for one database would run on another.
+    let mut file_given = false;
+    let twice =
+        |flag: &str| format!("the argument '{flag}' cannot be used more than once\n\n{USAGE}");
     while let Some(arg) = args.next() {
         // A value may be any OS string (a path need not be UTF-8); a flag, and
         // a value written into the same argument, have to be UTF-8.
@@ -76,8 +81,18 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Parsed, String> {
             None => Ok(()),
         };
         match name {
-            "-f" | "--file" => cli.file = value("--file <FILE>")?,
-            "-s" | "--script" => cli.script = Some(value("--script <SCRIPT>")?),
+            "-f" | "--file" => {
+                if std::mem::replace(&mut file_given, true) {
+                    return Err(twice("--file <FILE>"));
+                }
+                cli.file = value("--file <FILE>")?;
+            }
+            "-s" | "--script" => {
+                if cli.script.is_some() {
+                    return Err(twice("--script <SCRIPT>"));
+                }
+                cli.script = Some(value("--script <SCRIPT>")?);
+            }
             "--verify" => {
                 switch("--verify")?;
                 cli.verify = true;
@@ -197,6 +212,12 @@ mod tests {
         };
         assert!(c.verify);
         assert!(run(&["--verify", "-s", "x"]).is_err());
+        let twice = |args: &[&str]| match run(args) {
+            Err(e) => assert!(e.contains("more than once"), "{e}"),
+            Ok(_) => panic!("{args:?} was accepted"),
+        };
+        twice(&["--file", "a.sdb", "-f", "b.sdb"]);
+        twice(&["-s", "x", "--script=y"]);
         assert!(run(&["--file"]).is_err());
         assert!(run(&["--bogus"]).is_err());
         assert!(matches!(run(&["-h"]), Ok(Parsed::Exit(t)) if t.contains("Usage")));
