@@ -65,7 +65,8 @@
 //!   does so without opening the file.
 //! - **Reading without decoding.** [`Database::find_raw`] and [`Scan::raw`] return
 //!   the stored BSON as [`bson::RawDocumentBuf`], checksums verified, which is
-//!   several times faster when only a few fields are read.
+//!   much cheaper when only a few fields are read (one field of each of
+//!   100,000 documents: 20 ms instead of 52 ms in `bench --scans`).
 //!
 //! The [README](https://github.com/Sadykhzadeh/segmentum-db/blob/master/README.md) has the guarantees, the measurements and the
 //! limits in full.

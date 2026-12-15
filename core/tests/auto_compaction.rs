@@ -225,3 +225,52 @@ fn a_policy_of_zeros_still_cannot_thrash() {
     );
     assert_eq!(db.count(), 3000);
 }
+
+#[test]
+fn reopening_does_not_reset_the_growth_rule() {
+    // A program that opens the database, commits a little and exits, over and
+    // over, with a policy that would compact at every commit: the growth since
+    // what a compaction would leave still counts from the file as it is.
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    {
+        let db = Database::open(&path).unwrap();
+        db.set_sync_on_write(false);
+        for i in 0..500 {
+            db.insert(doc! { "_id": format!("k{i:05}"), "pad": "x".repeat(60) })
+                .unwrap();
+        }
+        db.compact().unwrap();
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for i in 0..40 {
+        let db =
+            Database::open_with(&path, Options::new().auto_compaction(policy(0.0, 0))).unwrap();
+        db.set_sync_on_write(false);
+        db.put(doc! { "_id": "counter", "n": i }).unwrap();
+        ids.insert(db.database_id());
+    }
+    // 40 commits of about 40 bytes are far below an eighth of 50 KB.
+    assert_eq!(ids.len(), 1, "compacted {} times", ids.len() - 1);
+}
+
+#[test]
+fn a_file_opened_full_of_dead_bytes_is_still_compacted_at_once() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    {
+        let db = Database::open_with(&path, Options::new().auto_compaction(None)).unwrap();
+        db.set_sync_on_write(false);
+        for v in 0..2000 {
+            db.put(hot(v)).unwrap();
+        }
+    }
+    let db = Database::open_with(&path, Options::new().auto_compaction(policy(0.5, 4096))).unwrap();
+    let id = db.database_id();
+    db.put(hot(2000)).unwrap();
+    assert_ne!(
+        db.database_id(),
+        id,
+        "the first commit should have compacted"
+    );
+}

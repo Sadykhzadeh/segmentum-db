@@ -905,6 +905,13 @@ impl Database {
             id,
             _lock: lock,
         });
+        let state = State::new(index, Arc::clone(&files), len, tail);
+        // The growth rule of automatic compaction counts from what a
+        // compaction would leave of the file as it is now: a file opened full
+        // of dead bytes can still be compacted at once, but one opened right
+        // after a compaction is not copied again for a few commits, process
+        // after process.
+        let compacted_len = estimated_compacted_size(state.index.len(), state.live_bytes);
         Ok(Database {
             path,
             sync_on_write: AtomicBool::new(true),
@@ -913,7 +920,7 @@ impl Database {
                 end: len,
                 allocated: len,
             }),
-            state: RwLock::new(State::new(index, files, len, tail)),
+            state: RwLock::new(state),
             recovery,
             #[cfg(test)]
             hooks: Hooks::default(),
@@ -928,7 +935,7 @@ impl Database {
             closed: AtomicBool::new(false),
             compaction: Mutex::new(options.auto_compaction),
             compaction_running: AtomicBool::new(false),
-            compacted_len: AtomicU64::new(0),
+            compacted_len: AtomicU64::new(compacted_len),
             delete_chunk: AtomicUsize::new(DELETE_CHUNK_OPS),
             feed: Mutex::new(Vec::new()),
             feed_open: AtomicBool::new(false),
