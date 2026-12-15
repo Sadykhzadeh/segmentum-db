@@ -2,16 +2,16 @@
 
 ## Unreleased
 
-The library's changes are additions. In the `segmentum-cli` package's library, `CommandError` has new variants and is now `#[non_exhaustive]`, which breaks a `match` on it that lists every variant. It also has a new module, `text`, with the decoding of scripts and import files.
+The library's changes are additions. In the `segmentum-cli` package's library, `CommandError` has new variants and is now `#[non_exhaustive]`, which breaks a `match` on it that lists every variant. It also has a new module, `text`, with the decoding of scripts and import files, and `repl::run_lines` and `repl::Flow`. `run_script` reads standard input for the path `-` (a file of that name is `./-`), and `run_repl` returns an error for a failure of the line editor other than Ctrl-C and Ctrl-D, where it returned `Ok`. An argument of `select`, `delete`, `count` or `scan` that starts with `"` is read as a JSON string.
 
 ### Library
 
-- `Database::update_with(id, f)` reads a document, lets `f` change it and stores it with no other write in between, so a read-modify-write from several threads loses nothing.
-- `Database::find_raw`, `Database::get_many_raw` and `Scan::raw` read documents as the BSON bytes stored in the file (`bson::RawDocumentBuf`), checksums verified, without decoding them into a `Document`. A scan that reads one field from each document is several times faster this way.
-- Automatic compaction now also waits for the file to grow by an eighth of what the last compaction left. A policy with a tiny `min_dead_bytes` (`CompactionPolicy::new(0.0, 0)`, say) compacted after every commit, copying the whole database each time; now compactions copy at most about nine bytes per byte committed, whatever the policy.
+- `Database::update_with(id, f)` reads a document, lets `f` change it and stores it with no other write in between, so a read-modify-write from several threads loses nothing. It returns `Ok(false)` without calling `f` if there is no such document, and keeps the stored `_id`, first, whatever `f` does to it. `f` runs under the writer mutex: a write, `compact`, `delete_prefix`, `delete_range` or `subscribe` called from it deadlocks.
+- `Database::find_raw`, `Database::get_many_raw` and `Scan::raw` read documents as the BSON bytes stored in the file (`bson::RawDocumentBuf`), checksums verified, without decoding them into a `Document`. A scan that reads one field from each document took 20 ms instead of 52 ms in `bench --scans` (100,000 documents).
+- Automatic compaction now also waits for the file to grow by an eighth of what the last compaction left. A policy with a tiny `min_dead_bytes` (`CompactionPolicy::new(0.0, 0)`, say) compacted after every commit, copying the whole database each time; now compactions copy at most about nine bytes per byte committed, whatever the policy. At open the rule counts from what a compaction would leave of the file, so a program that opens the database, commits a little and exits does not compact it every time, and a file opened full of dead bytes is still compacted at its first commit.
 - Opening a directory fails with `ErrorKind::IsADirectory` before anything is created; on Windows it failed as "access is denied" and left a `.lock` file beside the directory.
 - `Scan` and `RawScan` implement `FusedIterator`, and they and the `Options` builder methods are `#[must_use]`: a scan that is never iterated, or options whose result is dropped, are a warning.
-- `Database`, `Scan` and `RawScan` implement `Debug` (the path and whether writes are stopped; the documents a scan has left), so a struct holding one can derive it.
+- `Database`, `Scan` and `RawScan` implement `Debug` (the path, `sync_on_write` and whether writes are stopped; how many entries a scan has left), so a struct holding one can derive it.
 - An automatic snapshot that fails (a full disk, a read-only directory) is tried again once the log has grown by the threshold once more, not after every commit; each try serialised the whole index.
 - A checkpoint that a compaction overtook (it copied the index of the old file and finished after the swap) no longer records its length in the old file as the snapshot mark of the new one, which could hold automatic snapshots back.
 
