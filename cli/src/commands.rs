@@ -123,10 +123,19 @@ pub fn execute_command(db: &Database, line: &str) -> Result<String, CommandError
 /// does not fit in an `i64` is refused: it would be read as a double and
 /// rounded.
 fn parse_document(text: &str) -> Result<bson::Document, CommandError> {
-    let doc = serde_json::from_str(text).map_err(CommandError::Json)?;
-    match out_of_range_integer(text) {
-        Some(n) => Err(CommandError::Integer(n.to_string())),
-        None => Ok(doc),
+    let doc: bson::Document = serde_json::from_str(text).map_err(CommandError::Json)?;
+    if let Some(n) = out_of_range_integer(text) {
+        return Err(CommandError::Integer(n.to_string()));
+    }
+    // A negative whole number is an Int64 to the deserializer above, and a
+    // positive one an Int32 if it fits; `import` reads both as an Int32, and
+    // so does this, whichever command it is.
+    let read_as_value = serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|json| bson::Bson::try_from(json).ok());
+    match read_as_value {
+        Some(bson::Bson::Document(same)) => Ok(same),
+        _ => Ok(doc),
     }
 }
 
