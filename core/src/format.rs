@@ -59,7 +59,8 @@ const MIN_OP_SIZE: usize = DELETE_OVERHEAD + 1;
 pub const MIN_FRAME_SIZE: usize = FRAME_OVERHEAD + MIN_OP_SIZE;
 
 /// Largest payload (all operations of one frame) in bytes: 64 MiB, room for
-/// four documents of the maximum size.
+/// three documents of the maximum size (a put adds its key and 11 bytes to
+/// the document, so a fourth does not fit).
 pub const MAX_FRAME_PAYLOAD: usize = 64 * 1024 * 1024;
 
 /// Largest number of operations in one frame.
