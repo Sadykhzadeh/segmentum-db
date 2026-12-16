@@ -32,6 +32,7 @@ The library's changes are additions. In the `segmentum-cli` package's library, `
 - A failing script command is reported once, with its line number, where it was printed twice. Output to a pipe whose reader has gone (`segmentum -s dump.sdbl | head`) stops the script with an error instead of a panic.
 - An error reading or writing a file names it: the script, the database that failed to open, the file of `import`, `export`, `backup` or `--verify`, where it said only "No such file or directory". `--verify` names the file for damage it finds too.
 - Scripts and import files may be UTF-8 with a byte order mark (Notepad, PowerShell's `-Encoding utf8`) or UTF-16 with one, which is what Windows PowerShell 5.1's `>` and `Out-File` write by default; both were refused, or failed on their first line.
+- `put`, `insert`, `update` and `import` refuse a whole number outside the `i64` range (`-9223372036854775809`, `123456789012345678901234567890`), as they already did one between `i64::MAX` and `u64::MAX`; it was stored as a rounded double without a word. Write `1.0e30` for a double.
 - In the REPL, Ctrl-C drops the line being typed instead of leaving, and `#` comments in pasted lines are skipped.
 - A date after the year 9999 is shown as the instant it is: `select <id>` prints it in canonical form (`{"$date": {"$numberLong": "..."}}`) and the table as `DateTime(<milliseconds>)`, where both printed 9999-12-31T23:59:59.999999999Z whatever the date was.
 

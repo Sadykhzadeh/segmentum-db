@@ -18,6 +18,9 @@ pub enum CommandError {
     /// The document is not valid JSON for a document; the parser says why and
     /// where.
     Json(serde_json::Error),
+    /// A whole number in the JSON does not fit in a 64-bit signed integer, and
+    /// would have been stored as a rounded double.
+    Integer(String),
     /// The database refused the command.
     Db(DbError),
     /// An import failed after `imported` documents had been committed: a
@@ -44,6 +47,10 @@ impl std::fmt::Display for CommandError {
             }
             CommandError::Usage(usage) => write!(f, "Usage: {usage}"),
             CommandError::Json(e) => write!(f, "Invalid document: {e}"),
+            CommandError::Integer(n) => write!(
+                f,
+                "Invalid document: the integer {n} does not fit in a 64-bit signed integer"
+            ),
             CommandError::Db(e) => e.fmt(f),
             CommandError::ImportStopped { imported, error } => write!(
                 f,
@@ -112,12 +119,58 @@ pub fn execute_command(db: &Database, line: &str) -> Result<String, CommandError
     }
 }
 
+/// The document that `text` is, or why it is not one. A whole number that
+/// does not fit in an `i64` is refused: it would be read as a double and
+/// rounded.
+fn parse_document(text: &str) -> Result<bson::Document, CommandError> {
+    let doc = serde_json::from_str(text).map_err(CommandError::Json)?;
+    match out_of_range_integer(text) {
+        Some(n) => Err(CommandError::Integer(n.to_string())),
+        None => Ok(doc),
+    }
+}
+
+/// The first whole number in the JSON `text`, outside its strings, that an
+/// `i64` cannot hold. Numbers with a fraction or an exponent are doubles by
+/// their form and are not looked at.
+fn out_of_range_integer(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                while i < bytes.len()
+                    && matches!(bytes[i], b'-' | b'+' | b'.' | b'0'..=b'9' | b'e' | b'E')
+                {
+                    i += 1;
+                }
+                let number = &text[start..i];
+                if number.bytes().all(|b| b == b'-' || b.is_ascii_digit())
+                    && number.parse::<i64>().is_err()
+                {
+                    return Some(number);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 fn handle_insert(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
         return Err(CommandError::Usage("insert <JSON>"));
     }
 
-    let bson_doc: bson::Document = serde_json::from_str(args).map_err(CommandError::Json)?;
+    let bson_doc = parse_document(args)?;
     let id = db.insert(bson_doc)?;
     Ok(format!("Inserted with id: {}", id))
 }
@@ -127,7 +180,7 @@ fn handle_put(db: &Database, args: &str) -> Result<String, CommandError> {
         return Err(CommandError::Usage("put <JSON>"));
     }
 
-    let bson_doc: bson::Document = serde_json::from_str(args).map_err(CommandError::Json)?;
+    let bson_doc = parse_document(args)?;
     let id = db.put(bson_doc)?;
     Ok(format!("Stored with id: {}", id))
 }
@@ -175,7 +228,7 @@ fn split_id_and_document(args: &str) -> Result<(String, bson::Document), Command
     if json.is_empty() {
         return Err(CommandError::Usage("update <id> <JSON>"));
     }
-    let doc = serde_json::from_str(json).map_err(CommandError::Json)?;
+    let doc = parse_document(json)?;
     Ok((id, doc))
 }
 
@@ -410,9 +463,9 @@ fn parse_line(line: &str, number: usize) -> Result<bson::Document, CommandError>
         reason,
     };
     let json: serde_json::Value = serde_json::from_str(line).map_err(|e| fail(e.to_string()))?;
-    // `Bson::try_from` would store an integer above `i64::MAX` as a double,
+    // `Bson::try_from` would store an integer outside `i64` as a double,
     // rounded; `put` refuses it, and so does import.
-    if let Some(n) = unsigned_only(&json) {
+    if let Some(n) = out_of_range_integer(line) {
         return Err(fail(format!(
             "the integer {n} does not fit in a 64-bit signed integer"
         )));
@@ -423,17 +476,6 @@ fn parse_line(line: &str, number: usize) -> Result<bson::Document, CommandError>
             "a JSON object was expected, found {:?}",
             other.element_type()
         ))),
-    }
-}
-
-/// An integer in `value` that only an unsigned 64-bit type holds.
-fn unsigned_only(value: &serde_json::Value) -> Option<u64> {
-    use serde_json::Value;
-    match value {
-        Value::Number(n) if !n.is_i64() => n.as_u64(),
-        Value::Array(items) => items.iter().find_map(unsigned_only),
-        Value::Object(fields) => fields.values().find_map(unsigned_only),
-        _ => None,
     }
 }
 
