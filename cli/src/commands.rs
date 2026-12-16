@@ -18,6 +18,9 @@ pub enum CommandError {
     /// The document is not valid JSON for a document; the parser says why and
     /// where.
     Json(serde_json::Error),
+    /// An id or a prefix written in quotes is not a JSON string; the parser
+    /// says why and where.
+    Quoted(serde_json::Error),
     /// A whole number in the JSON does not fit in a 64-bit signed integer, and
     /// would have been stored as a rounded double.
     Integer(String),
@@ -47,6 +50,7 @@ impl std::fmt::Display for CommandError {
             }
             CommandError::Usage(usage) => write!(f, "Usage: {usage}"),
             CommandError::Json(e) => write!(f, "Invalid document: {e}"),
+            CommandError::Quoted(e) => write!(f, "Invalid quoted argument: {e}"),
             CommandError::Integer(n) => write!(
                 f,
                 "Invalid document: the integer {n} does not fit in a 64-bit signed integer"
@@ -227,7 +231,7 @@ fn split_id_and_document(args: &str) -> Result<(String, bson::Document), Command
     let args = args.trim();
     let (id, json) = if args.starts_with('"') {
         let mut strings = serde_json::Deserializer::from_str(args).into_iter::<String>();
-        let id = strings.next().ok_or(usage)?.map_err(CommandError::Json)?;
+        let id = strings.next().ok_or(usage)?.map_err(CommandError::Quoted)?;
         (id, &args[strings.byte_offset()..])
     } else {
         let (id, json) = args.split_once(char::is_whitespace).ok_or(usage)?;
@@ -247,7 +251,7 @@ fn split_id_and_document(args: &str) -> Result<(String, bson::Document), Command
 fn unquote_id(arg: &str) -> Result<std::borrow::Cow<'_, str>, CommandError> {
     if arg.starts_with('"') {
         Ok(serde_json::from_str::<String>(arg)
-            .map_err(CommandError::Json)?
+            .map_err(CommandError::Quoted)?
             .into())
     } else {
         Ok(arg.into())
@@ -582,7 +586,7 @@ fn handle_scan(db: &Database, args: &str) -> Result<String, CommandError> {
     let (prefix, show_all) = if args.starts_with('"') {
         // A quoted prefix keeps the spaces at its ends, or is `*` itself.
         let mut strings = serde_json::Deserializer::from_str(args).into_iter::<String>();
-        let prefix = strings.next().ok_or(usage)?.map_err(CommandError::Json)?;
+        let prefix = strings.next().ok_or(usage)?.map_err(CommandError::Quoted)?;
         match args[strings.byte_offset()..].trim() {
             "" => (prefix.into(), false),
             "*" => (prefix.into(), true),
@@ -1300,7 +1304,7 @@ mod tests {
         );
         assert!(matches!(
             execute_command(&db, r#"select "unterminated"#),
-            Err(CommandError::Json(_))
+            Err(CommandError::Quoted(_))
         ));
 
         execute_command(&db, r#"delete " padded ""#).unwrap();

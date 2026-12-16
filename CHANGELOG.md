@@ -36,6 +36,7 @@ The library's changes are additions. In the `segmentum-cli` package's library, `
 - `put`, `insert`, `update` and `import` refuse a whole number outside the `i64` range (`-9223372036854775809`, `123456789012345678901234567890`), as they already did one between `i64::MAX` and `u64::MAX`; it was stored as a rounded double without a word. Write `1.0e30` for a double.
 - `put`, `insert` and `update` store a negative whole number that fits in 32 bits (`-5`) as an Int32, as they did a positive one and as `import` does; it was an Int64, so the same document differed in its types by the command that stored it. `{"$numberLong": "-5"}` is still an Int64.
 - The hint at the end of a cut-off `scan` writes a prefix with spaces at an end, or one that starts with a quote, in quotes (`Use 'scan "user " *' to show all`); `scan user  *` as it printed it showed the documents of `user`.
+- A quoted id or prefix that is not closed (`count "abc`) is reported as "Invalid quoted argument", where it said "Invalid document".
 - In the REPL, Ctrl-C drops the line being typed instead of leaving, and `#` comments in pasted lines are skipped.
 - A date after the year 9999 is shown as the instant it is: `select <id>` prints it in canonical form (`{"$date": {"$numberLong": "..."}}`) and the table as `DateTime(<milliseconds>)`, where both printed 9999-12-31T23:59:59.999999999Z whatever the date was.
 
