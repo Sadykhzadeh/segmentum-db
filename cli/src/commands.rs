@@ -209,7 +209,14 @@ fn handle_backup(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
         return Err(CommandError::Usage("backup <path>"));
     }
-    let bytes = db.backup(args)?;
+    // An I/O error names the destination, as in `export` and `import`.
+    let bytes = db.backup(args).map_err(|e| match e {
+        DbError::Io(error) => CommandError::File {
+            path: args.to_string(),
+            error,
+        },
+        e => e.into(),
+    })?;
     Ok(format!("Backed up {} bytes to {}", bytes, args))
 }
 
