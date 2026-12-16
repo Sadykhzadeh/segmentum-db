@@ -612,12 +612,19 @@ fn handle_scan(db: &Database, args: &str) -> Result<String, CommandError> {
 
     let mut output = format!("{}\n\n", render_table(&docs));
     if docs.len() < total {
+        // The prefix as `scan` takes it back: quoted if it has spaces at an end
+        // or starts with a quote.
+        let typed = if prefix.trim() != prefix || prefix.starts_with('"') {
+            serde_json::Value::from(prefix).to_string()
+        } else {
+            prefix.to_string()
+        };
         output.push_str(&format!(
             "Showing {} of {} documents with prefix '{}'. Use 'scan {} *' to show all.\n",
             docs.len(),
             total,
             prefix,
-            prefix
+            typed
         ));
     } else {
         output.push_str(&format!("Documents: {total}"));
