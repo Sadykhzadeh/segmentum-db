@@ -379,3 +379,42 @@ fn a_zeroed_header_in_front_of_data_is_refused_and_the_file_is_left_alone() {
     let err = assert_refused(&bytes);
     assert!(matches!(err, DbError::NotADatabase), "{err}");
 }
+
+/// What `open` would finish, `verify_file` reports as the interrupted creation
+/// it is (a torn tail at offset 0), not as damage that `open` refuses; what
+/// `open` refuses stays corruption.
+#[test]
+fn verify_file_agrees_with_open_about_short_files() {
+    use segmentum::ProblemKind;
+    let good = header_bytes(1, 0, TEST_ID, [0; 4]);
+    let mut accepted: Vec<Vec<u8>> = (0..HEADER_SIZE).map(|len| good[..len].to_vec()).collect();
+    accepted.extend((1..=HEADER_SIZE).map(|len| vec![0u8; len]));
+    let mut refused = vec![b"x".to_vec(), vec![0, 0, 1], vec![1u8; HEADER_SIZE]];
+    refused.push({
+        let mut other = good[..10].to_vec();
+        other[9] ^= 0xFF;
+        other
+    });
+    for (bytes, accepts) in accepted
+        .iter()
+        .map(|b| (b, true))
+        .chain(refused.iter().map(|b| (b, false)))
+    {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db.sdb");
+        fs::write(&path, bytes).unwrap();
+        let report = Database::verify_file(&path).unwrap();
+        let problem = report.problem.as_ref().expect("a problem");
+        let what = format!("{} bytes {:?}", bytes.len(), &bytes[..bytes.len().min(4)]);
+        assert_eq!(problem.offset, 0, "{what}");
+        assert!(!report.is_clean(), "{what}");
+        let expected = if accepts {
+            ProblemKind::TornTail
+        } else {
+            ProblemKind::Corruption
+        };
+        assert_eq!(problem.kind, expected, "{what}: {}", problem.reason);
+        assert_eq!(fs::read(&path).unwrap(), *bytes, "verify changed the file");
+        assert_eq!(Database::open(&path).is_ok(), accepts, "{what}");
+    }
+}

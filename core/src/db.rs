@@ -17,7 +17,7 @@ use crate::fileio::{At, read_exact_at, write_all_at};
 use crate::format::{
     FORMAT_VERSION, FRAME_HEADER_SIZE, FRAME_OVERHEAD, Frame, FrameBuilder, HEADER_SIZE,
     MIN_FRAME_SIZE, OpKind, check_header, check_put_op, declared_frame_len, encode_header,
-    header_id, is_partial_header, new_database_id, put_op_len,
+    header_id, is_interrupted_creation, new_database_id, put_op_len,
 };
 use crate::index::{Index, IndexEntry, document_id};
 use crate::io::{Io, sync_parent_dir};
@@ -248,7 +248,8 @@ pub struct DbInfo {
 pub enum ProblemKind {
     /// Data that did not verify runs to the end of the file and nothing valid
     /// follows it: what an interrupted write leaves behind. `open` would cut
-    /// the file at the reported offset.
+    /// the file at the reported offset (at offset 0, where the file is only
+    /// an unfinished header, it writes the header again).
     TornTail,
     /// A valid frame follows the bad data (or the header is bad): damage to
     /// committed data. `open` refuses such a file.
@@ -3161,7 +3162,7 @@ fn recover(file: &File, path: &Path, options: &Options) -> Result<Recovered> {
         // a header), or on a file system that extends the file before the
         // bytes land (only zeros, no longer than a header): no frame can have
         // been written yet, so nothing is lost by writing the header again.
-        if is_partial_header(short) || short.iter().all(|&b| b == 0) {
+        if is_interrupted_creation(short) {
             log::warn!("Rewriting an incomplete header ({file_len} bytes).");
             return Ok(fresh(write_header(file, path)?));
         }
@@ -3472,9 +3473,23 @@ fn verify_handle(file: &File, file_len: u64, snapshot_path: &Path) -> Result<Ver
         reason,
     };
 
-    if file_len < HEADER_SIZE as u64 {
-        report.problem = Some(header_problem("file is shorter than the header".into()));
-        return Ok(report);
+    if file_len <= HEADER_SIZE as u64 {
+        let mut short = [0u8; HEADER_SIZE];
+        let short = &mut short[..file_len as usize];
+        read_exact_at(file, short, 0)?;
+        // What `open` would write the header for, as it does: no data was lost.
+        if is_interrupted_creation(short) {
+            report.problem = Some(VerifyProblem {
+                offset: 0,
+                kind: ProblemKind::TornTail,
+                reason: "the header was never completely written (an interrupted creation)".into(),
+            });
+            return Ok(report);
+        }
+        if file_len < HEADER_SIZE as u64 {
+            report.problem = Some(header_problem("file is shorter than the header".into()));
+            return Ok(report);
+        }
     }
     let mut header = [0u8; HEADER_SIZE];
     read_exact_at(file, &mut header, 0)?;

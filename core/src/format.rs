@@ -163,6 +163,14 @@ pub fn is_partial_header(bytes: &[u8]) -> bool {
     true
 }
 
+/// True if a file of these bytes (at most a header long) is a creation that
+/// was interrupted before the header was complete: nothing, a prefix of a
+/// header, or only zeros. No frame can have been written, and `open` writes
+/// the header again.
+pub fn is_interrupted_creation(bytes: &[u8]) -> bool {
+    bytes.len() <= HEADER_SIZE && (is_partial_header(bytes) || bytes.iter().all(|&b| b == 0))
+}
+
 fn le_u32(bytes: &[u8]) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }

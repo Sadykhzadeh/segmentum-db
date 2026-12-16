@@ -209,8 +209,9 @@ fn damaged_header_is_reported_at_offset_zero() {
         header_bytes(2, 0, TEST_ID, [0; 4]).to_vec(),
         header_bytes(1, 4, TEST_ID, [0; 4]).to_vec(),
         b"not a database at all, not even close".to_vec(),
-        header_bytes(1, 0, TEST_ID, [0; 4])[..20].to_vec(),
     ];
+    // A header cut short is not here: it is an interrupted creation that `open`
+    // finishes, and `verify_file` says so (see `header.rs`).
     for bytes in cases {
         fs::write(&path, &bytes).unwrap();
         let report = Database::verify_file(&path).unwrap();

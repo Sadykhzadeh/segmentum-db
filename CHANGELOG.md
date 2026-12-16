@@ -12,6 +12,7 @@ The library's changes are additions. In the `segmentum-cli` package's library, `
 - Opening a directory fails with `ErrorKind::IsADirectory` before anything is created; on Windows it failed as "access is denied" and left a `.lock` file beside the directory.
 - `Scan` and `RawScan` implement `FusedIterator`, and they and the `Options` builder methods are `#[must_use]`: a scan that is never iterated, or options whose result is dropped, are a warning.
 - `Database`, `Scan` and `RawScan` implement `Debug` (the path, `sync_on_write` and whether writes are stopped; how many entries a scan has left), so a struct holding one can derive it.
+- `Database::verify_file` reports an empty file, a prefix of a header and a file of up to 32 zero bytes as a torn tail at offset 0, the interrupted creation `open` finishes by writing the header again; it reported damage that `open` refuses. `--verify` says so ("open writes the header again").
 - An automatic snapshot that fails (a full disk, a read-only directory) is tried again once the log has grown by the threshold once more, not after every commit; each try serialised the whole index.
 - A checkpoint that a compaction overtook (it copied the index of the old file and finished after the swap) no longer records its length in the old file as the snapshot mark of the new one, which could hold automatic snapshots back.
 

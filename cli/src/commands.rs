@@ -878,6 +878,10 @@ pub fn verify_path(path: &Path) -> Result<String, CommandError> {
 fn describe_report(report: VerifyReport) -> Result<String, CommandError> {
     if let Some(problem) = report.problem {
         let reason = match problem.kind {
+            // Nothing but an unfinished header: open writes it again.
+            ProblemKind::TornTail if problem.offset == 0 => {
+                format!("{} (open writes the header again)", problem.reason)
+            }
             ProblemKind::TornTail => {
                 format!("torn tail: {} (open cuts the file here)", problem.reason)
             }

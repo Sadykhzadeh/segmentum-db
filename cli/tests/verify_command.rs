@@ -165,3 +165,21 @@ fn verify_cannot_be_combined_with_a_script() {
     ]);
     assert!(!out.status.success());
 }
+
+/// A file that `open` finishes (an interrupted creation) is not described as
+/// damage that `open` refuses.
+#[test]
+fn an_unfinished_header_is_not_said_to_be_refused() {
+    let dir = tempdir().unwrap();
+    for bytes in [vec![], vec![0u8; 20], vec![0u8; 32]] {
+        let path = dir.path().join("short.sdb");
+        fs::write(&path, &bytes).unwrap();
+        let out = verify(&path);
+        assert!(!out.status.success());
+        let err = stderr(&out);
+        assert!(!err.contains("refuses"), "{err}");
+        assert!(!err.contains("cuts"), "{err}");
+        assert!(err.contains("writes the header again"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}
