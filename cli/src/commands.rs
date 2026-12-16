@@ -435,6 +435,39 @@ fn handle_compact(db: &Database) -> Result<String, CommandError> {
     Ok("Compaction successful.".to_string())
 }
 
+/// The last instant, in milliseconds, that an RFC 3339 string names (the end
+/// of the year 9999).
+const LAST_RFC3339_MILLIS: i64 = 253_402_300_799_999;
+
+/// Relaxed extended JSON of a value. A date after the year 9999 is not given
+/// as a string, which could only say 9999-12-31T23:59:59.999999999Z, but in
+/// canonical form, the way a date before 1970 is.
+fn relaxed_json(value: bson::Bson) -> serde_json::Value {
+    use bson::Bson;
+    use serde_json::Value;
+    match value {
+        Bson::DateTime(date) if date.timestamp_millis() > LAST_RFC3339_MILLIS => {
+            Bson::DateTime(date).into_canonical_extjson()
+        }
+        Bson::Document(doc) => Value::Object(
+            doc.into_iter()
+                .map(|(key, value)| (key, relaxed_json(value)))
+                .collect(),
+        ),
+        Bson::Array(items) => Value::Array(items.into_iter().map(relaxed_json).collect()),
+        Bson::JavaScriptCodeWithScope(with_scope) => {
+            let mut fields = serde_json::Map::new();
+            fields.insert("$code".into(), Value::String(with_scope.code));
+            fields.insert(
+                "$scope".into(),
+                relaxed_json(Bson::Document(with_scope.scope)),
+            );
+            Value::Object(fields)
+        }
+        other => other.into_relaxed_extjson(),
+    }
+}
+
 fn handle_select(db: &Database, args: &str) -> Result<String, CommandError> {
     const DEFAULT_LIMIT: usize = 50;
 
@@ -445,7 +478,7 @@ fn handle_select(db: &Database, args: &str) -> Result<String, CommandError> {
     if !args.is_empty() && args != "*" {
         let id = unquote_id(args)?;
         match db.find(&id)? {
-            Some(doc) => return Ok(bson::Bson::Document(doc).into_relaxed_extjson().to_string()),
+            Some(doc) => return Ok(relaxed_json(bson::Bson::Document(doc)).to_string()),
             None => return Err(DbError::NotFound(id.into_owned()).into()),
         }
     }
@@ -620,9 +653,12 @@ fn format_bson_value(value: &bson::Bson) -> String {
                 bin.bytes.len()
             )
         }
+        // Past the year 9999 the conversion saturates at its last instant.
         bson::Bson::DateTime(date) => match date.try_to_rfc3339_string() {
-            Ok(text) => format!("ISODate(\"{text}\")"),
-            Err(_) => format!("DateTime({})", date.timestamp_millis()),
+            Ok(text) if date.timestamp_millis() <= LAST_RFC3339_MILLIS => {
+                format!("ISODate(\"{text}\")")
+            }
+            _ => format!("DateTime({})", date.timestamp_millis()),
         },
         bson::Bson::Decimal128(d) => format!("NumberDecimal(\"{d}\")"),
         bson::Bson::Timestamp(t) => format!("Timestamp({}, {})", t.time, t.increment),

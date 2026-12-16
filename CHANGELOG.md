@@ -33,6 +33,7 @@ The library's changes are additions. In the `segmentum-cli` package's library, `
 - An error reading or writing a file names it: the script, the database that failed to open, the file of `import`, `export` or `--verify`, where it said only "No such file or directory". `--verify` names the file for damage it finds too.
 - Scripts and import files may be UTF-8 with a byte order mark (Notepad, PowerShell's `-Encoding utf8`) or UTF-16 with one, which is what Windows PowerShell 5.1's `>` and `Out-File` write by default; both were refused, or failed on their first line.
 - In the REPL, Ctrl-C drops the line being typed instead of leaving, and `#` comments in pasted lines are skipped.
+- A date after the year 9999 is shown as the instant it is: `select <id>` prints it in canonical form (`{"$date": {"$numberLong": "..."}}`) and the table as `DateTime(<milliseconds>)`, where both printed 9999-12-31T23:59:59.999999999Z whatever the date was.
 
 ## 0.2.0 (2026-12-15)
 
