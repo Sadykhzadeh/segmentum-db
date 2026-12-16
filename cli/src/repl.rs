@@ -53,7 +53,12 @@ pub fn run_script(db: &Database, path: &PathBuf) -> Result<(), Box<dyn Error>> {
 /// Ctrl-D (or `exit`) leaves.
 pub fn run_repl(db: &Database) -> Result<(), Box<dyn Error>> {
     let mut rl = rustyline::DefaultEditor::new()?;
-    println!("Segmentum DB REPL. Type 'exit' or press Ctrl-D to quit.");
+    // Not `println!`, which panics when the reader of a pipe has gone; the
+    // first response then ends the session, as `run_lines` does.
+    let _ = writeln!(
+        std::io::stdout(),
+        "Segmentum DB REPL. Type 'exit' or press Ctrl-D to quit."
+    );
 
     loop {
         match rl.readline(">> ") {

@@ -317,3 +317,28 @@ fn a_closed_output_stops_the_script_without_a_panic() {
     assert!(!err.contains("panicked"), "{err}");
     assert!(err.contains("Script execution stopped at line"), "{err}");
 }
+
+/// The same for the prompt: with the reader of standard output gone, the
+/// banner does not panic, and the session ends as it does at the end of input.
+#[test]
+fn a_closed_output_does_not_panic_the_repl() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let dir = tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_segmentum"))
+        .arg("--file")
+        .arg(dir.path().join("db.sdb"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let mut stdin = child.stdin.take().unwrap();
+    let _ = stdin.write_all(b"count\ncount\n");
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("panicked"), "{err}");
+    assert_eq!(out.status.code(), Some(0), "{err}");
+}
