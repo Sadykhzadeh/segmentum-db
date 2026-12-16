@@ -275,15 +275,16 @@ fn handle_backup(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
         return Err(CommandError::Usage("backup <path>"));
     }
+    let path = unquote_id(args)?;
     // An I/O error names the destination, as in `export` and `import`.
-    let bytes = db.backup(args).map_err(|e| match e {
+    let bytes = db.backup(&*path).map_err(|e| match e {
         DbError::Io(error) => CommandError::File {
-            path: args.to_string(),
+            path: path.to_string(),
             error,
         },
         e => e.into(),
     })?;
-    Ok(format!("Backed up {} bytes to {}", bytes, args))
+    Ok(format!("Backed up {} bytes to {}", bytes, path))
 }
 
 /// `export <path>`: every document, in key order, one per line as canonical
@@ -295,16 +296,17 @@ fn handle_export(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
         return Err(CommandError::Usage("export <path>"));
     }
+    let path = &*unquote_id(args)?;
     let io = |error: std::io::Error| CommandError::File {
-        path: args.to_string(),
+        path: path.to_string(),
         error,
     };
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(args)
+        .open(path)
         .map_err(|e| match e.kind() {
-            std::io::ErrorKind::AlreadyExists => CommandError::Exists(args.to_string()),
+            std::io::ErrorKind::AlreadyExists => CommandError::Exists(path.to_string()),
             _ => io(e),
         })?;
     let written = (|| -> Result<usize, CommandError> {
@@ -326,9 +328,9 @@ fn handle_export(db: &Database, args: &str) -> Result<String, CommandError> {
     // The file was created by this call: a part of an export is not left
     // behind to be taken for one, or to make the next try fail as existing.
     let count = written.inspect_err(|_| {
-        let _ = std::fs::remove_file(args);
+        let _ = std::fs::remove_file(path);
     })?;
-    Ok(format!("Exported {} to {args}", documents(count)))
+    Ok(format!("Exported {} to {path}", documents(count)))
 }
 
 /// Documents an import commits together, at most; a batch is also kept under
@@ -345,8 +347,9 @@ fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
         return Err(CommandError::Usage("import <path>"));
     }
+    let path = &*unquote_id(args)?;
     let io = |error: std::io::Error| CommandError::File {
-        path: args.to_string(),
+        path: path.to_string(),
         error,
     };
     // The lines of the file, CRLF or LF, without the byte order mark that a
@@ -355,7 +358,7 @@ fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
     // `Out-File`) is decoded whole first.
     type Lines = Box<dyn Iterator<Item = std::io::Result<String>>>;
     let read = || -> Result<Lines, CommandError> {
-        let mut file = std::io::BufReader::new(std::fs::File::open(args).map_err(io)?);
+        let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(io)?);
         let start = file.fill_buf().map_err(io)?;
         if crate::text::is_utf16(start) {
             let mut bytes = Vec::new();
@@ -430,7 +433,7 @@ fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
         db.commit(batch).map_err(|e| stopped(count, e.into()))?;
         count += n;
     }
-    Ok(format!("Imported {} from {args}", documents(count)))
+    Ok(format!("Imported {} from {path}", documents(count)))
 }
 
 /// Checks a document of an import file as a commit would, and returns the
@@ -968,6 +971,8 @@ fn handle_help() -> Result<String, CommandError> {
 
   export <path>          Write every document to a new file <path>, one per line
                          as extended JSON that keeps every BSON type
+                         (a path with a leading quote is a JSON string, as an
+                         id is: export "my file.jsonl"; so for import, backup)
 
   import <path>          Store the documents of a file written by export (or any
                          file of one JSON document per line); an _id replaces

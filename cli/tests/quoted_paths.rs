@@ -1,0 +1,48 @@
+//! `export`, `import` and `backup` take a path in quotes, as ids are.
+
+use segmentum::Database;
+use segmentum_cli::commands::execute_command;
+use tempfile::tempdir;
+
+#[test]
+fn a_quoted_path_is_the_path_without_its_quotes() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("a.sdb")).unwrap();
+    execute_command(&db, r#"put {"_id": "x", "n": 1}"#).unwrap();
+    let at = |name: &str| {
+        dir.path()
+            .join(name)
+            .to_str()
+            .unwrap()
+            .replace('\\', "\\\\")
+    };
+
+    let out = execute_command(&db, &format!(r#"export "{}""#, at("my file.jsonl"))).unwrap();
+    assert!(out.starts_with("Exported 1 document"), "{out}");
+    assert!(dir.path().join("my file.jsonl").exists());
+    assert!(!dir.path().join("\"my file.jsonl\"").exists());
+
+    let other = Database::open(dir.path().join("b.sdb")).unwrap();
+    let out = execute_command(&other, &format!(r#"import "{}""#, at("my file.jsonl"))).unwrap();
+    assert!(out.starts_with("Imported 1 document"), "{out}");
+    assert_eq!(other.count(), 1);
+
+    execute_command(&db, &format!(r#"backup "{}""#, at("my copy.sdb"))).unwrap();
+    assert!(
+        Database::verify_file(dir.path().join("my copy.sdb"))
+            .unwrap()
+            .is_clean()
+    );
+
+    // A path that does not start with a quote is the rest of the line, as before.
+    let plain = dir.path().join("plain file.jsonl");
+    execute_command(&db, &format!("export {}", plain.display())).unwrap();
+    assert!(plain.exists());
+
+    // A quote that is not closed is a quoting mistake, and nothing is created.
+    let message = execute_command(&db, r#"export "unclosed.jsonl"#)
+        .unwrap_err()
+        .to_string();
+    assert!(message.starts_with("Invalid quoted"), "{message}");
+    assert!(!std::path::Path::new("unclosed.jsonl").exists());
+}
