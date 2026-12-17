@@ -1,12 +1,12 @@
 use segmentum::{
-    Database, DbError, MAX_BATCH_BYTES, MAX_DOCUMENT_SIZE, MAX_ID_LENGTH, ProblemKind,
+    Database, DbError, IndexSpec, MAX_BATCH_BYTES, MAX_DOCUMENT_SIZE, MAX_ID_LENGTH, ProblemKind,
     VerifyReport, WriteBatch,
 };
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use tabled::{Table, Tabled, settings::Style};
 
-use crate::filter::{Query, SortKey, split_clauses};
+use crate::filter::{Query, SortKey, same_value, split_clauses};
 
 /// Why a command line was not carried out. New kinds of failure may be added
 /// in a minor release.
@@ -47,6 +47,8 @@ pub enum CommandError {
     File { path: String, error: std::io::Error },
     /// The `where` or `limit` clause of a command is not valid; this is why.
     Condition(String),
+    /// An index could not be created; this is why, in words.
+    Index(String),
 }
 
 /// What an error says, with control characters in it (an id, a path, a word of
@@ -96,6 +98,7 @@ impl std::fmt::Display for Plain<'_> {
             ),
             CommandError::File { path, error } => write!(f, "{path}: {error}"),
             CommandError::Condition(reason) => write!(f, "Invalid condition: {reason}"),
+            CommandError::Index(reason) => f.write_str(reason),
         }
     }
 }
@@ -124,10 +127,13 @@ pub fn execute_command(db: &Database, line: &str) -> Result<String, CommandError
 
     // A command that writes is refused before its arguments are read.
     if db.is_read_only()
-        && matches!(
+        && (matches!(
             cmd.as_str(),
             "insert" | "put" | "update" | "delete" | "compact" | "checkpoint" | "import"
-        )
+        ) || (cmd == "index"
+            && rest.split_whitespace().next().is_some_and(|sub| {
+                sub.eq_ignore_ascii_case("create") || sub.eq_ignore_ascii_case("drop")
+            })))
     {
         return Err(DbError::ReadOnly.into());
     }
@@ -149,6 +155,11 @@ pub fn execute_command(db: &Database, line: &str) -> Result<String, CommandError
         "backup" => handle_backup(db, rest),
         "export" => handle_export(db, rest),
         "import" => handle_import(db, rest),
+        "index" => handle_index(db, rest),
+        "indexes" => {
+            no_arguments(rest, "indexes")?;
+            handle_indexes(db)
+        }
         "select" => handle_select(db, rest),
         "scan" => handle_scan(db, rest),
         "count" => handle_count(db, rest),
@@ -163,6 +174,113 @@ pub fn execute_command(db: &Database, line: &str) -> Result<String, CommandError
         "help" => handle_help(),
         _ => Err(CommandError::Unknown(cmd.clone())),
     }
+}
+
+/// `index create <name> on <field> [unique]` and `index drop <name>`.
+fn handle_index(db: &Database, args: &str) -> Result<String, CommandError> {
+    const USAGE: &str = "index create <name> on <field> [unique] | index drop <name>";
+    let words: Vec<&str> = args.split_whitespace().collect();
+    match words.as_slice() {
+        [sub, name, on, field, rest @ ..]
+            if sub.eq_ignore_ascii_case("create")
+                && on.eq_ignore_ascii_case("on")
+                && (rest.is_empty()
+                    || (rest.len() == 1 && rest[0].eq_ignore_ascii_case("unique"))) =>
+        {
+            let mut spec = IndexSpec::field(*field);
+            let unique = !rest.is_empty();
+            if unique {
+                spec = spec.unique();
+            }
+            match db.create_index(name, spec) {
+                Ok(()) => {}
+                Err(DbError::UniqueViolation { index, id }) => {
+                    return Err(CommandError::Index(unique_clash(db, &index, field, &id)));
+                }
+                Err(e) => return Err(e.into()),
+            }
+            let entries = db
+                .indexes()
+                .into_iter()
+                .find(|i| i.name == *name)
+                .map_or(0, |i| i.entries);
+            Ok(format!(
+                "Index '{}' created on {}{}: {} in it",
+                one_line(name),
+                one_line(field),
+                if unique { " (unique)" } else { "" },
+                documents(entries)
+            ))
+        }
+        [sub, name] if sub.eq_ignore_ascii_case("drop") => {
+            if db.drop_index(name)? {
+                Ok(format!("Index '{}' dropped", one_line(name)))
+            } else {
+                Err(DbError::NoSuchIndex(name.to_string()).into())
+            }
+        }
+        _ => Err(CommandError::Usage(USAGE)),
+    }
+}
+
+/// The message for a unique index that cannot be built because two documents
+/// have the same value: the library names one of them, and the other is found
+/// by reading the documents.
+fn unique_clash(db: &Database, index: &str, field: &str, first: &str) -> String {
+    let path: Vec<String> = field.split('.').map(str::to_string).collect();
+    let second = db.find_raw(first).ok().flatten().and_then(|doc| {
+        db.scan_prefix("")
+            .raw()
+            .filter_map(Result::ok)
+            .find(|(id, other)| id != first && same_value(&path, &doc, other))
+            .map(|(id, _)| id)
+    });
+    match second {
+        Some(second) => format!(
+            "the unique index '{}' cannot be created: documents '{}' and '{}' have the same value in '{}'",
+            one_line(index),
+            one_line(first),
+            one_line(&second),
+            one_line(field)
+        ),
+        None => format!(
+            "the unique index '{}' cannot be created: document '{}' shares its value in '{}' with another",
+            one_line(index),
+            one_line(first),
+            one_line(field)
+        ),
+    }
+}
+
+/// `indexes`: the secondary indexes, as a table.
+fn handle_indexes(db: &Database) -> Result<String, CommandError> {
+    #[derive(Tabled)]
+    struct Row {
+        name: String,
+        field: String,
+        unique: &'static str,
+        entries: usize,
+    }
+    let rows: Vec<Row> = db
+        .indexes()
+        .into_iter()
+        .map(|i| Row {
+            name: one_line(&i.name),
+            field: one_line(i.spec.path()),
+            unique: if i.spec.is_unique() { "yes" } else { "no" },
+            entries: i.entries,
+        })
+        .collect();
+    if rows.is_empty() {
+        return Ok("No indexes. Create one with: index create <name> on <field> [unique]".into());
+    }
+    let count = rows.len();
+    let mut table = Table::new(rows);
+    table.with(Style::rounded());
+    Ok(format!(
+        "{table}\n\n{count} {}",
+        if count == 1 { "index" } else { "indexes" }
+    ))
 }
 
 /// A command that takes no argument is not carried out with one: `verify
@@ -1345,6 +1463,14 @@ fn handle_help() -> Result<String, CommandError> {
   documents that are shown are decoded, so the time grows with the size of the range
   and a limit without order by ends the walk early. Write an id or a prefix that
   contains the words where, limit, fields or order by in quotes
+
+  index create <name> on <field> [unique]
+                         Keep the documents ordered by a field (a dotted path), so that
+                         where and order by can use it; unique refuses two documents with
+                         the same value. index drop <name> removes it; it never changes
+                         a document. Example: index create by_age on age
+
+  indexes                Show the indexes: name, field, unique, how many documents
 
   info                   Show database statistics and fragmentation
                          Displays live documents, file size, and compaction recommendations
