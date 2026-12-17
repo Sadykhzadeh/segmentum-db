@@ -119,6 +119,26 @@ pub enum DbError {
         /// The limit.
         max: usize,
     },
+    /// A write would give two documents the same value in a unique secondary
+    /// index, or an index being created finds a value twice. Nothing was
+    /// written or created.
+    UniqueViolation {
+        /// The name of the index.
+        index: String,
+        /// The id of a document that already has the value.
+        id: String,
+    },
+    /// A secondary index with this name exists already.
+    IndexExists(String),
+    /// There is no secondary index with this name.
+    NoSuchIndex(String),
+    /// The name or the field path of a secondary index is not acceptable.
+    InvalidIndex {
+        /// The name of the index.
+        name: String,
+        /// What is wrong.
+        reason: String,
+    },
 }
 
 impl fmt::Display for DbError {
@@ -175,6 +195,15 @@ impl fmt::Display for DbError {
             ),
             DbError::BatchTooManyOperations { max } => {
                 write!(f, "Batch has too many operations, the maximum is {max}")
+            }
+            DbError::UniqueViolation { index, id } => write!(
+                f,
+                "The unique index '{index}' already has this value, in document '{id}'"
+            ),
+            DbError::IndexExists(name) => write!(f, "Index '{name}' already exists"),
+            DbError::NoSuchIndex(name) => write!(f, "Index '{name}' does not exist"),
+            DbError::InvalidIndex { name, reason } => {
+                write!(f, "Index '{name}' is not valid: {reason}")
             }
         }
     }

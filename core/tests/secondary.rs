@@ -1,0 +1,426 @@
+//! Secondary indexes: the cases a model test would reach only by luck.
+
+use std::fs;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+use bson::{Bson, Document, doc};
+use segmentum::{Database, DbError, IndexSpec, Result, WriteBatch};
+use tempfile::tempdir;
+
+fn open() -> (tempfile::TempDir, Database) {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("secondary.sdb")).unwrap();
+    (dir, db)
+}
+
+fn ids(scan: segmentum::Scan) -> Vec<String> {
+    scan.map(|item| item.unwrap().0).collect()
+}
+
+#[test]
+fn a_failed_unique_write_leaves_the_file_and_the_index_as_they_were() {
+    let (dir, db) = open();
+    let path = dir.path().join("secondary.sdb");
+    db.create_index("by_email", IndexSpec::field("email").unique())
+        .unwrap();
+    db.insert(doc! { "_id": "a", "email": "a@x" }).unwrap();
+    db.insert(doc! { "_id": "b", "email": "b@x" }).unwrap();
+    let len = fs::metadata(&path).unwrap().len();
+
+    let error = db.insert(doc! { "_id": "c", "email": "a@x" }).unwrap_err();
+    assert!(
+        matches!(&error, DbError::UniqueViolation { index, id } if index == "by_email" && id == "a"),
+        "{error:?}"
+    );
+    let error = db.put(doc! { "_id": "b", "email": "a@x" }).unwrap_err();
+    assert!(
+        matches!(error, DbError::UniqueViolation { .. }),
+        "{error:?}"
+    );
+    let error = db
+        .update_with("b", |doc| {
+            doc.insert("email", "a@x");
+        })
+        .unwrap_err();
+    assert!(
+        matches!(error, DbError::UniqueViolation { .. }),
+        "{error:?}"
+    );
+
+    // One bad operation takes the whole batch with it, the good ones too.
+    let mut batch = WriteBatch::new();
+    batch.insert(doc! { "_id": "d", "email": "d@x" }).unwrap();
+    batch.insert(doc! { "_id": "e", "email": "a@x" }).unwrap();
+    let error = db.commit(batch).unwrap_err();
+    assert!(
+        matches!(&error, DbError::BatchOperation { index: 1, source, .. }
+            if matches!(**source, DbError::UniqueViolation { .. })),
+        "{error:?}"
+    );
+
+    assert_eq!(
+        fs::metadata(&path).unwrap().len(),
+        len,
+        "bytes were appended"
+    );
+    assert!(!db.contains("c") && !db.contains("d") && !db.contains("e"));
+    assert_eq!(
+        db.find("b").unwrap().unwrap().get_str("email").unwrap(),
+        "b@x"
+    );
+    assert_eq!(ids(db.find_by("by_email", &"a@x".into()).unwrap()), ["a"]);
+    assert_eq!(db.indexes()[0].entries, 2);
+}
+
+#[test]
+fn operations_of_one_batch_see_each_other_for_uniqueness() {
+    let (_dir, db) = open();
+    db.create_index("by_n", IndexSpec::field("n").unique())
+        .unwrap();
+    db.insert(doc! { "_id": "a", "n": 1 }).unwrap();
+
+    // The value is free again once the document that had it is deleted.
+    let mut batch = WriteBatch::new();
+    batch.delete("a");
+    batch.insert(doc! { "_id": "b", "n": 1 }).unwrap();
+    db.commit(batch).unwrap();
+    assert_eq!(ids(db.find_by("by_n", &Bson::Int32(1)).unwrap()), ["b"]);
+
+    // Two inserts of one value in a batch clash with each other.
+    let mut batch = WriteBatch::new();
+    batch.insert(doc! { "_id": "c", "n": 2 }).unwrap();
+    batch.insert(doc! { "_id": "d", "n": 2 }).unwrap();
+    assert!(db.commit(batch).is_err());
+
+    // Giving a document a value and then another leaves the first one free.
+    let mut batch = WriteBatch::new();
+    batch.put(doc! { "_id": "c", "n": 2 }).unwrap();
+    batch.put(doc! { "_id": "c", "n": 3 }).unwrap();
+    batch.insert(doc! { "_id": "d", "n": 2 }).unwrap();
+    db.commit(batch).unwrap();
+    assert_eq!(ids(db.find_by("by_n", &Bson::Int32(2)).unwrap()), ["d"]);
+    assert_eq!(ids(db.find_by("by_n", &Bson::Int32(3)).unwrap()), ["c"]);
+
+    // Operations are checked one after the other, so a swap needs a free value
+    // in between: the first update meets the value the other one still has.
+    let mut batch = WriteBatch::new();
+    batch.update(doc! { "_id": "c", "n": 2 });
+    batch.update(doc! { "_id": "d", "n": 3 });
+    assert!(db.commit(batch).is_err());
+}
+
+#[test]
+fn creating_a_unique_index_over_duplicates_fails_and_creates_nothing() {
+    let (_dir, db) = open();
+    db.insert(doc! { "_id": "a", "v": 1 }).unwrap();
+    db.insert(doc! { "_id": "b", "v": 1.0 }).unwrap();
+    let error = db
+        .create_index("by_v", IndexSpec::field("v").unique())
+        .unwrap_err();
+    assert!(
+        matches!(error, DbError::UniqueViolation { .. }),
+        "{error:?}"
+    );
+    assert!(db.indexes().is_empty());
+    // The same field without the constraint is fine.
+    db.create_index("by_v", IndexSpec::field("v")).unwrap();
+    assert_eq!(
+        ids(db.find_by("by_v", &Bson::Int64(1)).unwrap()),
+        ["a", "b"]
+    );
+}
+
+#[test]
+fn numbers_compare_by_value_whatever_their_type() {
+    let (_dir, db) = open();
+    db.create_index("by_n", IndexSpec::field("n")).unwrap();
+    db.insert(doc! { "_id": "int32", "n": 5i32 }).unwrap();
+    db.insert(doc! { "_id": "int64", "n": 5i64 }).unwrap();
+    db.insert(doc! { "_id": "double", "n": 5.0f64 }).unwrap();
+    db.insert(doc! { "_id": "half", "n": 5.5f64 }).unwrap();
+    db.insert(doc! { "_id": "big", "n": (1i64 << 53) + 1 })
+        .unwrap();
+    db.insert(doc! { "_id": "big_double", "n": (1i64 << 53) as f64 })
+        .unwrap();
+    db.insert(doc! { "_id": "nan", "n": f64::NAN }).unwrap();
+    db.insert(doc! { "_id": "minus_zero", "n": -0.0f64 })
+        .unwrap();
+    db.insert(doc! { "_id": "zero", "n": 0 }).unwrap();
+
+    assert_eq!(
+        ids(db.find_by("by_n", &Bson::Double(5.0)).unwrap()),
+        ["double", "int32", "int64"]
+    );
+    assert_eq!(
+        ids(db.find_by("by_n", &Bson::Int32(0)).unwrap()),
+        ["minus_zero", "zero"]
+    );
+    // A 64-bit integer that a double cannot hold is not rounded onto it.
+    assert_eq!(
+        ids(db.find_by("by_n", &Bson::Int64((1 << 53) + 1)).unwrap()),
+        ["big"]
+    );
+    assert_eq!(
+        ids(db.scan_index("by_n", Bson::Int32(5)..).unwrap()),
+        ["double", "int32", "int64", "half", "big_double", "big"]
+    );
+    // NaN sorts before every other number.
+    assert_eq!(ids(db.scan_index("by_n", ..).unwrap())[0], "nan",);
+}
+
+#[test]
+fn values_of_different_types_have_one_order() {
+    let (_dir, db) = open();
+    db.create_index("by_v", IndexSpec::field("v")).unwrap();
+    let values: Vec<(&str, Bson)> = vec![
+        ("a_null", Bson::Null),
+        ("b_number", Bson::Int32(7)),
+        ("c_string", Bson::String("x".into())),
+        ("d_document", Bson::Document(doc! { "a": 1 })),
+        ("e_array", Bson::Array(vec![Bson::Int32(1)])),
+        (
+            "f_oid",
+            Bson::ObjectId(bson::oid::ObjectId::from_bytes([3; 12])),
+        ),
+        ("g_bool", Bson::Boolean(false)),
+        ("h_date", Bson::DateTime(bson::DateTime::from_millis(5))),
+        (
+            "i_stamp",
+            Bson::Timestamp(bson::Timestamp {
+                time: 1,
+                increment: 1,
+            }),
+        ),
+    ];
+    // Stored in the reverse of their order.
+    for (id, value) in values.iter().rev() {
+        db.insert(doc! { "_id": *id, "v": value.clone() }).unwrap();
+    }
+    let in_order: Vec<&str> = values.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids(db.scan_index("by_v", ..).unwrap()), in_order);
+}
+
+#[test]
+fn a_missing_field_is_not_indexed_and_null_is() {
+    let (_dir, db) = open();
+    db.create_index("by_v", IndexSpec::field("v").unique())
+        .unwrap();
+    // Any number of documents without the field, unique or not.
+    db.insert(doc! { "_id": "none1" }).unwrap();
+    db.insert(doc! { "_id": "none2", "other": 1 }).unwrap();
+    db.insert(doc! { "_id": "null1", "v": Bson::Null }).unwrap();
+    assert_eq!(db.indexes()[0].entries, 1);
+    assert_eq!(ids(db.find_by("by_v", &Bson::Null).unwrap()), ["null1"]);
+    // Null is a value like another.
+    assert!(db.insert(doc! { "_id": "null2", "v": Bson::Null }).is_err());
+
+    // Losing the field takes the document out of the index.
+    db.put(doc! { "_id": "null1" }).unwrap();
+    assert!(ids(db.scan_index("by_v", ..).unwrap()).is_empty());
+}
+
+#[test]
+fn a_path_reaches_into_documents_and_stops_at_anything_else() {
+    let (_dir, db) = open();
+    db.create_index("by_city", IndexSpec::field("address.city"))
+        .unwrap();
+    db.insert(doc! { "_id": "a", "address": { "city": "Baku" } })
+        .unwrap();
+    db.insert(doc! { "_id": "b", "address": { "street": "x" } })
+        .unwrap();
+    db.insert(doc! { "_id": "c", "address": "Baku" }).unwrap();
+    db.insert(doc! { "_id": "d", "address": [ { "city": "Baku" } ] })
+        .unwrap();
+    db.insert(doc! { "_id": "e", "address.city": "Baku" })
+        .unwrap();
+    assert_eq!(ids(db.find_by("by_city", &"Baku".into()).unwrap()), ["a"]);
+    assert_eq!(db.indexes()[0].entries, 1);
+}
+
+#[test]
+fn an_array_is_one_value() {
+    let (_dir, db) = open();
+    db.create_index("by_tags", IndexSpec::field("tags"))
+        .unwrap();
+    db.insert(doc! { "_id": "a", "tags": ["x", "y"] }).unwrap();
+    db.insert(doc! { "_id": "b", "tags": ["x"] }).unwrap();
+    db.insert(doc! { "_id": "c", "tags": "x" }).unwrap();
+    let tags = |items: &[&str]| Bson::Array(items.iter().map(|s| Bson::from(*s)).collect());
+    assert_eq!(
+        ids(db.find_by("by_tags", &tags(&["x", "y"])).unwrap()),
+        ["a"]
+    );
+    assert_eq!(ids(db.find_by("by_tags", &tags(&["x"])).unwrap()), ["b"]);
+    // A string does not find the arrays that hold it.
+    assert_eq!(ids(db.find_by("by_tags", &"x".into()).unwrap()), ["c"]);
+    // A shorter array that is a prefix comes first.
+    assert_eq!(
+        ids(db.scan_index("by_tags", tags(&[])..).unwrap()),
+        ["b", "a"]
+    );
+}
+
+#[test]
+fn bounds_that_are_empty_or_backwards_are_an_empty_scan() {
+    let (_dir, db) = open();
+    db.create_index("by_n", IndexSpec::field("n")).unwrap();
+    for n in 0..5 {
+        db.insert(doc! { "_id": format!("d{n}"), "n": n }).unwrap();
+    }
+    let n = |v: i32| Bson::Int32(v);
+    assert!(ids(db.scan_index("by_n", n(3)..n(2)).unwrap()).is_empty());
+    assert!(ids(db.scan_index("by_n", n(3)..n(3)).unwrap()).is_empty());
+    assert_eq!(ids(db.scan_index("by_n", n(3)..=n(3)).unwrap()), ["d3"]);
+    assert!(
+        ids(db
+            .scan_index(
+                "by_n",
+                (
+                    std::ops::Bound::Excluded(n(3)),
+                    std::ops::Bound::Excluded(n(3))
+                )
+            )
+            .unwrap())
+        .is_empty()
+    );
+    assert_eq!(ids(db.scan_index("by_n", ..n(2)).unwrap()), ["d0", "d1"]);
+    assert_eq!(
+        ids(db.scan_index("by_n", Bson::MinKey..=Bson::MaxKey).unwrap()).len(),
+        5
+    );
+}
+
+#[test]
+fn names_and_paths_are_checked() {
+    let (_dir, db) = open();
+    for name in ["", "tab\there", &"n".repeat(129)] {
+        let error = db.create_index(name, IndexSpec::field("a")).unwrap_err();
+        assert!(
+            matches!(error, DbError::InvalidIndex { .. }),
+            "{name:?}: {error:?}"
+        );
+    }
+    for path in ["", ".a", "a.", "a..b"] {
+        let error = db.create_index("p", IndexSpec::field(path)).unwrap_err();
+        assert!(
+            matches!(error, DbError::InvalidIndex { .. }),
+            "{path:?}: {error:?}"
+        );
+    }
+    db.create_index("a", IndexSpec::field("a")).unwrap();
+    assert!(matches!(
+        db.create_index("a", IndexSpec::field("b")),
+        Err(DbError::IndexExists(name)) if name == "a"
+    ));
+    assert!(matches!(
+        db.find_by("nope", &Bson::Null),
+        Err(DbError::NoSuchIndex(name)) if name == "nope"
+    ));
+    assert!(matches!(
+        db.scan_index("nope", ..),
+        Err(DbError::NoSuchIndex(_))
+    ));
+    assert_eq!(db.indexes().len(), 1);
+}
+
+#[test]
+fn a_scan_is_a_snapshot_and_the_index_survives_compaction() {
+    let (_dir, db) = open();
+    db.create_index("by_n", IndexSpec::field("n")).unwrap();
+    for n in 0..50 {
+        db.insert(doc! { "_id": format!("d{n:02}"), "n": n, "pad": "p".repeat(200) })
+            .unwrap();
+    }
+    for n in 0..50 {
+        if n % 2 == 0 {
+            db.delete(&format!("d{n:02}")).unwrap();
+        }
+    }
+    let scan = db.scan_index("by_n", ..).unwrap();
+    db.insert(doc! { "_id": "late", "n": -1 }).unwrap();
+    db.compact().unwrap();
+    db.delete("d01").unwrap();
+    let seen: Vec<String> = scan.map(|item| item.unwrap().0).collect();
+    assert_eq!(seen.len(), 25);
+    assert_eq!(seen[0], "d01");
+
+    let after = ids(db.scan_index("by_n", ..).unwrap());
+    assert_eq!(after.len(), 25);
+    assert_eq!(after[0], "late");
+    assert_eq!(db.indexes()[0].entries, 25);
+}
+
+#[test]
+fn raw_scans_and_the_change_feed_work_with_indexes() -> Result<()> {
+    let (_dir, db) = open();
+    db.create_index("by_n", IndexSpec::field("n"))?;
+    let feed = db.subscribe();
+    db.insert(doc! { "_id": "a", "n": 2 })?;
+    db.insert(doc! { "_id": "b", "n": 1 })?;
+    assert_eq!(feed.try_iter().count(), 2);
+    let raw: Vec<(String, Document)> = db
+        .scan_index("by_n", ..)?
+        .raw()
+        .map(|item| {
+            let (id, raw) = item.unwrap();
+            (id, Document::try_from(raw.as_ref()).unwrap())
+        })
+        .collect();
+    assert_eq!(raw[0].0, "b");
+    assert_eq!(raw[1].1.get_i32("n").unwrap(), 2);
+    Ok(())
+}
+
+#[test]
+fn readers_see_each_commit_in_every_index_at_once() {
+    let (_dir, db) = open();
+    db.create_index("by_a", IndexSpec::field("a")).unwrap();
+    db.create_index("by_b", IndexSpec::field("b")).unwrap();
+    db.set_sync_on_write(false);
+    let db = Arc::new(db);
+    let latest = Arc::new(AtomicI32::new(-1));
+    let barrier = Arc::new(Barrier::new(3));
+    let writer = {
+        let (db, latest, barrier) = (Arc::clone(&db), Arc::clone(&latest), Arc::clone(&barrier));
+        thread::spawn(move || {
+            barrier.wait();
+            for round in 0..400i32 {
+                // Both fields always carry the same number.
+                db.put(doc! { "_id": "x", "a": round, "b": round }).unwrap();
+                latest.store(round, Ordering::SeqCst);
+            }
+        })
+    };
+    let readers: Vec<_> = (0..2)
+        .map(|_| {
+            let (db, latest, barrier) =
+                (Arc::clone(&db), Arc::clone(&latest), Arc::clone(&barrier));
+            thread::spawn(move || {
+                barrier.wait();
+                let mut hits = 0;
+                for _ in 0..2000 {
+                    let value = latest.load(Ordering::SeqCst);
+                    // Whatever an index finds under a value has that value, in
+                    // this index and in the other one: a commit moves the
+                    // document in both under one lock.
+                    for (name, other) in [("by_a", "b"), ("by_b", "a")] {
+                        for item in db.find_by(name, &Bson::Int32(value)).unwrap() {
+                            let (_, doc) = item.unwrap();
+                            assert_eq!(doc.get_i32(other).unwrap(), value);
+                            hits += 1;
+                        }
+                    }
+                }
+                hits
+            })
+        })
+        .collect();
+    writer.join().unwrap();
+    let hits: i32 = readers.into_iter().map(|r| r.join().unwrap()).sum();
+    assert!(hits > 0, "the readers never met the writer");
+    assert_eq!(db.find_by("by_a", &Bson::Int32(399)).unwrap().count(), 1);
+    assert_eq!(db.find_by("by_a", &Bson::Int32(0)).unwrap().count(), 0);
+    assert_eq!(db.indexes()[0].entries, 1);
+}

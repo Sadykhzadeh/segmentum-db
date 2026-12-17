@@ -9,7 +9,7 @@ use std::sync::{
     Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc,
 };
 
-use bson::{Document, RawDocumentBuf};
+use bson::{Bson, Document, RawDocumentBuf};
 
 use crate::batch::{BatchOp, WriteBatch};
 use crate::error::{DbError, Result};
@@ -21,6 +21,7 @@ use crate::format::{
 };
 use crate::index::{Index, IndexEntry, document_id};
 use crate::io::{Io, sync_parent_dir};
+use crate::secondary::{self, IndexInfo, IndexSpec, Keys, Overlay, Secondary};
 use crate::snapshot::{self, Snapshot, Tail};
 use crate::{MAX_DOCUMENT_SIZE, MAX_ID_LENGTH};
 
@@ -323,6 +324,8 @@ struct Change {
     key: String,
     /// Offset from the frame start and document size of a put; `None` for a delete.
     put: Option<(usize, u32)>,
+    /// The key of the document in each secondary index.
+    keys: Keys,
 }
 
 /// Why a batch could not be committed.
@@ -523,6 +526,8 @@ struct State {
     /// The last frame of the committed part of the log (or the header), which
     /// is what a snapshot of this state is tied to.
     tail: Tail,
+    /// The secondary indexes, which a commit changes together with `index`.
+    secondary: Secondary,
 }
 
 impl State {
@@ -537,6 +542,7 @@ impl State {
             len,
             live_bytes,
             tail,
+            secondary: Secondary::default(),
         }
     }
 
@@ -1669,6 +1675,7 @@ impl Database {
     /// it in the same batch, and adds it to the frame. `seen` records, for
     /// every id the batch has touched so far, whether it exists afterwards; it
     /// is only kept up to date when the batch has more than one operation.
+    #[allow(clippy::too_many_arguments)]
     fn stage(
         &self,
         state: &State,
@@ -1676,6 +1683,7 @@ impl Database {
         frame: &mut FrameBuilder,
         changes: &mut Vec<Change>,
         seen: &mut HashMap<String, bool>,
+        overlay: &mut Overlay,
         track: bool,
     ) -> Result<()> {
         let exists = |id: &str, seen: &HashMap<String, bool>| match seen.get(id) {
@@ -1690,6 +1698,7 @@ impl Database {
                 }
                 let data = serialize(&doc)?;
                 self.validate_document_size(&data)?;
+                let keys = state.secondary.stage(overlay, &id, Some(&data))?;
                 let offset = frame.push_put(&id, &data)?;
                 if track {
                     seen.insert(id.clone(), true);
@@ -1697,6 +1706,7 @@ impl Database {
                 changes.push(Change {
                     key: id,
                     put: Some((offset, data.len() as u32)),
+                    keys,
                 });
             }
             BatchOp::Update(doc) => {
@@ -1707,16 +1717,19 @@ impl Database {
                 }
                 let data = serialize(&doc)?;
                 self.validate_document_size(&data)?;
+                let keys = state.secondary.stage(overlay, &id, Some(&data))?;
                 let offset = frame.push_put(&id, &data)?;
                 changes.push(Change {
                     key: id,
                     put: Some((offset, data.len() as u32)),
+                    keys,
                 });
             }
             BatchOp::Put { id, doc } => {
                 self.validate_id(&id)?;
                 let data = serialize(&doc)?;
                 self.validate_document_size(&data)?;
+                let keys = state.secondary.stage(overlay, &id, Some(&data))?;
                 let offset = frame.push_put(&id, &data)?;
                 if track {
                     seen.insert(id.clone(), true);
@@ -1724,25 +1737,36 @@ impl Database {
                 changes.push(Change {
                     key: id,
                     put: Some((offset, data.len() as u32)),
+                    keys,
                 });
             }
             BatchOp::Delete(id) => {
                 if !exists(&id, seen) {
                     return Err(DbError::NotFound(id));
                 }
+                let keys = state.secondary.stage(overlay, &id, None)?;
                 frame.push_delete(&id)?;
                 if track {
                     seen.insert(id.clone(), false);
                 }
-                changes.push(Change { key: id, put: None });
+                changes.push(Change {
+                    key: id,
+                    put: None,
+                    keys,
+                });
             }
             BatchOp::Remove(id) => {
                 if exists(&id, seen) {
+                    let keys = state.secondary.stage(overlay, &id, None)?;
                     frame.push_delete(&id)?;
                     if track {
                         seen.insert(id.clone(), false);
                     }
-                    changes.push(Change { key: id, put: None });
+                    changes.push(Change {
+                        key: id,
+                        put: None,
+                        keys,
+                    });
                 }
             }
         }
@@ -1783,14 +1807,23 @@ impl Database {
             // writer mutex, so a shared lock is all validation needs, and it
             // never makes a reader wait.
             let state = self.read_state();
+            let mut overlay = state.secondary.overlay();
             for (index, op) in ops.into_iter().enumerate() {
                 let operation = op.name();
-                self.stage(&state, op, &mut frame, &mut changes, &mut seen, track)
-                    .map_err(|source| CommitError::Operation {
-                        index,
-                        operation,
-                        source,
-                    })?;
+                self.stage(
+                    &state,
+                    op,
+                    &mut frame,
+                    &mut changes,
+                    &mut seen,
+                    &mut overlay,
+                    track,
+                )
+                .map_err(|source| CommitError::Operation {
+                    index,
+                    operation,
+                    source,
+                })?;
             }
         }
 
@@ -1815,6 +1848,7 @@ impl Database {
         // The frame is durable; make it visible, all of it at once.
         let mut state = self.write_state();
         for change in changes {
+            state.secondary.apply(&change.key, change.keys);
             match change.put {
                 Some((offset, size)) => state.put(
                     change.key,
@@ -2547,8 +2581,13 @@ impl Database {
         // and the directory fsync) happens outside it.
         // The new state is built, and the old one is dropped (freeing every
         // key of a large index takes a while), outside the lock.
-        let new_state = State::new(new_index, Arc::clone(&new_files), new_len, new_tail);
-        let old_state = std::mem::replace(&mut *self.write_state(), new_state);
+        let mut new_state = State::new(new_index, Arc::clone(&new_files), new_len, new_tail);
+        let old_state = {
+            let mut state = self.write_state();
+            // No document changed, so the secondary indexes are as they were.
+            new_state.secondary = std::mem::take(&mut state.secondary);
+            std::mem::replace(&mut *state, new_state)
+        };
         drop(old_state);
         writer.files = new_files;
         writer.end = new_len;
@@ -2720,6 +2759,153 @@ impl Database {
         }
     }
 
+    /// Creates a secondary index named `name`: an ordered index of one field,
+    /// which [`Database::find_by`] and [`Database::scan_index`] read, kept up to
+    /// date by every write from now on.
+    ///
+    /// The index is built from the documents that are there, which reads every
+    /// one of them once, and writers wait for it. It holds the key of each
+    /// document that has the field, in memory (see the README for what it
+    /// costs). Keys of every BSON type have one total order, which
+    /// [`IndexSpec`] describes; an array is one value, not one key for each of
+    /// its elements. The index lasts until the database is closed.
+    ///
+    /// ```
+    /// use bson::{Bson, doc};
+    /// use segmentum::{Database, IndexSpec, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// let db = Database::open(dir.path().join("users.sdb"))?;
+    /// db.insert(doc! { "_id": "u1", "email": "ann@example.com", "age": 31 })?;
+    /// db.insert(doc! { "_id": "u2", "email": "bob@example.com", "age": 25 })?;
+    ///
+    /// db.create_index("by_email", IndexSpec::field("email").unique())?;
+    /// db.create_index("by_age", IndexSpec::field("age"))?;
+    ///
+    /// let found = db
+    ///     .find_by("by_email", &Bson::from("bob@example.com"))?
+    ///     .collect::<Result<Vec<_>>>()?;
+    /// assert_eq!(found[0].0, "u2");
+    ///
+    /// // Ordered by age, then by id.
+    /// let ids: Vec<String> = db
+    ///     .scan_index("by_age", Bson::Int32(0)..)?
+    ///     .map(|item| item.map(|(id, _)| id))
+    ///     .collect::<Result<_>>()?;
+    /// assert_eq!(ids, ["u2", "u1"]);
+    ///
+    /// // A unique index refuses a second owner of a value, and writes nothing.
+    /// let clash = db.insert(doc! { "_id": "u3", "email": "ann@example.com" });
+    /// assert!(clash.is_err());
+    /// assert!(!db.contains("u3"));
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - [`DbError::IndexExists`] if there is an index with this name,
+    ///   [`DbError::InvalidIndex`] for a name that is empty, over
+    ///   [`MAX_INDEX_NAME_LENGTH`](crate::MAX_INDEX_NAME_LENGTH) bytes or has a
+    ///   control character, and for a field path with an empty part.
+    /// - [`DbError::UniqueViolation`] if the index is unique and two documents
+    ///   have the same value; no index is created.
+    /// - [`DbError::WriteStopped`] on a database that stopped writing, and
+    ///   [`DbError::Io`] or [`DbError::CorruptedData`] if a document cannot be
+    ///   read.
+    pub fn create_index(&self, name: &str, spec: IndexSpec) -> Result<()> {
+        let invalid = |reason: String| DbError::InvalidIndex {
+            name: name.to_string(),
+            reason,
+        };
+        secondary::validate_name(name).map_err(invalid)?;
+        spec.validate()
+            .map_err(|reason| invalid(reason.to_string()))?;
+        let _writer = self.lock_writer();
+        self.check_writable()?;
+        let built = {
+            let state = self.read_state();
+            if state.secondary.contains(name) {
+                return Err(DbError::IndexExists(name.to_string()));
+            }
+            let defs = [(name.to_string(), spec)];
+            let mut built = secondary::build(&defs, by_offset(&state))?;
+            built.pop().map(|(_, index)| index)
+        };
+        if let Some(index) = built {
+            self.write_state().secondary.insert(name.to_string(), index);
+        }
+        Ok(())
+    }
+
+    /// Drops the secondary index `name`; false if there is none. The documents
+    /// are not touched.
+    pub fn drop_index(&self, name: &str) -> Result<bool> {
+        let _writer = self.lock_writer();
+        self.check_writable()?;
+        Ok(self.write_state().secondary.remove(name))
+    }
+
+    /// The secondary indexes, by name.
+    pub fn indexes(&self) -> Vec<IndexInfo> {
+        self.read_state().secondary.info()
+    }
+
+    /// The documents whose field in the index `name` is `value`, in order of
+    /// id, as a [`Scan`] of the snapshot at the time of the call. Numbers are
+    /// equal when their values are, whatever their types: `Int32(5)` finds a
+    /// `Double(5.0)`.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::NoSuchIndex`] if there is no index of that name.
+    pub fn find_by(&self, name: &str, value: &Bson) -> Result<Scan> {
+        self.scan_index(name, value.clone()..=value.clone())
+    }
+
+    /// The documents whose value in the index `name` is within `bounds`, in
+    /// order of that value and then of id; `.rev()` reads them the other way.
+    /// The result is a [`Scan`] of the snapshot at the time of the call, like
+    /// that of [`Database::range`], and a bounded range that is empty or
+    /// backwards is an empty scan.
+    ///
+    /// ```
+    /// use bson::{Bson, doc};
+    /// use segmentum::{Database, IndexSpec, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// let db = Database::open(dir.path().join("scores.sdb"))?;
+    /// db.create_index("by_score", IndexSpec::field("score"))?;
+    /// for (id, score) in [("a", 10), ("b", 30), ("c", 20), ("d", 30)] {
+    ///     db.insert(doc! { "_id": id, "score": score })?;
+    /// }
+    ///
+    /// // Scores 20 to 30, highest first.
+    /// let ids: Vec<String> = db
+    ///     .scan_index("by_score", Bson::Int32(20)..=Bson::Int32(30))?
+    ///     .rev()
+    ///     .map(|item| item.map(|(id, _)| id))
+    ///     .collect::<Result<_>>()?;
+    /// assert_eq!(ids, ["d", "b", "c"]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::NoSuchIndex`] if there is no index of that name.
+    pub fn scan_index<R: RangeBounds<Bson>>(&self, name: &str, bounds: R) -> Result<Scan> {
+        let state = self.read_state();
+        let ids = state.secondary.range(name, &bounds)?;
+        let entries = Taken::from_entries(
+            ids.into_iter()
+                .filter_map(|id| state.index.get_key_value(id)),
+        );
+        Ok(Scan::new(Arc::clone(&state.files), entries))
+    }
+
     /// Validates document ID against constraints.
     fn validate_id(&self, id: &str) -> Result<()> {
         if id.is_empty() {
@@ -2803,6 +2989,18 @@ fn dead_bytes(state: &State) -> u64 {
         state.index.len(),
         state.live_bytes,
     ))
+}
+
+/// Every document of the state in the order of its place in the file, which is
+/// what a build of an index reads fastest.
+fn by_offset(state: &State) -> impl Iterator<Item = Result<(String, RawDocumentBuf)>> {
+    let mut entries: Vec<(&String, &IndexEntry)> = state.index.iter().collect();
+    entries.sort_unstable_by_key(|(_, entry)| entry.offset);
+    Scan::new(
+        Arc::clone(&state.files),
+        Taken::from_entries(entries.into_iter()),
+    )
+    .raw()
 }
 
 /// The entries whose key starts with `prefix`, in key order.

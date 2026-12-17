@@ -84,6 +84,8 @@ mod fileio;
 mod format;
 mod index;
 mod io;
+mod keys;
+mod secondary;
 mod snapshot;
 
 /// The `bson` crate this library is built against, so that a caller can name
@@ -101,6 +103,7 @@ pub use format::{
     FORMAT_VERSION, HEADER_SIZE, MAX_FRAME_OPERATIONS as MAX_BATCH_OPERATIONS,
     MAX_FRAME_PAYLOAD as MAX_BATCH_BYTES,
 };
+pub use secondary::{IndexInfo, IndexSpec, MAX_INDEX_NAME_LENGTH};
 
 /// Maximum document size in bytes (16MB, same as MongoDB)
 pub const MAX_DOCUMENT_SIZE: u32 = 16 * 1024 * 1024;
