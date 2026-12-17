@@ -472,3 +472,34 @@ fn export_writes_only_the_documents_that_match() {
     run(&other, &format!("import {}", path("a.jsonl")));
     assert_eq!(other.count(), 4);
 }
+
+#[test]
+fn a_limited_order_by_keeps_the_first_rows_of_the_full_ordering() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = segmentum::Database::open(dir.path().join("o.sdb")).unwrap();
+    // Many ties, and more documents than the buffer holds before it is cut.
+    for i in 0..700 {
+        db.put(bson::doc! { "_id": format!("r{i:04}"), "k": (i * 37) % 9, "j": i })
+            .unwrap();
+    }
+    db.put(bson::doc! { "_id": "none" }).unwrap();
+    let rows = |line: &str| -> Vec<String> {
+        let out = execute_command(&db, line).unwrap();
+        out.lines()
+            .filter(|l| l.starts_with("│ r") || l.starts_with("│ none"))
+            .map(|l| l.split('│').nth(1).unwrap().trim().to_string())
+            .collect()
+    };
+    for order in ["k", "k desc", "j desc", "nope"] {
+        let all = rows(&format!("select * where j >= 0 order by {order}"));
+        assert_eq!(all.len(), 700);
+        for n in [1, 3, 64, 65, 200] {
+            let first = rows(&format!("select * where j >= 0 order by {order} limit {n}"));
+            assert_eq!(first, all[..n], "order by {order} limit {n}");
+        }
+        assert_eq!(
+            rows(&format!("select where j >= 0 order by {order}")),
+            all[..50]
+        );
+    }
+}

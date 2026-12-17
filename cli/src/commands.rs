@@ -1068,7 +1068,7 @@ fn handle_explain(db: &Database, args: &str) -> Result<String, CommandError> {
 /// limit. The conditions are tested on the stored bytes, and only the
 /// documents that are shown are decoded. Every document in the range is
 /// read, since there is no index on fields; without an `order by` a limit
-/// ends the walk when it is reached, with one every match is kept (the bytes
+/// ends the walk when it is reached, with one only as many as are shown are kept (the bytes
 /// of each) to be ordered.
 fn list_matching(
     db: &Database,
@@ -1092,6 +1092,12 @@ fn list_matching(
         total += 1;
         if ordered {
             rows.push((query.sort_key(&doc), doc));
+            // Only the first `cap` are ever shown: sorted now and then, the
+            // rest are dropped, so the buffer stays about `cap` long.
+            if rows.len() >= cap.saturating_mul(2).max(64) {
+                rows.sort_by(|a, b| query.compare_keys(&a.0, &b.0));
+                rows.truncate(cap);
+            }
         } else {
             if rows.len() < cap {
                 rows.push((SortKey::Missing, doc));
@@ -1524,7 +1530,8 @@ fn handle_help() -> Result<String, CommandError> {
   except by contains.
   order by sorts the matches (stably, so ties stay in key order): null, numbers,
   strings, documents, arrays, ObjectIds, booleans, dates, in that order; a missing
-  field goes last, also with desc. It holds every match in memory.
+  field goes last, also with desc. Only the rows that are shown are kept in memory
+  (the first 50, or N with a limit); with * and no limit, every match is.
   A where that is and-ed at the top level and holds field = value or a range on a
   field with an index reads only that range of the index (explain select where ...
   says which index, or full scan); the result is the one a full scan gives.
