@@ -1010,3 +1010,50 @@ fn every_point_of_saving_index_definitions() {
         );
     }
 }
+
+/// An older backup at the destination had a unique index, the database has
+/// dropped it since and holds documents that break it: whichever point of the
+/// new backup fails, the destination opens (never the new data with the old
+/// definitions).
+#[test]
+fn a_failed_backup_never_pairs_new_data_with_old_index_definitions() {
+    let base = base(true);
+    let setup = |db: &Database, dest: &Path| {
+        db.create_index("u", IndexSpec::field("v").unique())
+            .unwrap();
+        db.backup(dest).unwrap();
+        assert!(db.drop_index("u").unwrap());
+        db.insert(doc! { "_id": "dup", "v": 0 }).unwrap();
+    };
+    let opens = |dir: &Path, what: &str| {
+        let crash = tempdir().unwrap();
+        for name in ["copy.sdb", "copy.sdb.index", "copy.sdb.secondary"] {
+            if dir.join(name).exists() {
+                fs::copy(dir.join(name), crash.path().join(name)).unwrap();
+            }
+        }
+        if crash.path().join("copy.sdb").exists() {
+            Database::open(crash.path().join("copy.sdb"))
+                .unwrap_or_else(|e| panic!("{what}: the copy does not open: {e}"));
+        }
+    };
+    let (dir, _path, db) = base.fresh(true);
+    let dest = dir.path().join("copy.sdb");
+    setup(&db, &dest);
+    db.io.reset();
+    db.backup(&dest).unwrap();
+    let n = db.io.seen();
+    opens(dir.path(), "faultless");
+    drop(db);
+    for (set, partial) in fault_plans(n) {
+        let what = format!("fail {set:?} partial {partial}");
+        let (dir, _path, db) = base.fresh(true);
+        let dest = dir.path().join("copy.sdb");
+        setup(&db, &dest);
+        db.io.reset();
+        db.io.fail_at(&set, partial);
+        let _ = db.backup(&dest);
+        db.io.stop_failing();
+        opens(dir.path(), &what);
+    }
+}

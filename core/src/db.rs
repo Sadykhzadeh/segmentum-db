@@ -1472,6 +1472,14 @@ impl Database {
             }
             self.io.sync_all(&file)?;
             drop(file);
+            // The copy keeps the secondary indexes of the original, and only
+            // theirs: the definitions of an older backup go first, so that no
+            // point leaves the new data beside them (a copy without indexes
+            // opens; one with definitions its documents break does not).
+            match remove_file(secondary::path_of(dest)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
             self.io.rename(&partial, dest)?;
 
             let file = self.io.open(
@@ -1483,11 +1491,7 @@ impl Database {
             drop(file);
             self.io.rename(&snapshot_temp, &snapshot::path_of(dest))?;
             self.io.sync_dir(dest)?;
-            // The copy keeps the secondary indexes of the original, and only
-            // theirs: an index file of an older backup in its place goes.
-            if definitions.is_empty() {
-                let _ = remove_file(secondary::path_of(dest));
-            } else {
+            if !definitions.is_empty() {
                 write_definitions(&self.io, dest, &definitions)?;
             }
             Ok(len)
