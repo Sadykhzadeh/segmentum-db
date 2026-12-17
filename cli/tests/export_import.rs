@@ -243,3 +243,20 @@ fn an_integer_above_i64_max_is_refused() {
     assert_eq!(db.count(), 0);
     assert!(execute_command(&db, r#"put {"_id": "c", "n": 18446744073709551615}"#).is_err());
 }
+
+/// Bytes that are not UTF-8 are reported on their line, as any other bad line
+/// is, not as a failure of the whole file.
+#[test]
+fn a_line_that_is_not_utf8_names_its_line() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
+    let file = dir.path().join("latin1.jsonl");
+    std::fs::write(
+        &file,
+        b"{\"_id\": \"a\"}\n\n{\"_id\": \"caf\xe9\"}\n{\"_id\": \"c\"}\n",
+    )
+    .unwrap();
+    let err = execute_command(&db, &format!("import {}", file.display())).unwrap_err();
+    assert!(matches!(err, CommandError::Import { line: 3, .. }), "{err}");
+    assert_eq!(db.count(), 0);
+}

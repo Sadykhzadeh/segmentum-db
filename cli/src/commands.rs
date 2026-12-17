@@ -374,8 +374,18 @@ fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
             })
         })))
     };
+    // Bytes that are not UTF-8 are the fault of their line, as bad JSON is.
+    let text_of = |i: usize, line: std::io::Result<String>| {
+        line.map_err(|e| match e.kind() {
+            std::io::ErrorKind::InvalidData => CommandError::Import {
+                line: i + 1,
+                reason: e.to_string(),
+            },
+            _ => io(e),
+        })
+    };
     for (i, line) in read()?.enumerate() {
-        let line = line.map_err(io)?;
+        let line = text_of(i, line)?;
         if !line.trim().is_empty() {
             check_document(&parse_line(&line, i + 1)?, i + 1)?;
         }
@@ -401,7 +411,7 @@ fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
     let mut lines = read().map_err(|e| stopped(0, e))?.enumerate();
     loop {
         let next = lines.next().map(|(i, line)| -> Result<_, CommandError> {
-            let line = line.map_err(io)?;
+            let line = text_of(i, line)?;
             if line.trim().is_empty() {
                 return Ok(None);
             }

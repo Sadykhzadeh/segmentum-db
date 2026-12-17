@@ -42,6 +42,7 @@ The library's changes are additions. In the `segmentum-cli` package's library, `
 - `export`, `import` and `backup` take a path in quotes, written as an id is (`export "my file.jsonl"`); the quotes were part of the file name.
 - In the REPL, Ctrl-C drops the line being typed instead of leaving, and `#` comments in pasted lines are skipped.
 - A date after the year 9999 is shown as the instant it is: `select <id>` prints it in canonical form (`{"$date": {"$numberLong": "..."}}`) and the table as `DateTime(<milliseconds>)`, where both printed 9999-12-31T23:59:59.999999999Z whatever the date was.
+- `import` names the line of a file that is not UTF-8 (`Line 3 is not a document, nothing was imported: stream did not contain valid UTF-8`); it said only that the file was not valid UTF-8, which in a large file leaves the line to be found by hand.
 
 ## 0.2.0 (2026-12-15)
 
