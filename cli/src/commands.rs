@@ -105,8 +105,12 @@ pub fn execute_command(db: &Database, line: &str) -> Result<String, CommandError
         "put" => handle_put(db, rest),
         "update" => handle_update(db, rest),
         "delete" => handle_delete(db, rest),
-        "compact" => handle_compact(db),
+        "compact" => {
+            no_arguments(rest, "compact")?;
+            handle_compact(db)
+        }
         "checkpoint" => {
+            no_arguments(rest, "checkpoint")?;
             db.checkpoint()?;
             Ok("Index snapshot written; the next open reads no frames before it.".to_string())
         }
@@ -116,10 +120,26 @@ pub fn execute_command(db: &Database, line: &str) -> Result<String, CommandError
         "select" => handle_select(db, rest),
         "scan" => handle_scan(db, rest),
         "count" => handle_count(db, rest),
-        "info" => handle_info(db),
-        "verify" => handle_verify(db),
+        "info" => {
+            no_arguments(rest, "info")?;
+            handle_info(db)
+        }
+        "verify" => {
+            no_arguments(rest, "verify")?;
+            handle_verify(db)
+        }
         "help" => handle_help(),
         _ => Err(CommandError::Unknown(cmd.clone())),
+    }
+}
+
+/// A command that takes no argument is not carried out with one: `verify
+/// other.sdb` would report on the open database as if it were that file.
+fn no_arguments(rest: &str, usage: &'static str) -> Result<(), CommandError> {
+    if rest.is_empty() {
+        Ok(())
+    } else {
+        Err(CommandError::Usage(usage))
     }
 }
 
