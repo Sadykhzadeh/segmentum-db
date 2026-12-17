@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
 
-use bson::raw::RawDocument;
+use bson::raw::{RawBsonRef, RawDocument};
 use bson::{Bson, RawDocumentBuf};
 
 use crate::crc::crc32c;
@@ -55,6 +55,7 @@ pub const MAX_INDEX_NAME_LENGTH: usize = 128;
 pub struct IndexSpec {
     paths: Vec<String>,
     unique: bool,
+    multikey: bool,
 }
 
 impl IndexSpec {
@@ -69,6 +70,7 @@ impl IndexSpec {
         IndexSpec {
             paths: vec![path.into()],
             unique: false,
+            multikey: false,
         }
     }
 
@@ -118,6 +120,7 @@ impl IndexSpec {
         IndexSpec {
             paths: paths.into_iter().map(Into::into).collect(),
             unique: false,
+            multikey: false,
         }
     }
 
@@ -128,6 +131,47 @@ impl IndexSpec {
     pub fn unique(mut self) -> Self {
         self.unique = true;
         self
+    }
+
+    /// Indexes the elements of an array: a document whose field is an array
+    /// has one entry for each distinct element, so that
+    /// [`Database::find_by`](crate::Database::find_by) with a value finds the
+    /// documents whose array holds it. A field that is not an array is one entry,
+    /// as in any index, an empty array has none, and the elements of a nested
+    /// array are not entered one by one: the inner array is the key.
+    ///
+    /// For a unique index no two documents may hold the same element; the
+    /// repeats inside one document are one element. A range scan returns a
+    /// document once for each of its elements that is in the range. Only an
+    /// index on one field can be a multikey index.
+    ///
+    /// ```
+    /// use bson::{Bson, doc};
+    /// use segmentum::{Database, IndexSpec, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// let db = Database::open(dir.path().join("posts.sdb"))?;
+    /// db.create_index("by_tag", IndexSpec::field("tags").multikey())?;
+    /// db.insert(doc! { "_id": "p1", "tags": ["rust", "db"] })?;
+    /// db.insert(doc! { "_id": "p2", "tags": ["db"] })?;
+    ///
+    /// let with_db = db.find_by("by_tag", &Bson::from("db"))?.count();
+    /// assert_eq!(with_db, 2);
+    /// assert_eq!(db.find_by("by_tag", &Bson::from("rust"))?.count(), 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn multikey(mut self) -> Self {
+        self.multikey = true;
+        self
+    }
+
+    /// Whether the index holds the elements of arrays, see
+    /// [`IndexSpec::multikey`].
+    pub fn is_multikey(&self) -> bool {
+        self.multikey
     }
 
     /// The path of the indexed field; of the first one for a compound index.
@@ -148,6 +192,9 @@ impl IndexSpec {
     pub(crate) fn validate(&self) -> std::result::Result<(), &'static str> {
         if self.paths.is_empty() {
             return Err("there is no field");
+        }
+        if self.multikey && self.paths.len() != 1 {
+            return Err("a multikey index is on one field");
         }
         for (i, path) in self.paths.iter().enumerate() {
             if path.is_empty() || path.split('.').any(str::is_empty) {
@@ -172,7 +219,8 @@ pub struct IndexInfo {
     pub name: String,
     /// What it indexes.
     pub spec: IndexSpec,
-    /// How many documents are in it: those that have the field.
+    /// How many entries it has: one for each document that has the field, or
+    /// for each distinct element of an array in a multikey index.
     pub entries: usize,
 }
 
@@ -192,19 +240,44 @@ pub(crate) fn validate_name(name: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// The key of the field at `path` in `doc`; `None` if there is no such field.
-fn index_key(doc: &RawDocument, paths: &[String]) -> Result<Option<Vec<u8>>> {
+/// The keys of `doc` in an index: none if it has no key there, one for every
+/// index but a multikey one, and for that one a key for each distinct element
+/// of the array, in order.
+fn index_keys(doc: &RawDocument, spec: &IndexSpec) -> Result<Vec<Vec<u8>>> {
+    if spec.multikey {
+        let Some(value) = field_value(doc, &spec.paths[0])? else {
+            return Ok(Vec::new());
+        };
+        if let RawBsonRef::Array(items) = value {
+            let mut keys = Vec::new();
+            for item in items {
+                let mut key = Vec::new();
+                keys::encode(
+                    item.map_err(|e| DbError::InvalidDocument(e.to_string()))?,
+                    &mut key,
+                )?;
+                keys.push(key);
+            }
+            keys.sort_unstable();
+            keys.dedup();
+            return Ok(keys);
+        }
+        let mut key = Vec::new();
+        keys::encode(value, &mut key)?;
+        return Ok(vec![key]);
+    }
     let mut key = Vec::new();
-    for path in paths {
-        match field_key(doc, path)? {
-            Some(part) => key.extend_from_slice(&part),
-            None => return Ok(None),
+    for path in &spec.paths {
+        match field_value(doc, path)? {
+            Some(value) => keys::encode(value, &mut key)?,
+            None => return Ok(Vec::new()),
         }
     }
-    Ok(Some(key))
+    Ok(vec![key])
 }
 
-fn field_key(doc: &RawDocument, path: &str) -> Result<Option<Vec<u8>>> {
+/// The value of the field at `path` in `doc`; `None` if there is no such field.
+fn field_value<'a>(doc: &'a RawDocument, path: &str) -> Result<Option<RawBsonRef<'a>>> {
     let mut current = doc;
     let mut parts = path.split('.').peekable();
     while let Some(part) = parts.next() {
@@ -215,16 +288,37 @@ fn field_key(doc: &RawDocument, path: &str) -> Result<Option<Vec<u8>>> {
             return Ok(None);
         };
         if parts.peek().is_none() {
-            let mut key = Vec::new();
-            keys::encode(value, &mut key)?;
-            return Ok(Some(key));
+            return Ok(Some(value));
         }
         match value {
-            bson::raw::RawBsonRef::Document(inner) => current = inner,
+            RawBsonRef::Document(inner) => current = inner,
             _ => return Ok(None),
         }
     }
     Ok(None)
+}
+
+/// What an index remembers of the keys of a document: one in nearly every case.
+enum Stored {
+    One(Box<[u8]>),
+    Many(Box<[Box<[u8]>]>),
+}
+
+impl Stored {
+    fn from_keys(mut keys: Vec<Vec<u8>>) -> Self {
+        if keys.len() == 1 {
+            Stored::One(keys.remove(0).into_boxed_slice())
+        } else {
+            Stored::Many(keys.into_iter().map(Vec::into_boxed_slice).collect())
+        }
+    }
+
+    fn as_slice(&self) -> &[Box<[u8]>] {
+        match self {
+            Stored::One(key) => std::slice::from_ref(key),
+            Stored::Many(keys) => keys,
+        }
+    }
 }
 
 /// One index: its entries are `value || id`, which sort by value and then by
@@ -234,7 +328,7 @@ fn field_key(doc: &RawDocument, path: &str) -> Result<Option<Vec<u8>>> {
 struct Index {
     spec: IndexSpec,
     entries: BTreeMap<Box<[u8]>, u32>,
-    values: HashMap<String, Box<[u8]>>,
+    values: HashMap<String, Stored>,
 }
 
 impl Index {
@@ -246,24 +340,30 @@ impl Index {
         }
     }
 
-    fn set(&mut self, id: &str, value: Option<Vec<u8>>) {
+    fn set(&mut self, id: &str, keys: Vec<Vec<u8>>) {
         if let Some(old) = self.values.get(id) {
-            if value.as_deref() == Some(&**old) {
+            let old = old.as_slice();
+            if old.len() == keys.len() && old.iter().zip(&keys).all(|(a, b)| **a == **b) {
                 return;
             }
-            let mut entry = old.to_vec();
-            entry.extend_from_slice(id.as_bytes());
-            self.entries.remove(entry.as_slice());
+            for key in old {
+                let mut entry = key.to_vec();
+                entry.extend_from_slice(id.as_bytes());
+                self.entries.remove(entry.as_slice());
+            }
             self.values.remove(id);
         }
-        if let Some(value) = value {
-            let mut entry = Vec::with_capacity(value.len() + id.len());
-            entry.extend_from_slice(&value);
+        if keys.is_empty() {
+            return;
+        }
+        for key in &keys {
+            let mut entry = Vec::with_capacity(key.len() + id.len());
+            entry.extend_from_slice(key);
             entry.extend_from_slice(id.as_bytes());
             self.entries
-                .insert(entry.into_boxed_slice(), value.len() as u32);
-            self.values.insert(id.to_string(), value.into_boxed_slice());
+                .insert(entry.into_boxed_slice(), key.len() as u32);
         }
+        self.values.insert(id.to_string(), Stored::from_keys(keys));
     }
 
     /// The id that has exactly this value, in a unique index.
@@ -300,14 +400,14 @@ pub(crate) struct Secondary {
 }
 
 /// The keys one document has in each index, in the order of the indexes.
-pub(crate) type Keys = Vec<Option<Vec<u8>>>;
+pub(crate) type Keys = Vec<Vec<Vec<u8>>>;
 
 /// What the earlier operations of one commit have done to the indexes, which
 /// the later operations are checked against. Empty, and free, without indexes.
 #[derive(Default)]
 pub(crate) struct Overlay {
     /// Per index: the value each touched id has by now.
-    pending: Vec<HashMap<String, Option<Vec<u8>>>>,
+    pending: Vec<HashMap<String, Vec<Vec<u8>>>>,
     /// Per unique index: who has each value among the touched ids.
     holders: Vec<HashMap<Vec<u8>, String>>,
 }
@@ -366,54 +466,58 @@ impl Secondary {
             ),
             None => None,
         };
-        let mut keys = Vec::with_capacity(self.indexes.len());
+        let mut all = Vec::with_capacity(self.indexes.len());
         for (i, (name, index)) in self.indexes.iter().enumerate() {
-            let key = match doc {
-                Some(doc) => index_key(doc, &index.spec.paths)?,
-                None => None,
+            let keys = match doc {
+                Some(doc) => index_keys(doc, &index.spec)?,
+                None => Vec::new(),
             };
-            if index.spec.unique
-                && let Some(key) = &key
-            {
-                let touched = |other: &str| overlay.pending[i].contains_key(other);
-                let held = overlay.holders[i]
-                    .get(key)
-                    .map(String::as_str)
-                    .or_else(|| index.holder(key).filter(|holder| !touched(holder)));
-                if let Some(holder) = held
-                    && holder != id
-                {
-                    return Err(DbError::UniqueViolation {
-                        index: name.clone(),
-                        id: holder.to_string(),
-                    });
+            if index.spec.unique {
+                for key in &keys {
+                    let touched = |other: &str| overlay.pending[i].contains_key(other);
+                    let held = overlay.holders[i]
+                        .get(key)
+                        .map(String::as_str)
+                        .or_else(|| index.holder(key).filter(|holder| !touched(holder)));
+                    if let Some(holder) = held
+                        && holder != id
+                    {
+                        return Err(DbError::UniqueViolation {
+                            index: name.clone(),
+                            id: holder.to_string(),
+                        });
+                    }
                 }
             }
-            let previous = match overlay.pending[i].get(id) {
+            let previous: Vec<Vec<u8>> = match overlay.pending[i].get(id) {
                 Some(previous) => previous.clone(),
-                None => index.values.get(id).map(|value| value.to_vec()),
+                None => index
+                    .values
+                    .get(id)
+                    .map(|stored| stored.as_slice().iter().map(|k| k.to_vec()).collect())
+                    .unwrap_or_default(),
             };
-            if let Some(previous) = previous
-                && overlay.holders[i].get(&previous).map(String::as_str) == Some(id)
-            {
-                overlay.holders[i].remove(&previous);
+            if index.spec.unique {
+                for key in &previous {
+                    if overlay.holders[i].get(key).map(String::as_str) == Some(id) {
+                        overlay.holders[i].remove(key);
+                    }
+                }
+                for key in &keys {
+                    overlay.holders[i].insert(key.clone(), id.to_string());
+                }
             }
-            if index.spec.unique
-                && let Some(key) = &key
-            {
-                overlay.holders[i].insert(key.clone(), id.to_string());
-            }
-            overlay.pending[i].insert(id.to_string(), key.clone());
-            keys.push(key);
+            overlay.pending[i].insert(id.to_string(), keys.clone());
+            all.push(keys);
         }
-        Ok(keys)
+        Ok(all)
     }
 
     /// Applies keys that [`stage`](Self::stage) returned, once their commit is
     /// durable.
     pub(crate) fn apply(&mut self, id: &str, keys: Keys) {
-        for (index, key) in self.indexes.values_mut().zip(keys) {
-            index.set(id, key);
+        for (index, keys) in self.indexes.values_mut().zip(keys) {
+            index.set(id, keys);
         }
     }
 
@@ -506,17 +610,18 @@ pub(crate) fn build(
     for item in documents {
         let (id, doc) = item?;
         for (index, (name, _)) in indexes.iter_mut().zip(defs) {
-            if let Some(key) = index_key(&doc, &index.spec.paths)? {
-                if index.spec.unique
-                    && let Some(holder) = index.holder(&key)
-                {
-                    return Err(DbError::UniqueViolation {
-                        index: name.clone(),
-                        id: holder.to_string(),
-                    });
+            let keys = index_keys(&doc, &index.spec)?;
+            if index.spec.unique {
+                for key in &keys {
+                    if let Some(holder) = index.holder(key) {
+                        return Err(DbError::UniqueViolation {
+                            index: name.clone(),
+                            id: holder.to_string(),
+                        });
+                    }
                 }
-                index.set(&id, Some(key));
             }
+            index.set(&id, keys);
         }
     }
     Ok(defs
@@ -553,6 +658,7 @@ pub(crate) fn encode_definitions(defs: &[(String, IndexSpec)]) -> Vec<u8> {
                 "name": name.as_str(),
                 "fields": spec.paths.iter().map(|p| Bson::from(p.as_str())).collect::<Vec<_>>(),
                 "unique": spec.unique,
+                "multikey": spec.multikey,
             })
         })
         .collect();
@@ -601,7 +707,12 @@ pub(crate) fn decode_definitions(
             .collect::<Option<Vec<String>>>()
             .ok_or("a field path is not a string")?;
         let unique = entry.get_bool("unique").map_err(|e| e.to_string())?;
-        let spec = IndexSpec { paths, unique };
+        let multikey = entry.get_bool("multikey").map_err(|e| e.to_string())?;
+        let spec = IndexSpec {
+            paths,
+            unique,
+            multikey,
+        };
         validate_name(name).map_err(|e| format!("index '{name}': {e}"))?;
         spec.validate()
             .map_err(|e| format!("index '{name}': {e}"))?;

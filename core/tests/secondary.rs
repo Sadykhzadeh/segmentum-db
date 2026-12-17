@@ -698,3 +698,86 @@ fn a_unique_compound_index_refuses_only_a_whole_tuple_twice() {
     assert!(db.insert(doc! { "_id": "6", "a": 1, "b": 1 }).is_err());
     assert_eq!(db.indexes()[0].entries, 2);
 }
+
+#[test]
+fn a_multikey_index_has_an_entry_for_each_distinct_element() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("multikey.sdb");
+    {
+        let db = Database::open(&path).unwrap();
+        db.create_index("by_tag", IndexSpec::field("tags").multikey())
+            .unwrap();
+        db.insert(doc! { "_id": "a", "tags": ["x", "y", "x"] })
+            .unwrap();
+        db.insert(doc! { "_id": "b", "tags": ["y"] }).unwrap();
+        db.insert(doc! { "_id": "c", "tags": "x" }).unwrap();
+        db.insert(doc! { "_id": "d", "tags": Vec::<Bson>::new() })
+            .unwrap();
+        db.insert(doc! { "_id": "e", "tags": [["x"], 7] }).unwrap();
+        // x twice in a document is one entry; an empty array has none; a
+        // nested array is one key and is not opened.
+        assert_eq!(db.indexes()[0].entries, 7 - 1);
+    }
+    let db = Database::open(&path).unwrap();
+    assert!(db.indexes()[0].spec.is_multikey());
+    assert_eq!(db.indexes()[0].entries, 6);
+    let x = Bson::from("x");
+    assert_eq!(ids(db.find_by("by_tag", &x).unwrap()), ["a", "c"]);
+    assert_eq!(ids(db.find_by("by_tag", &"y".into()).unwrap()), ["a", "b"]);
+    assert_eq!(ids(db.find_by("by_tag", &Bson::Int64(7)).unwrap()), ["e"]);
+    assert_eq!(
+        ids(db.find_by("by_tag", &Bson::Array(vec![x.clone()])).unwrap()),
+        ["e"]
+    );
+    // A range gives a document once for each element in it.
+    assert_eq!(
+        ids(db.scan_index("by_tag", x.clone()..).unwrap()),
+        ["a", "c", "a", "b", "e"]
+    );
+
+    // Replacing or deleting a document takes all of its entries out.
+    db.put(doc! { "_id": "a", "tags": ["z"] }).unwrap();
+    db.delete("c").unwrap();
+    assert!(ids(db.find_by("by_tag", &x).unwrap()).is_empty());
+    assert_eq!(ids(db.find_by("by_tag", &"y".into()).unwrap()), ["b"]);
+    assert_eq!(ids(db.find_by("by_tag", &"z".into()).unwrap()), ["a"]);
+}
+
+#[test]
+fn a_unique_multikey_index_refuses_a_shared_element() {
+    let (_dir, db) = open();
+    db.create_index("by_tag", IndexSpec::field("tags").multikey().unique())
+        .unwrap();
+    db.insert(doc! { "_id": "a", "tags": [1, 2, 2] }).unwrap();
+    let error = db
+        .insert(doc! { "_id": "b", "tags": [3, 2.0] })
+        .unwrap_err();
+    assert!(
+        matches!(&error, DbError::UniqueViolation { id, .. } if id == "a"),
+        "{error:?}"
+    );
+    assert!(!db.contains("b"));
+    // The document may keep its own elements, and give one up for another.
+    db.put(doc! { "_id": "a", "tags": [2, 5] }).unwrap();
+    db.insert(doc! { "_id": "b", "tags": [1] }).unwrap();
+    // Nothing stays of a failed batch.
+    let mut batch = WriteBatch::new();
+    batch.insert(doc! { "_id": "c", "tags": [9] }).unwrap();
+    batch.insert(doc! { "_id": "d", "tags": [8, 9] }).unwrap();
+    assert!(db.commit(batch).is_err());
+    assert_eq!(db.indexes()[0].entries, 3);
+}
+
+#[test]
+fn a_multikey_index_is_on_one_field() {
+    let (_dir, db) = open();
+    assert!(matches!(
+        db.create_index("ab", IndexSpec::fields(["a", "b"]).multikey()),
+        Err(DbError::InvalidIndex { .. })
+    ));
+    // Without arrays it is an ordinary index.
+    db.create_index("a", IndexSpec::field("a").multikey())
+        .unwrap();
+    db.insert(doc! { "_id": "1", "a": 5 }).unwrap();
+    assert_eq!(ids(db.find_by("a", &Bson::Int32(5)).unwrap()), ["1"]);
+}
