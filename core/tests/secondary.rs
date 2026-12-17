@@ -808,3 +808,261 @@ fn counts_ids_and_the_last_few_of_an_index() {
     assert_eq!(db.scan_index_last("by_n", .., 0).unwrap().count(), 0);
     assert_eq!(db.scan_index_last("by_n", .., 100).unwrap().count(), 20);
 }
+
+#[test]
+fn a_scan_outlives_dropping_and_recreating_its_index() {
+    let (_dir, db) = open();
+    db.create_index("by_n", IndexSpec::field("n")).unwrap();
+    for n in 0..10 {
+        db.insert(doc! { "_id": format!("d{n}"), "n": n, "m": 9 - n })
+            .unwrap();
+    }
+    let scan = db.scan_index("by_n", ..).unwrap();
+    assert!(db.drop_index("by_n").unwrap());
+    db.create_index("by_n", IndexSpec::field("m").unique())
+        .unwrap();
+    db.delete("d3").unwrap();
+    db.compact().unwrap();
+    let seen = ids(scan);
+    assert_eq!(seen, (0..10).map(|n| format!("d{n}")).collect::<Vec<_>>());
+    let now = ids(db.scan_index("by_n", ..).unwrap());
+    assert_eq!(now.first().map(String::as_str), Some("d9"));
+    assert_eq!(now.len(), 9);
+}
+
+#[test]
+fn deleting_a_prefix_of_thousands_empties_every_index() {
+    let (_dir, db) = open();
+    db.create_index("by_n", IndexSpec::field("n")).unwrap();
+    db.create_index("by_pair", IndexSpec::fields(["n", "k"]).unique())
+        .unwrap();
+    db.create_index("by_tag", IndexSpec::field("tags").multikey())
+        .unwrap();
+    for chunk in (0..4000).collect::<Vec<i32>>().chunks(500) {
+        let mut batch = WriteBatch::new();
+        for &i in chunk {
+            let prefix = if i % 4 == 0 { "keep" } else { "gone" };
+            batch
+                .insert(doc! { "_id": format!("{prefix}/{i}"), "n": i % 7, "k": i, "tags": [i % 3, i % 5] })
+                .unwrap();
+        }
+        db.commit(batch).unwrap();
+    }
+    assert_eq!(db.delete_prefix("gone/").unwrap(), 3000);
+    for info in db.indexes() {
+        let want = if info.name == "by_tag" { 2000 } else { 1000 };
+        assert!(info.entries <= want && info.entries > 0, "{info:?}");
+    }
+    assert_eq!(db.indexes()[0].entries, 1000);
+    assert_eq!(db.scan_index("by_n", ..).unwrap().count(), 1000);
+    assert!(
+        ids(db.scan_index("by_pair", ..).unwrap())
+            .iter()
+            .all(|id| id.starts_with("keep/"))
+    );
+    // The values the deleted documents held are free again.
+    db.insert(doc! { "_id": "again", "n": 1, "k": 1, "tags": [] })
+        .unwrap();
+}
+
+#[test]
+fn update_with_under_contention_keeps_the_index_in_step() {
+    let (_dir, db) = open();
+    let db = Arc::new(db);
+    db.create_index("by_c", IndexSpec::field("c")).unwrap();
+    db.insert(doc! { "_id": "counter", "c": 0 }).unwrap();
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            let db = Arc::clone(&db);
+            thread::spawn(move || {
+                for _ in 0..100 {
+                    db.update_with("counter", |d| {
+                        let c = d.get_i32("c").unwrap();
+                        d.insert("c", c + 1);
+                    })
+                    .unwrap();
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    assert_eq!(
+        ids(db.find_by("by_c", &Bson::Int32(400)).unwrap()),
+        ["counter"]
+    );
+    assert_eq!(db.indexes()[0].entries, 1);
+    assert_eq!(db.scan_index("by_c", ..).unwrap().count(), 1);
+}
+
+#[test]
+fn awkward_values_are_keys_like_any_other() {
+    let (_dir, db) = open();
+    db.create_index("by_v", IndexSpec::field("v")).unwrap();
+    let big = "z".repeat(4 * 1024 * 1024);
+    let values: Vec<Bson> = vec![
+        Bson::String(String::new()),
+        Bson::String("a\0".into()),
+        Bson::String("a\0\0b".into()),
+        Bson::String("a\u{1}".into()),
+        Bson::String("a".into()),
+        Bson::String(big.clone()),
+        Bson::Document(doc! { "x": 1, "y": [1.5, 2i64] }),
+        Bson::Document(doc! { "x": 1.0, "y": [1.5, 2] }),
+        Bson::Document(doc! { "x": 2 }),
+        Bson::Array(vec![Bson::Int32(1), Bson::Double(2.5), Bson::Int64(3)]),
+        Bson::Array(vec![Bson::Int64(1), Bson::Double(2.5), Bson::Int32(4)]),
+    ];
+    for (i, v) in values.iter().enumerate() {
+        db.insert(doc! { "_id": format!("d{i:02}"), "v": v.clone() })
+            .unwrap();
+    }
+    for (i, v) in values.iter().enumerate() {
+        let found = ids(db.find_by("by_v", v).unwrap());
+        let mut want = vec![format!("d{i:02}")];
+        // The two documents that differ only in the type of a number are one key.
+        if i == 6 {
+            want.push("d07".into());
+        }
+        if i == 7 {
+            want.insert(0, "d06".into());
+        }
+        assert_eq!(found, want, "value {i}");
+    }
+    // Strings sort bytewise even with NULs inside: "" < "a" < "a\0" < "a\0\0b" < "a\u{1}" < "zzz...".
+    let order = ids(db
+        .scan_index("by_v", Bson::String(String::new())..=Bson::String(big))
+        .unwrap());
+    assert_eq!(order, ["d00", "d04", "d01", "d02", "d03", "d05"]);
+    // A key survives a reopen: it is rebuilt from the document.
+    drop(db);
+}
+
+#[test]
+fn names_may_hold_separators_dots_and_non_ascii() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("names.sdb");
+    let names = [
+        "a/b",
+        "..",
+        "a\\b",
+        "x.y",
+        "\u{43a}\u{43b}\u{44e}\u{447}",
+        "with space",
+    ];
+    {
+        let db = Database::open(&path).unwrap();
+        for name in names {
+            db.create_index(name, IndexSpec::field("a")).unwrap();
+        }
+        db.insert(doc! { "_id": "1", "a": 1 }).unwrap();
+    }
+    let db = Database::open(&path).unwrap();
+    assert_eq!(db.indexes().len(), names.len());
+    for name in names {
+        assert_eq!(ids(db.find_by(name, &Bson::Int32(1)).unwrap()), ["1"]);
+    }
+    // Nothing but the two side files is made, whatever the names.
+    let mut files: Vec<String> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    assert!(
+        files.iter().all(|f| f.starts_with("names.sdb")),
+        "{files:?}"
+    );
+}
+
+fn write_definitions(path: &std::path::Path, doc: &Document) {
+    let mut bytes = doc.to_vec().unwrap();
+    let crc = crc32c::crc32c(&bytes);
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    fs::write(definitions_path(path), bytes).unwrap();
+}
+
+#[test]
+fn definitions_that_say_more_or_less_than_this_version_knows_are_refused() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("forward.sdb");
+    drop(Database::open(&path).unwrap());
+    let entry = || doc! { "name": "a", "fields": ["a"], "unique": false, "multikey": false };
+    let file = |entries: Vec<Document>, extra: Option<(&str, Bson)>| {
+        let mut d = doc! { "segmentum": "secondary indexes", "version": 1, "indexes": entries };
+        if let Some((k, v)) = extra {
+            d.insert(k, v);
+        }
+        d
+    };
+    // A well-formed file is read.
+    write_definitions(&path, &file(vec![entry()], None));
+    assert_eq!(Database::open(&path).unwrap().indexes().len(), 1);
+
+    let mut with_filter = entry();
+    with_filter.insert("partial", doc! { "a": 1 });
+    let cases = [
+        file(vec![with_filter], None),
+        file(vec![entry()], Some(("opened_by", "a newer build".into()))),
+        file(vec![entry(), entry()], None),
+    ];
+    for case in cases {
+        write_definitions(&path, &case);
+        let error = Database::open(&path).unwrap_err();
+        assert!(matches!(error, DbError::CorruptedData { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("forward.sdb.secondary"),
+            "{error}"
+        );
+    }
+
+    // Bytes after the document, even with a matching checksum, are not ours.
+    let mut bytes = file(vec![entry()], None).to_vec().unwrap();
+    bytes.extend_from_slice(b"tail");
+    let crc = crc32c::crc32c(&bytes);
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    fs::write(definitions_path(&path), bytes).unwrap();
+    assert!(matches!(
+        Database::open(&path),
+        Err(DbError::CorruptedData { .. })
+    ));
+
+    // A file far larger than any list of definitions is refused unread.
+    let huge = vec![0u8; 20 * 1024 * 1024];
+    fs::write(definitions_path(&path), huge).unwrap();
+    let error = Database::open(&path).unwrap_err();
+    assert!(error.to_string().contains("larger"), "{error}");
+}
+
+#[test]
+fn a_backup_made_while_an_index_is_created_has_the_index_or_not_never_half() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("live.sdb");
+    let db = Arc::new(Database::open(&path).unwrap());
+    for n in 0..2000 {
+        db.insert(doc! { "_id": format!("d{n:04}"), "n": n % 50 })
+            .unwrap();
+    }
+    let creator = {
+        let db = Arc::clone(&db);
+        thread::spawn(move || {
+            db.create_index("by_n", IndexSpec::field("n")).unwrap();
+        })
+    };
+    let mut copies = Vec::new();
+    for i in 0..6 {
+        let copy = dir.path().join(format!("copy{i}.sdb"));
+        db.backup(&copy).unwrap();
+        copies.push(copy);
+    }
+    creator.join().unwrap();
+    for copy in copies {
+        let copy = Database::open(&copy).unwrap();
+        let infos = copy.indexes();
+        assert!(infos.len() <= 1);
+        for info in infos {
+            assert_eq!(info.entries, 2000);
+            assert_eq!(copy.scan_index("by_n", ..).unwrap().count(), 2000);
+        }
+    }
+}

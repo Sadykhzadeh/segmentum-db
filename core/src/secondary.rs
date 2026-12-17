@@ -19,6 +19,10 @@ use crate::keys;
 /// The longest name of an index, in bytes.
 pub const MAX_INDEX_NAME_LENGTH: usize = 128;
 
+/// The most bytes a definitions file may have. It is read whole, and a list of
+/// names and paths never comes near this, so a larger file is not one of ours.
+const MAX_DEFINITIONS_SIZE: usize = 16 * 1024 * 1024;
+
 /// What an index is made of: the field it reads and whether it is unique. Build
 /// one with [`IndexSpec::field`] and pass it to
 /// [`Database::create_index`](crate::Database::create_index).
@@ -772,6 +776,11 @@ pub(crate) fn encode_definitions(defs: &[(String, IndexSpec)]) -> Vec<u8> {
 pub(crate) fn decode_definitions(
     bytes: &[u8],
 ) -> std::result::Result<Vec<(String, IndexSpec)>, String> {
+    if bytes.len() > MAX_DEFINITIONS_SIZE {
+        return Err(format!(
+            "the file is larger than the {MAX_DEFINITIONS_SIZE} bytes that any list of definitions takes"
+        ));
+    }
     let Some(split) = bytes.len().checked_sub(4) else {
         return Err("the file is shorter than its checksum".into());
     };
@@ -780,7 +789,22 @@ pub(crate) fn decode_definitions(
     if crc32c(body) != stored {
         return Err("the checksum does not match".into());
     }
-    let doc = bson::Document::from_reader(body).map_err(|e| e.to_string())?;
+    let mut reader = body;
+    let doc = bson::Document::from_reader(&mut reader).map_err(|e| e.to_string())?;
+    if !reader.is_empty() {
+        return Err("there are bytes after the definitions".into());
+    }
+    // A key this build does not know is something a different build wrote or
+    // somebody edited: building the indexes without it would build other
+    // indexes than the ones the file describes.
+    if let Some(key) = doc
+        .keys()
+        .find(|k| !["segmentum", "version", "indexes"].contains(&k.as_str()))
+    {
+        return Err(format!(
+            "it has a field '{key}' that this build does not know"
+        ));
+    }
     if doc.get_str("segmentum").ok() != Some("secondary indexes") {
         return Err("it is not a file of index definitions".into());
     }
@@ -793,6 +817,14 @@ pub(crate) fn decode_definitions(
     let mut defs = Vec::with_capacity(list.len());
     for item in list {
         let entry = item.as_document().ok_or("an index is not a document")?;
+        if let Some(key) = entry
+            .keys()
+            .find(|k| !["name", "fields", "unique", "multikey"].contains(&k.as_str()))
+        {
+            return Err(format!(
+                "an index has a field '{key}' that this build does not know"
+            ));
+        }
         let name = entry.get_str("name").map_err(|e| e.to_string())?;
         let fields = entry.get_array("fields").map_err(|e| e.to_string())?;
         let paths = fields
@@ -808,6 +840,9 @@ pub(crate) fn decode_definitions(
             multikey,
         };
         validate_name(name).map_err(|e| format!("index '{name}': {e}"))?;
+        if defs.iter().any(|(other, _)| other == name) {
+            return Err(format!("the index '{name}' is defined twice"));
+        }
         spec.validate()
             .map_err(|e| format!("index '{name}': {e}"))?;
         defs.push((name.to_string(), spec));
@@ -818,13 +853,22 @@ pub(crate) fn decode_definitions(
 /// Reads the definitions beside the database file; none if there is no file.
 pub(crate) fn load_definitions(db_path: &Path) -> Result<Vec<(String, IndexSpec)>> {
     let path = path_of(db_path);
+    let corrupted = |reason: String| DbError::CorruptedData {
+        offset: 0,
+        reason: format!("the index definitions in {}: {reason}", path.display()),
+    };
+    // Say so before reading a file that no list of definitions fills.
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() > MAX_DEFINITIONS_SIZE as u64
+    {
+        return Err(corrupted(format!(
+            "the file is larger than the {MAX_DEFINITIONS_SIZE} bytes that any list of definitions takes"
+        )));
+    }
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
-    decode_definitions(&bytes).map_err(|reason| DbError::CorruptedData {
-        offset: 0,
-        reason: format!("the index definitions in {}: {reason}", path.display()),
-    })
+    decode_definitions(&bytes).map_err(corrupted)
 }
