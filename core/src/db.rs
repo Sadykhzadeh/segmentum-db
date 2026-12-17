@@ -2723,6 +2723,9 @@ impl Database {
             copied_bound(bounds.end_bound()),
         );
         if range_is_empty(bounds) {
+            if self.read_only {
+                return Err(DbError::ReadOnly);
+            }
             return Ok(0);
         }
         let start = match bounds.0 {

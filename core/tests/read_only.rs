@@ -570,3 +570,13 @@ fn a_damaged_definitions_file_stops_a_reader_and_is_left_alone() {
     assert!(matches!(error, DbError::CorruptedData { .. }), "{error:?}");
     assert_eq!(contents(dir.path()), before);
 }
+
+#[test]
+fn an_empty_range_is_refused_too() {
+    let _serial = serial();
+    let dir = tempdir().unwrap();
+    let path = sample(dir.path());
+    let db = Database::open_read_only(&path).unwrap();
+    assert!(matches!(db.delete_range("c".."a"), Err(DbError::ReadOnly)));
+    assert!(matches!(db.delete_range("b".."b"), Err(DbError::ReadOnly)));
+}
