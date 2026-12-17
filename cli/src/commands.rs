@@ -6,6 +6,8 @@ use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use tabled::{Table, Tabled, settings::Style};
 
+use crate::filter::{Query, split_clauses};
+
 /// Why a command line was not carried out. New kinds of failure may be added
 /// in a minor release.
 #[derive(Debug)]
@@ -43,6 +45,8 @@ pub enum CommandError {
     Rejected { line: usize, reason: String },
     /// A file named in the command could not be read or written.
     File { path: String, error: std::io::Error },
+    /// The `where` or `limit` clause of a command is not valid; this is why.
+    Condition(String),
 }
 
 /// What an error says, with control characters in it (an id, a path, a word of
@@ -91,6 +95,7 @@ impl std::fmt::Display for Plain<'_> {
                 "Line {line} is a document that cannot be stored, nothing was imported: {reason}"
             ),
             CommandError::File { path, error } => write!(f, "{path}: {error}"),
+            CommandError::Condition(reason) => write!(f, "Invalid condition: {reason}"),
         }
     }
 }
@@ -193,7 +198,7 @@ fn parse_document(text: &str) -> Result<bson::Document, CommandError> {
 /// The first whole number in the JSON `text`, outside its strings, that an
 /// `i64` cannot hold. Numbers with a fraction or an exponent are doubles by
 /// their form and are not looked at.
-fn out_of_range_integer(text: &str) -> Option<&str> {
+pub(crate) fn out_of_range_integer(text: &str) -> Option<&str> {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -672,6 +677,21 @@ fn handle_select(db: &Database, args: &str) -> Result<String, CommandError> {
 
     let args = args.trim();
 
+    // With a `where` or a `limit`, the listing of the matching documents.
+    let (head, clauses) = split_clauses(args);
+    if !clauses.is_empty() {
+        let show_all = match head {
+            "" => false,
+            "*" => true,
+            _ => {
+                return Err(CommandError::Usage(
+                    "select [*] [where <field> <op> <value> [and ...]] [limit N]; they do not go with an id (quote an id that contains the words)",
+                ));
+            }
+        };
+        return list_matching(db, None, show_all, &Query::parse(clauses)?);
+    }
+
     // Case 1: select <id> - show one document as relaxed extended JSON, which
     // is JSON that `put` and `insert` take back.
     if !args.is_empty() && args != "*" {
@@ -718,8 +738,8 @@ fn handle_select(db: &Database, args: &str) -> Result<String, CommandError> {
 fn handle_scan(db: &Database, args: &str) -> Result<String, CommandError> {
     const DEFAULT_LIMIT: usize = 50;
 
+    let (args, clauses) = split_clauses(args);
     let usage = CommandError::Usage("scan <prefix> [*]");
-    let args = args.trim();
     let (prefix, show_all) = if args.starts_with('"') {
         // A quoted prefix keeps the spaces at its ends, or is `*` itself.
         let mut strings = serde_json::Deserializer::from_str(args).into_iter::<String>();
@@ -738,6 +758,9 @@ fn handle_scan(db: &Database, args: &str) -> Result<String, CommandError> {
     let prefix: &str = &prefix;
     if prefix.is_empty() {
         return Err(CommandError::Usage("scan <prefix> [*]"));
+    }
+    if !clauses.is_empty() {
+        return list_matching(db, Some(prefix), show_all, &Query::parse(clauses)?);
     }
 
     let total = db.count_prefix(prefix);
@@ -787,7 +810,10 @@ fn documents(count: usize) -> String {
 /// `count [<prefix>]`: how many documents have an id that starts with the
 /// prefix, or how many there are without one.
 fn handle_count(db: &Database, args: &str) -> Result<String, CommandError> {
-    let prefix = args.trim();
+    let (prefix, clauses) = split_clauses(args);
+    if !clauses.is_empty() {
+        return count_matching(db, prefix, &Query::parse(clauses)?);
+    }
     if prefix.is_empty() {
         return Ok(documents(db.count()));
     }
@@ -797,6 +823,109 @@ fn handle_count(db: &Database, args: &str) -> Result<String, CommandError> {
         documents(db.count_prefix(&prefix)),
         one_line(&prefix)
     ))
+}
+
+/// The listing of `select` and `scan` when the line has a `where` or a
+/// `limit`: the table of the documents that match, the first 50 unless the
+/// line has a `*` or a limit. Every document in the range is read and decoded
+/// to be tested, since there is no index on fields; a limit stops the walk
+/// when it is reached.
+fn list_matching(
+    db: &Database,
+    prefix: Option<&str>,
+    show_all: bool,
+    query: &Query,
+) -> Result<String, CommandError> {
+    const DEFAULT_LIMIT: usize = 50;
+
+    let cap = query
+        .limit
+        .unwrap_or(if show_all { usize::MAX } else { DEFAULT_LIMIT });
+    let mut shown = Vec::new();
+    let mut total = 0usize;
+    for item in db.scan_prefix(prefix.unwrap_or("")) {
+        let (_, doc) = item?;
+        if !query.matches(&doc) {
+            continue;
+        }
+        total += 1;
+        if shown.len() < cap {
+            shown.push(doc);
+        }
+        if query.limit == Some(total) {
+            break;
+        }
+    }
+
+    let matching = if query.is_filtering() {
+        "matching "
+    } else {
+        ""
+    };
+    let with_prefix = prefix
+        .map(|p| format!(" with prefix '{}'", one_line(p)))
+        .unwrap_or_default();
+    if total == 0 {
+        return Ok(format!("No {matching}documents{with_prefix}."));
+    }
+    let mut output = format!("{}\n\n", render_table(&shown));
+    if query.limit == Some(total) {
+        output.push_str(&format!(
+            "Documents: {total} (limit {total} reached; there may be more)"
+        ));
+    } else if shown.len() < total {
+        // The command as it takes the same listing in full.
+        let again = match prefix {
+            Some(p) => {
+                let typed =
+                    if p.trim() != p || p.starts_with('"') || p.chars().any(char::is_control) {
+                        serde_json::Value::from(p).to_string()
+                    } else {
+                        p.to_string()
+                    };
+                format!("scan {typed} * where ...")
+            }
+            None => "select * where ...".to_string(),
+        };
+        output.push_str(&format!(
+            "Showing {} of {total} {matching}documents{with_prefix}. Use '{again}' to show all.\n",
+            shown.len()
+        ));
+    } else {
+        output.push_str(&format!("Documents: {total}"));
+    }
+    Ok(output)
+}
+
+/// `count [<prefix>] where ...` and `count ... limit N`: how many documents
+/// match, reading every document of the range (or until the limit).
+fn count_matching(db: &Database, prefix: &str, query: &Query) -> Result<String, CommandError> {
+    let prefix = if prefix.is_empty() {
+        None
+    } else {
+        Some(unquote_id(prefix)?)
+    };
+    let mut count = 0usize;
+    for item in db.scan_prefix(prefix.as_deref().unwrap_or("")) {
+        let (_, doc) = item?;
+        if query.matches(&doc) {
+            count += 1;
+            if query.limit == Some(count) {
+                break;
+            }
+        }
+    }
+    let mut output = documents(count);
+    if query.is_filtering() {
+        output.insert_str(output.find(' ').map_or(0, |i| i + 1), "matching ");
+    }
+    if let Some(prefix) = prefix {
+        output.push_str(&format!(" with prefix '{}'", one_line(&prefix)));
+    }
+    if query.limit == Some(count) {
+        output.push_str(&format!(" (limit {count} reached; there may be more)"));
+    }
+    Ok(output)
 }
 
 /// Renders documents as the table `select` and `scan` print.
@@ -1099,15 +1228,41 @@ fn handle_help() -> Result<String, CommandError> {
                                            enough comes back as an Int32;
                                            export keeps every type)
                          select *        - show all documents without limit
+                         select [*] where <conditions> [limit N] - only the documents
+                                           that match (see "where" below)
 
   scan <prefix> [*]      Show the documents whose id starts with <prefix>, in key order
                          scan ws/alpha/   - the first 50 of them
                          scan ws/alpha/ * - all of them
                          A prefix with spaces at an end is quoted: scan "user " *
+                         scan <prefix> [*] where <conditions> [limit N] - only those that match
 
   count [<prefix>]       Count the documents whose id starts with <prefix>,
                          or all of them
                          Example: count ws/alpha/
+                         count [<prefix>] where <conditions> [limit N] - only those that match
+
+  where <field> <op> <value> [and ...]   (after select, scan or count), limit N
+                         <field> is a name or a dotted path: address.city, tags.0
+                         <op> is one of  =  !=  <  <=  >  >=  exists  prefix
+                         <value> is JSON, as in a document: "Alice", 30, 1.5, true,
+                         null, {"$oid": "..."}; exists takes no value, prefix takes a string
+                         Numbers compare by value whatever their type (Int32, Int64,
+                         Double); strings by their bytes; booleans, dates and ObjectIds
+                         among themselves. < <= > >= match only a field of the same kind
+                         as the value; = matches the same kind and value (an array or a
+                         document must be equal as a whole, number types included);
+                         != is the opposite of =, so it also matches a missing field.
+                         A field is not searched inside an array. limit N stops after N
+                         matches (it also replaces the default of 50 rows shown)
+                         Examples: select where age >= 30 and address.city = "Baku"
+                                   scan user- where name prefix "A" limit 10
+                                   count where email exists
+                         Cost: there is no index on fields. Every document in the range
+                         (all of them for select and count, the prefix for scan) is read
+                         and checked, so it takes time in proportion to the size of the
+                         range, and a limit ends the walk early. Write an id or a prefix
+                         that contains the words where or limit in quotes
 
   info                   Show database statistics and fragmentation
                          Displays live documents, file size, and compaction recommendations
