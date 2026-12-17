@@ -1265,7 +1265,7 @@ impl Database {
     /// # }
     /// ```
     pub fn backup<P: AsRef<Path>>(&self, dest: P) -> Result<u64> {
-        let dest = dest.as_ref();
+        let dest = &resolve_link(dest.as_ref());
         let _lock = acquire_lock(dest).map_err(|e| {
             if e.kind() == std::io::ErrorKind::WouldBlock {
                 std::io::Error::new(

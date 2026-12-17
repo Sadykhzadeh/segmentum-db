@@ -15,7 +15,7 @@ The library's changes are additions. In the `segmentum-cli` package's library, `
 - `Database::verify_file` reports an empty file, a prefix of a header and a file of up to 32 zero bytes as a torn tail at offset 0, the interrupted creation `open` finishes by writing the header again; it reported damage that `open` refuses. `--verify` says so ("open writes the header again").
 - An automatic snapshot that fails (a full disk, a read-only directory) is tried again once the log has grown by the threshold once more, not after every commit; each try serialised the whole index.
 - A checkpoint that a compaction overtook (it copied the index of the old file and finished after the swap) no longer records its length in the old file as the snapshot mark of the new one, which could hold automatic snapshots back.
-- `Database::open` and `Database::verify_file` follow a symbolic link to the file it points to. A database opened by the name of a link and by the name of its target was taken for two databases, each with its own lock file, so both could be open for writing at once; and a compaction replaced the link with a regular file and left the target as it was.
+- `Database::open`, `Database::verify_file` and `Database::backup` follow a symbolic link to the file it points to. A database opened by the name of a link and by the name of its target was taken for two databases, each with its own lock file, so both could be open for writing at once; and a compaction replaced the link with a regular file and left the target as it was. A backup to a link to an open database is refused, as one to its own name is.
 
 ### Command-line tool
 

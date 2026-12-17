@@ -198,3 +198,28 @@ fn backups_during_commits_and_compactions_are_consistent() {
     assert!(sizes.windows(2).all(|w| w[0] <= w[1]), "{sizes:?}");
     assert!(*sizes.last().unwrap() as u32 <= total);
 }
+
+/// A link to the open database is the open database: a backup there is
+/// refused, as one under the database's own name is.
+#[cfg(unix)]
+#[test]
+fn a_backup_to_a_link_to_an_open_database_is_refused() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let link = dir.path().join("link.sdb");
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a" }).unwrap();
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+
+    let err = db.backup(&link).unwrap_err();
+    assert!(
+        matches!(&err, segmentum::DbError::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "{err:?}"
+    );
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
