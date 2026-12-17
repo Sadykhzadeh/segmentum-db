@@ -552,6 +552,14 @@ impl Query {
     }
 }
 
+/// Whether two documents have the same value at `path` (both have the field).
+pub fn same_value(path: &[String], a: &RawDocument, b: &RawDocument) -> bool {
+    match (lookup(a, path).and_then(to_bson), lookup(b, path)) {
+        (Some(value), Some(other)) => equal(other, &value),
+        _ => false,
+    }
+}
+
 /// What a document is ordered by: see [`Query::compare_keys`]. Kinds are
 /// ordered null, numbers, strings, documents, arrays, ObjectIds, booleans,
 /// dates and then anything else; within a kind numbers go by value (a NaN
