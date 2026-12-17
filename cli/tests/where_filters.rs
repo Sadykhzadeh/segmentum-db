@@ -503,3 +503,50 @@ fn a_limited_order_by_keeps_the_first_rows_of_the_full_ordering() {
         );
     }
 }
+
+#[test]
+fn any_matches_an_item_of_an_array_of_documents() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("orders.sdb")).unwrap();
+    for d in [
+        doc! { "_id": "o1", "items": [{ "sku": "a", "qty": 1 }, { "sku": "b", "qty": 5 }] },
+        doc! { "_id": "o2", "items": [{ "sku": "a", "qty": 9 }] },
+        doc! { "_id": "o3", "items": [3, "x"] },
+        doc! { "_id": "o4" },
+        doc! { "_id": "o5", "items": [] },
+        doc! { "_id": "o6", "items": { "sku": "a", "qty": 9 } },
+        doc! { "_id": "o7", "items": [[{ "sku": "a", "qty": 9 }]] },
+        doc! { "_id": "o8", "items": [{ "sub": [{ "x": 1 }] }] },
+    ] {
+        db.put(d).unwrap();
+    }
+    let found = |cond: &str| ids(&run(&db, &format!("select * where {cond}")));
+
+    // Both tests on the same item: o1 has an "a" and a quantity of 5, in two items.
+    assert_eq!(found(r#"items any (sku = "a" and qty >= 5)"#), ["o2"]);
+    assert_eq!(
+        found(r#"items any (sku = "a") and items any (qty >= 5)"#),
+        ["o1", "o2"]
+    );
+    assert_eq!(found(r#"items any (sku = "b")"#), ["o1"]);
+    assert_eq!(found(r#"items any (qty > 100 or sku = "b")"#), ["o1"]);
+    assert_eq!(found(r#"items any (sku exists)"#), ["o1", "o2"]);
+    // Not an array of documents: nothing to match, and `not` is the opposite.
+    assert_eq!(
+        found(r#"not items any (sku = "a")"#),
+        ["o3", "o4", "o5", "o6", "o7", "o8"]
+    );
+    assert_eq!(found("items any (sub any (x = 1))"), ["o8"]);
+    assert_eq!(found(r#"items any (not sku = "a")"#), ["o1", "o8"]);
+    assert_eq!(
+        run(&db, r#"count where items any (qty >= 1)"#),
+        "2 matching documents"
+    );
+
+    let e = error(&db, r#"select where items any sku = "a""#);
+    assert!(e.contains("expected '('"), "{e}");
+    let e = error(&db, r#"select where items any (sku = "a""#);
+    assert!(e.contains("never closed"), "{e}");
+    let e = error(&db, "select where items any ()");
+    assert!(e.contains("Invalid condition"), "{e}");
+}

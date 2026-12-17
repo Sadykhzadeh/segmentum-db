@@ -1522,6 +1522,10 @@ fn handle_help() -> Result<String, CommandError> {
     <value> is JSON, as in a document: "Alice", 30, 1.5, true, null, {"$oid": "..."};
       exists takes no value, prefix takes a string, contains a value to find
       among the items of an array field (numbers by value)
+  <field> any (<conditions>) holds when some item of the array in the field is a
+  document that the conditions match, all on the same item: items any (sku = "a"
+  and qty >= 5). Inside the parentheses the fields are those of the item, and any
+  can nest. Items that are not documents never match.
   Numbers compare by value whatever their type (Int32, Int64, Double); strings by
   their bytes; booleans, dates and ObjectIds among themselves. < <= > >= match only
   a field of the same kind as the value; = matches the same kind and value (an array

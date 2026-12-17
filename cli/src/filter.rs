@@ -45,6 +45,9 @@ enum Expr {
     And(Vec<Expr>),
     Or(Vec<Expr>),
     Not(Box<Expr>),
+    /// Some item of the array at the path is a document that the inner
+    /// expression matches, with its fields as the paths.
+    Any(Path, Box<Expr>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -229,26 +232,46 @@ impl<'a> Parser<'a> {
             self.at += 1;
             inner
         } else {
-            Expr::Cond(self.condition()?)
+            self.condition_or_any()?
         };
         self.depth -= 1;
         Ok(expr)
     }
 
-    fn condition(&mut self) -> Parsed<Condition> {
+    /// A condition, or `<field> any (<conditions>)`, which holds when an item
+    /// of the array in the field is a document that the conditions match.
+    fn condition_or_any(&mut self) -> Parsed<Expr> {
         let path = self.path("a field name after 'where', 'and', 'or' or 'not'")?;
         self.skip();
+        if self.keyword("any") {
+            self.skip();
+            if !self.rest().starts_with('(') {
+                return self.fail(
+                    self.at,
+                    "expected '(' and the conditions on an item after 'any'",
+                );
+            }
+            let open = self.at;
+            self.at += 1;
+            let inner = self.or()?;
+            self.skip();
+            if !self.rest().starts_with(')') {
+                return self.fail(open, "this '(' is never closed");
+            }
+            self.at += 1;
+            return Ok(Expr::Any(path, Box::new(inner)));
+        }
         let (op, after) = self.operator()?;
         self.at = after;
         if op == Op::Exists {
-            return Ok(Condition {
+            return Ok(Expr::Cond(Condition {
                 path,
                 op,
                 value: Bson::Null,
-            });
+            }));
         }
         let value = self.value(op)?;
-        Ok(Condition { path, op, value })
+        Ok(Expr::Cond(Condition { path, op, value }))
     }
 
     /// A field: names joined by dots, each bare or in quotes (`"a.b".c`,
@@ -323,7 +346,7 @@ impl<'a> Parser<'a> {
                     None => self.fail(
                         at,
                         format!(
-                            "unknown operator '{}'; use = != < <= > >= exists prefix contains",
+                            "unknown operator '{}'; use = != < <= > >= exists prefix contains, or any (...) for an array of documents",
                             one_line(word)
                         ),
                     ),
@@ -776,6 +799,12 @@ impl Expr {
             Expr::And(parts) => parts.iter().all(|e| e.eval(doc)),
             Expr::Or(parts) => parts.iter().any(|e| e.eval(doc)),
             Expr::Not(inner) => !inner.eval(doc),
+            Expr::Any(path, inner) => match lookup(doc, path) {
+                Some(RawBsonRef::Array(items)) => items
+                    .into_iter()
+                    .any(|item| matches!(item, Ok(RawBsonRef::Document(d)) if inner.eval(d))),
+                _ => false,
+            },
         }
     }
 }
@@ -1358,6 +1387,12 @@ mod tests {
             Expr::And(parts) => parts.iter().all(|e| eval_b(e, doc)),
             Expr::Or(parts) => parts.iter().any(|e| eval_b(e, doc)),
             Expr::Not(inner) => !eval_b(inner, doc),
+            Expr::Any(path, inner) => match lookup_b(doc, path) {
+                Some(Bson::Array(items)) => items
+                    .iter()
+                    .any(|i| matches!(i, Bson::Document(d) if eval_b(inner, d))),
+                _ => false,
+            },
             Expr::Cond(c) => {
                 let found = lookup_b(doc, &c.path);
                 match c.op {
