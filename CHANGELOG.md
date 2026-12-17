@@ -6,6 +6,7 @@ The library's changes are additions, one of them a new `DbError` variant (the en
 
 ### Library
 
+- `Database::is_read_only()` says whether a database was opened read-only.
 - `Database::open_read_only(path)` (and `Options::read_only(true)`) opens a database for reading by any number of processes at once: it takes a shared lock on the lock file, so readers coexist and a writer is refused while one is open, and the other way round. It writes nothing: no header repair, no torn-tail cut or `.torn` file, no `.index` snapshot, no compaction; a torn tail is ignored in memory and shown by `recovery()`. It works on a file and a directory without write permission, sees the file as it was at open (no writer can change it while the handle lives; reopen to see later commits), and every method that writes returns the new `DbError::ReadOnly`.
 - `Database::update_with(id, f)` reads a document, lets `f` change it and stores it with no other write in between, so a read-modify-write from several threads loses nothing. It returns `Ok(false)` without calling `f` if there is no such document, and keeps the stored `_id`, first, whatever `f` does to it. `f` runs under the writer mutex: a write, `compact`, `delete_prefix`, `delete_range` or `subscribe` called from it deadlocks.
 - `Database::find_raw`, `Database::get_many_raw` and `Scan::raw` read documents as the BSON bytes stored in the file (`bson::RawDocumentBuf`), checksums verified, without decoding them into a `Document`. A scan that reads one field from each document took 20 ms instead of 52 ms in `bench --scans` (100,000 documents).
@@ -21,6 +22,7 @@ The library's changes are additions, one of them a new `DbError` variant (the en
 
 ### Command-line tool
 
+- `--read-only` opens the database with `Database::open_read_only`: several sessions can read one file at once, a writer is refused while they do, and nothing is written. `insert`, `put`, `update`, `delete`, `import`, `compact` and `checkpoint` fail with "The database is open read-only" (exit code 1 in a script); `info` says the database is open read-only.
 - `export <path>` and `import <path>`: every document to a file of one extended-JSON document per line, and back, keeping every BSON type and the order of the fields. Every document of an import is checked (that it is an object, its `_id`, its size) before anything is written, so a bad line imports nothing; `export` never overwrites an existing file.
 - `select <id>` prints the document as relaxed extended JSON, which `put` and `insert` take back, instead of bson's display form.
 - `update` takes an id that contains spaces when it is written as a JSON string: `update "my doc" {...}`.  An unquoted id with a space (`update my doc {...}`) says to write it in quotes, where it failed as an invalid document. `select` and `delete` take a quoted id too, so an id that is `*` or starts or ends with a space can be named; an id that itself starts with `"` is now written quoted, `select "\"x\""`.

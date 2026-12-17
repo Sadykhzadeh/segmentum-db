@@ -117,6 +117,16 @@ pub fn execute_command(db: &Database, line: &str) -> Result<String, CommandError
         None => (line.to_lowercase(), ""),
     };
 
+    // A command that writes is refused before its arguments are read.
+    if db.is_read_only()
+        && matches!(
+            cmd.as_str(),
+            "insert" | "put" | "update" | "delete" | "compact" | "checkpoint" | "import"
+        )
+    {
+        return Err(DbError::ReadOnly.into());
+    }
+
     match cmd.as_str() {
         "insert" => handle_insert(db, rest),
         "put" => handle_put(db, rest),
@@ -990,6 +1000,11 @@ fn handle_info(db: &Database) -> Result<String, CommandError> {
         (None, None) => format!("\n├─ Opened by reading {replayed}; no index snapshot"),
     });
 
+    if db.is_read_only() {
+        output
+            .push_str("\n├─ Open read-only: nothing is written, and the file is as it was at open");
+    }
+
     // Add recommendation if fragmentation is high
     if info.fragmentation_percent > 30.0 {
         output.push_str(&format!(
@@ -1127,6 +1142,9 @@ fn handle_help() -> Result<String, CommandError> {
 
   exit                   Leave the REPL (or press Ctrl-D); in a script, stop
                          there without an error
+
+Started with --read-only, the database is read, never written: insert, put, update,
+delete, import, compact and checkpoint fail, the other commands work as usual.
 
 Note: Database files are created automatically when you specify --file <path>"#
         .to_string())

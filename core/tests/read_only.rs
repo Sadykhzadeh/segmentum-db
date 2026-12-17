@@ -81,6 +81,7 @@ fn options_and_open_read_only_are_the_same() {
     let dir = tempdir().unwrap();
     let path = sample(dir.path());
     let db = Database::open_with(&path, Options::new().read_only(true)).unwrap();
+    assert!(db.is_read_only());
     assert!(matches!(
         db.insert(doc! { "_id": "x" }),
         Err(DbError::ReadOnly)
@@ -495,4 +496,12 @@ fn child_holds_a_writer() {
     let mut sink = String::new();
     let _ = std::io::stdin().read_line(&mut sink);
     drop(db);
+}
+
+#[test]
+fn is_read_only_tells_the_two_apart() {
+    let dir = tempdir().unwrap();
+    let path = sample(dir.path());
+    assert!(Database::open_read_only(&path).unwrap().is_read_only());
+    assert!(!Database::open(&path).unwrap().is_read_only());
 }

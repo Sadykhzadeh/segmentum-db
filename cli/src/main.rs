@@ -19,6 +19,9 @@ Usage: segmentum [OPTIONS]
 Options:
   -f, --file <FILE>      Path to the database file [default: default.sdb]
   -s, --script <SCRIPT>  Path to a script file to execute, or - to read it from standard input
+      --read-only        Open the database for reading only: nothing is written to it or beside it,
+                         other read-only sessions can read it at the same time, and a command
+                         that writes fails
       --verify           Check the file's header and every checksum and exit, without opening it
                          as a database (works on a file that cannot be opened; changes nothing)
   -h, --help             Print help
@@ -30,6 +33,7 @@ struct Cli {
     file: PathBuf,
     script: Option<PathBuf>,
     verify: bool,
+    read_only: bool,
 }
 
 enum Parsed {
@@ -42,6 +46,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Parsed, String> {
         file: PathBuf::from("default.sdb"),
         script: None,
         verify: false,
+        read_only: false,
     };
     // A second `--file` would have replaced the first without a word, and a
     // script meant for one database would run on another.
@@ -96,6 +101,10 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Parsed, String> {
             "--verify" => {
                 switch("--verify")?;
                 cli.verify = true;
+            }
+            "--read-only" => {
+                switch("--read-only")?;
+                cli.read_only = true;
             }
             "-h" | "--help" => {
                 switch("--help")?;
@@ -171,7 +180,12 @@ fn main() -> ExitCode {
                 e => format!("{}: {e}", cli.file.display()).into(),
             })
     } else {
-        match Database::open(&cli.file) {
+        let opened = if cli.read_only {
+            Database::open_read_only(&cli.file)
+        } else {
+            Database::open(&cli.file)
+        };
+        match opened {
             Ok(db) => match cli.script {
                 Some(script) => run_script(&db, &script),
                 None => run_repl(&db),
@@ -226,6 +240,11 @@ mod tests {
         };
         assert_eq!(c.file, PathBuf::from("x.sdb"));
         assert_eq!(c.script, Some(PathBuf::from("y.txt")));
+        let Ok(Parsed::Run(c)) = run(&["--read-only", "-f", "a.sdb"]) else {
+            panic!()
+        };
+        assert!(c.read_only);
+        assert!(run(&["--read-only=yes"]).is_err());
         assert!(run(&["--verify=no"]).is_err());
         assert!(run(&["--help=x"]).is_err());
         assert!(matches!(run(&["-V"]), Ok(Parsed::Exit(t)) if t.starts_with("segmentum 0.")));

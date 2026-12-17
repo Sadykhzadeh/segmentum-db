@@ -1479,6 +1479,12 @@ impl Database {
         self.stopped.get().map(String::as_str)
     }
 
+    /// Whether the database was opened read-only, see [`Database::open_read_only`]:
+    /// every write then returns [`DbError::ReadOnly`].
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// The error every write returns once the database has stopped.
     fn check_writable(&self) -> Result<()> {
         if self.read_only {

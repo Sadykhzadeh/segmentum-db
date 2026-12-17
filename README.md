@@ -99,6 +99,7 @@ cargo install segmentum-cli --locked
 segmentum --file mydata.sdb                         # interactive
 segmentum --file shop.sdb --script examples/ecommerce.sdbl
 segmentum --file mydata.sdb --verify                # check every checksum and exit
+segmentum --file mydata.sdb --read-only             # read without writing, beside other readers
 ```
 
 Each [release](https://github.com/Sadykhzadeh/segmentum-db/releases) also has the binary built for Linux (x86-64 and ARM64), macOS (Apple silicon) and Windows (x86-64), with a `SHA256SUMS` file to check the download against and build provenance (`gh attestation verify <archive> --repo Sadykhzadeh/segmentum-db`). From a checkout, `cargo run --release -p segmentum-cli -- --file mydata.sdb` does the same. A session:
@@ -131,6 +132,8 @@ The commands:
 - `info` shows the format version, the number of documents, the file size, the fragmentation and how the database was opened (from the index snapshot or by reading the log); `compact` reclaims the dead space; `checkpoint` writes the index snapshot now; `backup <path>` writes a consistent copy, replacing a file at `<path>` unless that is an open database (see [Online backup](#online-backup))
 - `export <path>` writes every document to a new file (it never replaces one; `export`, `import` and `backup` take a path in quotes, `export "C:\my dir\dump.jsonl"`, with no escapes between the quotes unless there is a quote inside the path, which makes it a JSON string, as for an id), one per line as canonical extended JSON (an Int64 stays an Int64, a date a date), and `import <path>` stores the documents of such a file (a regular file, not a pipe: it is read twice), or of any file of one JSON document per line: an `_id` replaces the document stored under it, a document without one gets a new ObjectId, and every document is checked (its `_id`, its size) before anything is written, so a bad line imports nothing, naming its line (a file changed meanwhile is reported with how many documents were stored)
 - `verify` checks the header and every checksum and changes nothing (`info`, `verify`, `compact` and `checkpoint` take no argument); `help` lists the commands; `exit` or Ctrl-D leaves (Ctrl-C only drops the line being typed). Lines pasted at the prompt run one by one, and `#` comments are skipped, as in a script
+
+`--read-only` opens the database with `Database::open_read_only` (see [Reading from several processes](#reading-from-several-processes)): any number of sessions can read the same file at the same time, a session without the flag is refused while one is open, and nothing is written to the file or beside it. `insert`, `put`, `update`, `delete`, `import`, `compact` and `checkpoint` then fail with "The database is open read-only", as a failing command does in a script (non-zero exit code); `select`, `scan`, `count`, `info`, `verify`, `export` and `backup` work, and a file that does not exist is an error, not a new database.
 
 `--verify` on the command line does the same check without opening the file as a database, so it works on a file that `open` refuses (a damaged middle, a wrong version) and never cuts a torn tail. It prints the report, or the first problem and a non-zero exit code.
 
