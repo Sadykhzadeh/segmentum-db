@@ -2792,16 +2792,16 @@ impl Database {
         }
     }
 
-    /// Creates a secondary index named `name`: an ordered index of one field,
-    /// which [`Database::find_by`] and [`Database::scan_index`] read, kept up to
-    /// date by every write from now on.
+    /// Creates a secondary index named `name`: an ordered index of one field or of
+    /// a tuple of fields, which [`Database::find_by`], [`Database::scan_index`]
+    /// and their compound forms read, kept up to date by every write from now on.
     ///
     /// The index is built from the documents that are there, which reads every
     /// one of them once, and writers wait for it. It holds the key of each
     /// document that has the field, in memory (see the README for what it
     /// costs). Keys of every BSON type have one total order, which
     /// [`IndexSpec`] describes; an array is one value, not one key for each of
-    /// its elements.
+    /// its elements, unless the spec is [`IndexSpec::multikey`].
     ///
     /// The definition of the index is saved beside the database file
     /// (`<file name>.secondary`) before the call returns, and the index is
