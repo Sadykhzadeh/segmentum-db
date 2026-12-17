@@ -255,6 +255,12 @@ fn split_id_and_document(args: &str) -> Result<(String, bson::Document), Command
         (id, &args[strings.byte_offset()..])
     } else {
         let (id, json) = args.split_once(char::is_whitespace).ok_or(usage)?;
+        // Not a document: the id probably has a space, which cut it short.
+        if !json.trim_start().starts_with('{') {
+            return Err(CommandError::Usage(
+                "update <id> <JSON>; an id with spaces is written in quotes: update \"my doc\" {...}",
+            ));
+        }
         (id.to_string(), json)
     };
     let json = json.trim();
@@ -1357,7 +1363,6 @@ mod tests {
         for bad in [
             r#"update my {"a": {"v": 1}"#,
             r#"update my {"v": 1} {"w": 2}"#,
-            "update my doc {nope",
             r#"update "my doc {"v": 1}"#,
         ] {
             assert!(
@@ -1365,7 +1370,13 @@ mod tests {
                 "{bad}"
             );
         }
-        for bad in ["update my", r#"update "my doc""#, r#"update "my doc"   "#] {
+        // `my doc {nope` is not a document either: the id has a space in it.
+        for bad in [
+            "update my",
+            "update my doc {nope",
+            r#"update "my doc""#,
+            r#"update "my doc"   "#,
+        ] {
             assert!(
                 matches!(execute_command(&db, bad), Err(CommandError::Usage(_))),
                 "{bad}"
