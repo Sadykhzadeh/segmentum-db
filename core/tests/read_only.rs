@@ -520,3 +520,53 @@ fn is_read_only_tells_the_two_apart() {
     assert!(Database::open_read_only(&path).unwrap().is_read_only());
     assert!(!Database::open(&path).unwrap().is_read_only());
 }
+
+#[test]
+fn indexes_are_read_and_never_written_by_a_reader() {
+    use bson::Bson;
+    use segmentum::IndexSpec;
+    let _serial = serial();
+    let dir = tempdir().unwrap();
+    let path = sample(dir.path());
+    {
+        let db = Database::open(&path).unwrap();
+        db.create_index("by_n", IndexSpec::field("n").unique())
+            .unwrap();
+    }
+    let before = contents(dir.path());
+    assert!(before.contains_key("shop.sdb.secondary"));
+
+    let db = Database::open_read_only(&path).unwrap();
+    assert_eq!(db.open_report().indexes_built, 1);
+    assert_eq!(db.indexes().len(), 1);
+    let found: Vec<String> = db
+        .find_by("by_n", &Bson::Int32(2))
+        .unwrap()
+        .map(|item| item.unwrap().0)
+        .collect();
+    assert_eq!(found, ["b"]);
+    assert_eq!(db.scan_index("by_n", ..).unwrap().count(), 3);
+
+    assert!(matches!(
+        db.create_index("other", IndexSpec::field("n")),
+        Err(DbError::ReadOnly)
+    ));
+    assert!(matches!(db.drop_index("by_n"), Err(DbError::ReadOnly)));
+    assert!(matches!(db.drop_index("nope"), Err(DbError::ReadOnly)));
+    assert_eq!(db.indexes().len(), 1);
+    assert_eq!(contents(dir.path()), before, "changed while open");
+    drop(db);
+    assert_eq!(contents(dir.path()), before, "changed by dropping it");
+}
+
+#[test]
+fn a_damaged_definitions_file_stops_a_reader_and_is_left_alone() {
+    let _serial = serial();
+    let dir = tempdir().unwrap();
+    let path = sample(dir.path());
+    fs::write(dir.path().join("shop.sdb.secondary"), b"damaged").unwrap();
+    let before = contents(dir.path());
+    let error = Database::open_read_only(&path).unwrap_err();
+    assert!(matches!(error, DbError::CorruptedData { .. }), "{error:?}");
+    assert_eq!(contents(dir.path()), before);
+}
