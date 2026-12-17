@@ -781,3 +781,30 @@ fn a_multikey_index_is_on_one_field() {
     db.insert(doc! { "_id": "1", "a": 5 }).unwrap();
     assert_eq!(ids(db.find_by("a", &Bson::Int32(5)).unwrap()), ["1"]);
 }
+
+#[test]
+fn counts_ids_and_the_last_few_of_an_index() {
+    let (_dir, db) = open();
+    db.create_index("by_n", IndexSpec::field("n")).unwrap();
+    for n in 0..20 {
+        db.insert(doc! { "_id": format!("d{n:02}"), "n": n % 10 })
+            .unwrap();
+    }
+    assert_eq!(db.count_by("by_n", &Bson::Int32(3)).unwrap(), 2);
+    assert_eq!(db.ids_by("by_n", &Bson::Int32(3)).unwrap(), ["d03", "d13"]);
+    assert_eq!(db.count_index("by_n", Bson::Int32(8)..).unwrap(), 4);
+    assert_eq!(db.count_index("by_n", ..).unwrap(), 20);
+    assert_eq!(
+        db.count_index("by_n", Bson::Int32(5)..Bson::Int32(5))
+            .unwrap(),
+        0
+    );
+    let last: Vec<String> = db
+        .scan_index_last("by_n", .., 3)
+        .unwrap()
+        .map(|item| item.unwrap().0)
+        .collect();
+    assert_eq!(last, ["d18", "d09", "d19"]);
+    assert_eq!(db.scan_index_last("by_n", .., 0).unwrap().count(), 0);
+    assert_eq!(db.scan_index_last("by_n", .., 100).unwrap().count(), 20);
+}

@@ -377,13 +377,16 @@ impl Index {
 
     /// The ids whose value is within `[lower, upper)` in key bytes, in order of
     /// value and then of id.
-    fn ids(
-        &self,
-        lower: Bound<&[u8]>,
-        upper: Bound<&[u8]>,
-    ) -> impl DoubleEndedIterator<Item = &str> {
+    fn ids<'a, 'b>(
+        &'a self,
+        lower: &'b Bound<Vec<u8>>,
+        upper: &'b Bound<Vec<u8>>,
+    ) -> impl DoubleEndedIterator<Item = &'a str> {
         let empty = matches!((lower, upper), (Bound::Included(l), Bound::Excluded(u)) if l >= u);
-        let range = (!empty).then(|| self.entries.range::<[u8], _>((lower, upper)));
+        let range = (!empty).then(|| {
+            self.entries
+                .range::<[u8], _>((as_slice(lower), as_slice(upper)))
+        });
         range
             .into_iter()
             .flatten()
@@ -530,6 +533,53 @@ impl Secondary {
         prefix: &[Bson],
         bounds: &R,
     ) -> Result<Vec<&str>> {
+        Ok(match self.locate(name, prefix, bounds)? {
+            Some((index, lower, upper)) => index.ids(&lower, &upper).collect(),
+            None => Vec::new(),
+        })
+    }
+
+    /// The last `n` ids of [`range`](Self::range), in the same order, found
+    /// from the end without walking the rest of the range.
+    pub(crate) fn range_last<R: RangeBounds<Bson>>(
+        &self,
+        name: &str,
+        prefix: &[Bson],
+        bounds: &R,
+        n: usize,
+    ) -> Result<Vec<&str>> {
+        Ok(match self.locate(name, prefix, bounds)? {
+            Some((index, lower, upper)) => {
+                let mut ids: Vec<&str> = index.ids(&lower, &upper).rev().take(n).collect();
+                ids.reverse();
+                ids
+            }
+            None => Vec::new(),
+        })
+    }
+
+    /// How many entries [`range`](Self::range) would return.
+    pub(crate) fn count<R: RangeBounds<Bson>>(
+        &self,
+        name: &str,
+        prefix: &[Bson],
+        bounds: &R,
+    ) -> Result<usize> {
+        Ok(match self.locate(name, prefix, bounds)? {
+            Some((index, lower, upper)) => index.ids(&lower, &upper).count(),
+            None => 0,
+        })
+    }
+
+    /// The index `name` and the byte bounds of the entries of a query; `None`
+    /// when no entry can match.
+    #[allow(clippy::type_complexity)]
+    fn locate<R: RangeBounds<Bson>>(
+        &self,
+        name: &str,
+        prefix: &[Bson],
+        bounds: &R,
+    ) -> Result<Option<(&Index, Bound<Vec<u8>>, Bound<Vec<u8>>)>> {
         let index = self
             .indexes
             .get(name)
@@ -569,15 +619,21 @@ impl Secondary {
         };
         // A lower bound that has no successor leaves nothing above it.
         let Some(lower) = lower else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
-        let upper = match &upper {
-            Some(u) => Bound::Excluded(u.as_slice()),
+        let upper = match upper {
+            Some(u) => Bound::Excluded(u),
             None => Bound::Unbounded,
         };
-        Ok(index
-            .ids(Bound::Included(lower.as_slice()), upper)
-            .collect())
+        Ok(Some((index, Bound::Included(lower), upper)))
+    }
+}
+
+fn as_slice(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+    match bound {
+        Bound::Included(b) => Bound::Included(b.as_slice()),
+        Bound::Excluded(b) => Bound::Excluded(b.as_slice()),
+        Bound::Unbounded => Bound::Unbounded,
     }
 }
 

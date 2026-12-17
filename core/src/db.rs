@@ -2989,6 +2989,74 @@ impl Database {
         Ok(Scan::new(Arc::clone(&state.files), entries))
     }
 
+    /// The last `n` documents of [`Database::scan_index`] for the same
+    /// `bounds`, still in the order of the value and then of the id (`.rev()`
+    /// gives the newest first). `scan_index(..).rev().take(n)` copies every
+    /// entry of the range before it returns the first of them; this walks
+    /// back from the end of the range and copies `n`, so the latest few of a
+    /// large index cost the same as of a small one.
+    pub fn scan_index_last<R: RangeBounds<Bson>>(
+        &self,
+        name: &str,
+        bounds: R,
+        n: usize,
+    ) -> Result<Scan> {
+        let state = self.read_state();
+        let ids = state.secondary.range_last(name, &[], &bounds, n)?;
+        let entries = Taken::from_entries(
+            ids.into_iter()
+                .filter_map(|id| state.index.get_key_value(id)),
+        );
+        Ok(Scan::new(Arc::clone(&state.files), entries))
+    }
+
+    /// How many documents [`Database::find_by`] would return, without reading
+    /// any of them.
+    pub fn count_by(&self, name: &str, value: &Bson) -> Result<usize> {
+        self.count_index(name, value.clone()..=value.clone())
+    }
+
+    /// How many entries [`Database::scan_index`] would return for `bounds`,
+    /// without reading any document: a walk over the index, not over the
+    /// file. In a multikey index a document counts once for each of its
+    /// elements in the range.
+    pub fn count_index<R: RangeBounds<Bson>>(&self, name: &str, bounds: R) -> Result<usize> {
+        self.read_state().secondary.count(name, &[], &bounds)
+    }
+
+    /// The ids [`Database::find_by`] would return, without reading any
+    /// document.
+    pub fn ids_by(&self, name: &str, value: &Bson) -> Result<Vec<String>> {
+        self.index_ids(name, value.clone()..=value.clone())
+    }
+
+    /// The ids [`Database::scan_index`] would return for `bounds`, in the same
+    /// order, without reading any document.
+    ///
+    /// ```
+    /// use bson::{Bson, doc};
+    /// use segmentum::{Database, IndexSpec, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// let db = Database::open(dir.path().join("events.sdb"))?;
+    /// db.create_index("by_at", IndexSpec::field("at"))?;
+    /// for at in [5, 1, 9, 3] {
+    ///     db.insert(doc! { "_id": format!("e{at}"), "at": at })?;
+    /// }
+    /// assert_eq!(db.index_ids("by_at", Bson::Int32(2)..)?, ["e3", "e5", "e9"]);
+    /// assert_eq!(db.count_index("by_at", ..Bson::Int32(5))?, 2);
+    /// let latest = db.scan_index_last("by_at", .., 2)?;
+    /// assert_eq!(latest.map(|i| i.map(|(id, _)| id)).collect::<Result<Vec<_>>>()?, ["e5", "e9"]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn index_ids<R: RangeBounds<Bson>>(&self, name: &str, bounds: R) -> Result<Vec<String>> {
+        let state = self.read_state();
+        let ids = state.secondary.range(name, &[], &bounds)?;
+        Ok(ids.into_iter().map(str::to_string).collect())
+    }
+
     /// Validates document ID against constraints.
     fn validate_id(&self, id: &str) -> Result<()> {
         if id.is_empty() {

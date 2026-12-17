@@ -553,6 +553,8 @@ impl Harness {
                 });
                 assert_eq!(found, want, "{name}: find_by_values {probe:?}");
                 if len == 1 {
+                    assert_eq!(self.db().count_by(name, &probe[0]).unwrap(), want.len());
+                    assert_eq!(self.db().ids_by(name, &probe[0]).unwrap(), want);
                     let single: Vec<String> = self
                         .db()
                         .find_by(name, &probe[0])
@@ -600,6 +602,26 @@ impl Harness {
                     found, want,
                     "{name}: {prefix:?} then {lower:?} .. {upper:?}"
                 );
+                if fixed == 0 {
+                    let bounds = (lower.clone(), upper.clone());
+                    assert_eq!(
+                        self.db().count_index(name, bounds.clone()).unwrap(),
+                        want.len()
+                    );
+                    assert_eq!(self.db().index_ids(name, bounds.clone()).unwrap(), want);
+                    let n = self.rng.below(4) as usize;
+                    let last: Vec<String> = self
+                        .db()
+                        .scan_index_last(name, bounds, n)
+                        .unwrap()
+                        .map(|item| item.unwrap().0)
+                        .collect();
+                    assert_eq!(
+                        last,
+                        want[want.len().saturating_sub(n)..],
+                        "{name}: last {n}"
+                    );
+                }
             }
         }
         assert_eq!(self.db().count(), self.model.len());
