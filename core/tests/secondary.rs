@@ -424,3 +424,173 @@ fn readers_see_each_commit_in_every_index_at_once() {
     assert_eq!(db.find_by("by_a", &Bson::Int32(0)).unwrap().count(), 0);
     assert_eq!(db.indexes()[0].entries, 1);
 }
+
+fn definitions_path(db_path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = db_path.file_name().unwrap().to_os_string();
+    name.push(".secondary");
+    db_path.with_file_name(name)
+}
+
+#[test]
+fn indexes_survive_a_reopen_and_are_built_from_the_documents() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("reopen.sdb");
+    {
+        let db = Database::open(&path).unwrap();
+        db.insert(doc! { "_id": "a", "email": "a@x", "n": 2 })
+            .unwrap();
+        db.create_index("by_email", IndexSpec::field("email").unique())
+            .unwrap();
+        db.create_index("by_n", IndexSpec::field("n")).unwrap();
+        db.insert(doc! { "_id": "b", "email": "b@x", "n": 1 })
+            .unwrap();
+        // Part of the log is covered by a snapshot and part is not.
+        db.checkpoint().unwrap();
+        db.insert(doc! { "_id": "c", "email": "c@x", "n": 1 })
+            .unwrap();
+        db.delete("a").unwrap();
+    }
+    let db = Database::open(&path).unwrap();
+    assert!(db.open_report().snapshot_offset.is_some());
+    assert_eq!(db.open_report().indexes_built, 2);
+    let info = db.indexes();
+    assert_eq!(info.len(), 2);
+    assert_eq!(info[0].name, "by_email");
+    assert!(info[0].spec.is_unique());
+    assert_eq!(info[0].entries, 2);
+    assert_eq!(
+        ids(db.find_by("by_n", &Bson::Int32(1)).unwrap()),
+        ["b", "c"]
+    );
+    assert!(db.insert(doc! { "_id": "d", "email": "b@x" }).is_err());
+    // A database that was compacted keeps them too.
+    db.compact().unwrap();
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert_eq!(ids(db.scan_index("by_email", ..).unwrap()), ["b", "c"]);
+}
+
+#[test]
+fn a_dropped_index_stays_dropped() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("dropped.sdb");
+    let db = Database::open(&path).unwrap();
+    db.create_index("one", IndexSpec::field("a")).unwrap();
+    db.create_index("two", IndexSpec::field("b")).unwrap();
+    assert!(db.drop_index("one").unwrap());
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert_eq!(
+        db.indexes()
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect::<Vec<_>>(),
+        ["two"]
+    );
+    assert!(db.drop_index("two").unwrap());
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert!(db.indexes().is_empty());
+    assert_eq!(db.open_report().indexes_built, 0);
+}
+
+#[test]
+fn an_index_that_cannot_be_saved_is_not_created() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("unsaved.sdb");
+    let db = Database::open(&path).unwrap();
+    // A directory where the temporary file goes makes the save fail.
+    let mut temp = definitions_path(&path).into_os_string();
+    temp.push(".tmp");
+    fs::create_dir(&temp).unwrap();
+    let error = db.create_index("a", IndexSpec::field("a")).unwrap_err();
+    assert!(matches!(error, DbError::Io(_)), "{error:?}");
+    assert!(db.indexes().is_empty());
+    fs::remove_dir(&temp).unwrap();
+    db.create_index("a", IndexSpec::field("a")).unwrap();
+    fs::create_dir(&temp).unwrap();
+    assert!(db.drop_index("a").is_err());
+    assert_eq!(db.indexes().len(), 1);
+}
+
+#[test]
+fn a_damaged_definitions_file_is_an_error_not_a_database_without_indexes() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("damaged.sdb");
+    {
+        let db = Database::open(&path).unwrap();
+        db.create_index("a", IndexSpec::field("a").unique())
+            .unwrap();
+    }
+    let sidecar = definitions_path(&path);
+    let good = fs::read(&sidecar).unwrap();
+    for damaged in [
+        good[..good.len() - 1].to_vec(),
+        {
+            let mut bytes = good.clone();
+            bytes[good.len() / 2] ^= 1;
+            bytes
+        },
+        Vec::new(),
+    ] {
+        fs::write(&sidecar, damaged).unwrap();
+        let error = Database::open(&path).unwrap_err();
+        assert!(matches!(error, DbError::CorruptedData { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("damaged.sdb.secondary"),
+            "{error}"
+        );
+    }
+    fs::write(&sidecar, good).unwrap();
+    assert_eq!(Database::open(&path).unwrap().indexes().len(), 1);
+}
+
+#[test]
+fn a_unique_index_that_the_documents_break_stops_the_open_and_says_how_to_go_on() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("broken.sdb");
+    {
+        let db = Database::open(&path).unwrap();
+        db.create_index("by_a", IndexSpec::field("a").unique())
+            .unwrap();
+    }
+    // Another process, or an older build, wrote two documents with one value.
+    let other = dir.path().join("other.sdb");
+    {
+        let db = Database::open(&other).unwrap();
+        db.insert(doc! { "_id": "x", "a": 1 }).unwrap();
+        db.insert(doc! { "_id": "y", "a": 1 }).unwrap();
+    }
+    fs::copy(&other, &path).unwrap();
+    let error = Database::open(&path).unwrap_err();
+    assert!(matches!(error, DbError::InvalidIndex { .. }), "{error:?}");
+    assert!(
+        error.to_string().contains("broken.sdb.secondary"),
+        "{error}"
+    );
+    fs::remove_file(definitions_path(&path)).unwrap();
+    let db = Database::open(&path).unwrap();
+    assert_eq!(db.count(), 2);
+    assert!(db.indexes().is_empty());
+}
+
+#[test]
+fn a_backup_keeps_the_indexes_of_the_original() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("original.sdb");
+    let copy = dir.path().join("copy.sdb");
+    let db = Database::open(&path).unwrap();
+    db.create_index("by_a", IndexSpec::field("a")).unwrap();
+    db.insert(doc! { "_id": "x", "a": 1 }).unwrap();
+    db.backup(&copy).unwrap();
+    {
+        let backup = Database::open(&copy).unwrap();
+        assert_eq!(backup.indexes().len(), 1);
+        assert_eq!(ids(backup.find_by("by_a", &Bson::Int32(1)).unwrap()), ["x"]);
+    }
+    // A backup of a database without indexes does not keep an old one's.
+    db.drop_index("by_a").unwrap();
+    db.backup(&copy).unwrap();
+    assert!(Database::open(&copy).unwrap().indexes().is_empty());
+    assert!(!definitions_path(&copy).exists());
+}

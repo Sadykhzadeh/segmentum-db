@@ -873,6 +873,9 @@ pub struct OpenReport {
     pub frames_replayed: u64,
     /// Bytes of log read and checked.
     pub bytes_replayed: u64,
+    /// Secondary indexes built from the documents at open, which read every
+    /// document once (0 if the database has none).
+    pub indexes_built: usize,
 }
 
 /// What [`Database::verify`] found out about the snapshot file.
@@ -1062,7 +1065,26 @@ impl Database {
             id,
             _lock: lock,
         });
-        let state = State::new(index, Arc::clone(&files), len, tail);
+        let mut state = State::new(index, Arc::clone(&files), len, tail);
+        let mut report = report;
+        let defs = secondary::load_definitions(&path)?;
+        if !defs.is_empty() {
+            let built = secondary::build(&defs, by_offset(&state)).map_err(|e| match e {
+                DbError::UniqueViolation { index, id } => DbError::InvalidIndex {
+                    name: index,
+                    reason: format!(
+                        "the documents break it (document '{id}' is one of two with the same value); \
+                         delete {} to open the database without indexes",
+                        secondary::path_of(&path).display()
+                    ),
+                },
+                other => other,
+            })?;
+            report.indexes_built = built.len();
+            for (name, index) in built {
+                state.secondary.insert(name, index);
+            }
+        }
         // The growth rule of automatic compaction counts from what a
         // compaction would leave of the file as it is now: a file opened full
         // of dead bytes can still be compacted at once, but one opened right
@@ -1423,12 +1445,13 @@ impl Database {
                 e
             }
         })?;
-        let (files, len, snapshot) = {
+        let (files, len, snapshot, definitions) = {
             let state = self.read_state();
             (
                 Arc::clone(&state.files),
                 state.len,
                 snapshot::encode(state.files.id, state.len, state.tail, &state.index),
+                state.secondary.specs(),
             )
         };
         let mut partial_name = dest.file_name().unwrap_or_default().to_os_string();
@@ -1460,6 +1483,13 @@ impl Database {
             drop(file);
             self.io.rename(&snapshot_temp, &snapshot::path_of(dest))?;
             self.io.sync_dir(dest)?;
+            // The copy keeps the secondary indexes of the original, and only
+            // theirs: an index file of an older backup in its place goes.
+            if definitions.is_empty() {
+                let _ = remove_file(secondary::path_of(dest));
+            } else {
+                write_definitions(&self.io, dest, &definitions)?;
+            }
             Ok(len)
         })();
         if result.is_err() {
@@ -2768,7 +2798,13 @@ impl Database {
     /// document that has the field, in memory (see the README for what it
     /// costs). Keys of every BSON type have one total order, which
     /// [`IndexSpec`] describes; an array is one value, not one key for each of
-    /// its elements. The index lasts until the database is closed.
+    /// its elements.
+    ///
+    /// The definition of the index is saved beside the database file
+    /// (`<file name>.secondary`) before the call returns, and the index is
+    /// built again from the documents each time the database is opened, so
+    /// opening a large database with indexes takes longer: see the README.
+    /// The data file does not change.
     ///
     /// ```
     /// use bson::{Bson, doc};
@@ -2829,11 +2865,14 @@ impl Database {
             if state.secondary.contains(name) {
                 return Err(DbError::IndexExists(name.to_string()));
             }
-            let defs = [(name.to_string(), spec)];
+            let defs = [(name.to_string(), spec.clone())];
             let mut built = secondary::build(&defs, by_offset(&state))?;
             built.pop().map(|(_, index)| index)
         };
         if let Some(index) = built {
+            let mut defs = self.read_state().secondary.specs();
+            defs.push((name.to_string(), spec));
+            self.save_definitions(&defs)?;
             self.write_state().secondary.insert(name.to_string(), index);
         }
         Ok(())
@@ -2844,7 +2883,20 @@ impl Database {
     pub fn drop_index(&self, name: &str) -> Result<bool> {
         let _writer = self.lock_writer();
         self.check_writable()?;
+        let mut defs = self.read_state().secondary.specs();
+        let before = defs.len();
+        defs.retain(|(existing, _)| existing != name);
+        if defs.len() == before {
+            return Ok(false);
+        }
+        self.save_definitions(&defs)?;
         Ok(self.write_state().secondary.remove(name))
+    }
+
+    /// Replaces the file of index definitions with `defs`, so that a crash
+    /// leaves the old file or the new one. The caller holds the writer mutex.
+    fn save_definitions(&self, defs: &[(String, IndexSpec)]) -> Result<()> {
+        write_definitions(&self.io, &self.path, defs)
     }
 
     /// The secondary indexes, by name.
@@ -2989,6 +3041,30 @@ fn dead_bytes(state: &State) -> u64 {
         state.index.len(),
         state.live_bytes,
     ))
+}
+
+/// Writes the definitions of the secondary indexes of the database at
+/// `db_path`: to a temporary file, flushed, then renamed over the old file.
+fn write_definitions(io: &Io, db_path: &Path, defs: &[(String, IndexSpec)]) -> Result<()> {
+    let bytes = secondary::encode_definitions(defs);
+    let temp = secondary::temp_path_of(db_path);
+    let target = secondary::path_of(db_path);
+    let result = (|| -> Result<()> {
+        let file = io.open(
+            OpenOptions::new().create(true).write(true).truncate(true),
+            &temp,
+        )?;
+        io.write_definitions(&file, &bytes)?;
+        io.sync_all(&file)?;
+        drop(file);
+        io.rename(&temp, &target)?;
+        io.sync_dir(&target)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = remove_file(&temp);
+    }
+    result
 }
 
 /// Every document of the state in the order of its place in the file, which is

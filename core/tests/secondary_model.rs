@@ -17,7 +17,6 @@ use segmentum::{Database, DbError, IndexSpec, Result, WriteBatch};
 use tempfile::{TempDir, tempdir};
 
 const ID_POOL: u64 = 20;
-const REOPEN: bool = false;
 
 fn rank(v: &Bson) -> u8 {
     match v {
@@ -285,11 +284,7 @@ impl Harness {
                 assert_eq!(count, removed_before - self.model.len());
             }
             82..=85 => self.db().compact().unwrap(),
-            86..=89 => {
-                if REOPEN {
-                    self.reopen()
-                }
-            }
+            86..=89 => self.reopen(),
             _ => self.drop_and_recreate(),
         }
     }

@@ -53,8 +53,9 @@
 //!   which writes nothing, while no writer has the database open.
 //! - **Every key is in memory.** Open reads the log written since the last index
 //!   snapshot ([`Database::checkpoint`]), or all of it when there is none.
-//! - **Documents are found by id**, or by a prefix or a range of ids. There are no
-//!   secondary indexes and no queries on other fields.
+//! - **Documents are found by id**, by a prefix or a range of ids, or by the value
+//!   or a range of values of a field that has a secondary index
+//!   ([`Database::create_index`]). There are no other queries.
 //! - **Limits:** a document is at most [`MAX_DOCUMENT_SIZE`] bytes of BSON, and its
 //!   `_id` is a string of at most [`MAX_ID_LENGTH`] bytes or an ObjectId.
 //! - **Durability:** by default a write is on stable storage when the call returns.

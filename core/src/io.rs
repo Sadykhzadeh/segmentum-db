@@ -90,6 +90,11 @@ impl Io {
         self.write_named("write snapshot", file, buf, 0)
     }
 
+    /// Writes a whole file of index definitions from its start.
+    pub fn write_definitions(&self, file: &File, buf: &[u8]) -> io::Result<()> {
+        self.write_named("write index definitions", file, buf, 0)
+    }
+
     fn write_named(
         &self,
         what: &'static str,

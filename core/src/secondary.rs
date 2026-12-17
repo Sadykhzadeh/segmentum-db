@@ -7,10 +7,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::{Bound, RangeBounds};
+use std::path::{Path, PathBuf};
 
 use bson::raw::RawDocument;
 use bson::{Bson, RawDocumentBuf};
 
+use crate::crc::crc32c;
 use crate::error::{DbError, Result};
 use crate::keys;
 
@@ -249,6 +251,13 @@ impl Secondary {
         self.indexes.contains_key(name)
     }
 
+    pub(crate) fn specs(&self) -> Vec<(String, IndexSpec)> {
+        self.indexes
+            .iter()
+            .map(|(name, index)| (name.clone(), index.spec.clone()))
+            .collect()
+    }
+
     pub(crate) fn info(&self) -> Vec<IndexInfo> {
         self.indexes
             .iter()
@@ -413,4 +422,100 @@ pub(crate) fn build(
         .map(|(name, _)| name.clone())
         .zip(indexes.into_iter().map(Built))
         .collect())
+}
+
+/// The file that holds the definitions of the indexes of a database: its name
+/// with `.secondary` appended.
+pub(crate) fn path_of(db_path: &Path) -> PathBuf {
+    let mut name = db_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".secondary");
+    db_path.with_file_name(name)
+}
+
+/// The temporary file the definitions are written to before they are renamed
+/// into place.
+pub(crate) fn temp_path_of(db_path: &Path) -> PathBuf {
+    let mut name = db_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".secondary.tmp");
+    db_path.with_file_name(name)
+}
+
+/// The BSON document of the definitions followed by its CRC-32C. Unlike the
+/// index snapshot this file is not a cache: the definitions exist nowhere else,
+/// so a damaged one is an error and not a reason to start without indexes.
+pub(crate) fn encode_definitions(defs: &[(String, IndexSpec)]) -> Vec<u8> {
+    let indexes: Vec<Bson> = defs
+        .iter()
+        .map(|(name, spec)| {
+            Bson::Document(bson::doc! {
+                "name": name.as_str(),
+                "field": spec.path.as_str(),
+                "unique": spec.unique,
+            })
+        })
+        .collect();
+    let doc = bson::doc! {
+        "segmentum": "secondary indexes",
+        "version": 1,
+        "indexes": indexes,
+    };
+    // A document of strings and booleans always encodes.
+    let mut out = doc.to_vec().unwrap_or_default();
+    let crc = crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+/// Decodes what [`encode_definitions`] wrote. The `Err` says what is wrong.
+pub(crate) fn decode_definitions(
+    bytes: &[u8],
+) -> std::result::Result<Vec<(String, IndexSpec)>, String> {
+    let Some(split) = bytes.len().checked_sub(4) else {
+        return Err("the file is shorter than its checksum".into());
+    };
+    let (body, trailer) = bytes.split_at(split);
+    let stored = u32::from_le_bytes(trailer.try_into().unwrap_or_default());
+    if crc32c(body) != stored {
+        return Err("the checksum does not match".into());
+    }
+    let doc = bson::Document::from_reader(body).map_err(|e| e.to_string())?;
+    if doc.get_str("segmentum").ok() != Some("secondary indexes") {
+        return Err("it is not a file of index definitions".into());
+    }
+    match doc.get_i32("version") {
+        Ok(1) => {}
+        Ok(other) => return Err(format!("version {other} is not one this build reads")),
+        Err(_) => return Err("it has no version".into()),
+    }
+    let list = doc.get_array("indexes").map_err(|e| e.to_string())?;
+    let mut defs = Vec::with_capacity(list.len());
+    for item in list {
+        let entry = item.as_document().ok_or("an index is not a document")?;
+        let name = entry.get_str("name").map_err(|e| e.to_string())?;
+        let field = entry.get_str("field").map_err(|e| e.to_string())?;
+        let unique = entry.get_bool("unique").map_err(|e| e.to_string())?;
+        let spec = IndexSpec {
+            path: field.to_string(),
+            unique,
+        };
+        validate_name(name).map_err(|e| format!("index '{name}': {e}"))?;
+        spec.validate()
+            .map_err(|e| format!("index '{name}': {e}"))?;
+        defs.push((name.to_string(), spec));
+    }
+    Ok(defs)
+}
+
+/// Reads the definitions beside the database file; none if there is no file.
+pub(crate) fn load_definitions(db_path: &Path) -> Result<Vec<(String, IndexSpec)>> {
+    let path = path_of(db_path);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    decode_definitions(&bytes).map_err(|reason| DbError::CorruptedData {
+        offset: 0,
+        reason: format!("the index definitions in {}: {reason}", path.display()),
+    })
 }

@@ -5,7 +5,7 @@
 [![CI](https://github.com/Sadykhzadeh/segmentum-db/actions/workflows/ci.yml/badge.svg)](https://github.com/Sadykhzadeh/segmentum-db/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
-Segmentum is an embeddable document database for Rust. It stores BSON documents under string ids in one append-only file, and finds them by id or by a prefix or range of ids.
+Segmentum is an embeddable document database for Rust. It stores BSON documents under string ids in one append-only file, and finds them by id, by a prefix or range of ids, or by the value of an indexed field.
 
 Every commit is atomic and checksummed, and with the default settings a crash costs at most the commit that was in flight. One `Database` is shared between threads: any number of readers, one writer at a time, and readers never wait for the writer's fsync.
 
@@ -16,7 +16,7 @@ It guarantees:
 - A write, or a whole `WriteBatch`, is one commit frame: after a crash all of it is in the database or none of it. By default it is on stable storage when the call returns.
 - Every record carries a CRC-32C. `find` never returns silently corrupted data, `verify` checks the whole file, and damage in the middle of the file is reported, never dropped.
 - A torn write at the end of the file is cut off on the next open, and the bytes are saved to a sidecar file, not thrown away.
-- Ids are ordered, so everything under a prefix or in a range of ids is read in key order, as a consistent snapshot.
+- Ids are ordered, so everything under a prefix or in a range of ids is read in key order, as a consistent snapshot. So is everything with a value, or in a range of values, of a field with a [secondary index](#secondary-indexes).
 - The file format is versioned and specified byte by byte in [FORMAT.md](./FORMAT.md).
 
 It does not provide:
@@ -24,13 +24,13 @@ It does not provide:
 - **Writing from more than one process.** A lock file allows one writer at a time; any number of processes can read together with [`Database::open_read_only`](#reading-from-several-processes), but not while a writer has the database open. There is no server and no async API.
 - **Keys that do not fit in memory.** The index of every key and its offset is held in memory. Open reads only the log written since the last index snapshot, but it must read all of it when there is no snapshot.
 - **Transactions that read.** A `WriteBatch` commits its writes together, but nothing checks that what was read before it is still current. `update_with` ties the read and the write of one document together; there is nothing like it for several documents.
-- **Secondary indexes or queries.** Documents are found by `_id`, and by a prefix or a range of `_id`. There is no query on other fields.
+- **Queries.** Documents are found by `_id` (or a prefix or a range of it), and by the value or a range of values of one indexed field. There are no compound indexes and no query on fields that have no index.
 - **Large documents or other formats.** Documents are BSON, up to 16 MB, with an `_id` that is a string of at most 256 bytes or an ObjectId.
 - **Protection from tampering, encryption or repair.** Checksums detect accidental damage; damaged data is reported, not reconstructed.
 
 **Compared with SQLite.** On the same disk and the same 100,000 documents (SQLite in WAL mode with `synchronous = FULL`, storing the same BSON), Segmentum was faster at durable single-document commits (1.4x to 4.8x, depending on the run: fsync dominates), at loading in batches of 1,000 (1.5x to 7x, again with the disk), at random lookups by id (1.6x to 1.9x) and at counting a prefix (8x to 10x). SQLite was 1.2x to 1.4x faster at scanning a prefix whose ids were written in random order, because it keeps rows in key order and Segmentum's log is in write order; after a compaction, which writes documents in key order, the two were level. SQLite was 20x to 47x faster to open (about 3 ms against well under one for 100,000 documents), because it reads pages on demand and Segmentum loads its whole index. SQLite has queries, secondary indexes and access from many processes, which Segmentum does not. The program, the method and the full table are in [compare/](./compare/README.md).
 
-The sections below on [durability](#durability-and-recovery), [concurrency](#concurrency), [snapshots](#index-snapshots-and-fast-open), [compaction](#automatic-compaction-and-trimming), [backups](#online-backup), the [lock file](#the-lock-file), the [file format](#file-format) and the [benchmark](#benchmark) say exactly what each of these means and what was measured.
+The sections below on [secondary indexes](#secondary-indexes), [durability](#durability-and-recovery), [concurrency](#concurrency), [snapshots](#index-snapshots-and-fast-open), [compaction](#automatic-compaction-and-trimming), [backups](#online-backup), the [lock file](#the-lock-file), the [file format](#file-format) and the [benchmark](#benchmark) say exactly what each of these means and what was measured.
 
 ## Quick start
 
@@ -309,6 +309,45 @@ fn main() -> Result<()> {
 This program is `core/examples/scan_usage.rs`
 (`cargo run -p segmentum --example scan_usage`), and
 `Database::scan_prefix` carries a doc test of the same calls.
+
+## Secondary indexes
+
+An index on a field finds documents by the value of that field, and reads them in the order of the values, as a `Scan` like the ones of the primary index.
+
+```rust
+use bson::{Bson, doc};
+use segmentum::{Database, IndexSpec, Result};
+
+fn main() -> Result<()> {
+    let db = Database::open("users.sdb")?;
+    db.create_index("by_email", IndexSpec::field("email").unique())?;
+    db.create_index("by_city", IndexSpec::field("address.city"))?;
+    db.insert(doc! { "_id": "u1", "email": "ann@example.com", "address": { "city": "Baku" } })?;
+
+    // The documents with this value, in order of id.
+    for item in db.find_by("by_email", &Bson::from("ann@example.com"))? {
+        let (id, _doc) = item?;
+        println!("{id}");
+    }
+    // Everything from "B" up to (not including) "C", in order of the value
+    // and then of the id; `.rev()` reads it the other way.
+    let _cities = db.scan_index("by_city", Bson::from("B")..Bson::from("C"))?;
+
+    // A second owner of a unique value is refused before anything is written.
+    assert!(db.insert(doc! { "_id": "u2", "email": "ann@example.com" }).is_err());
+    Ok(())
+}
+```
+
+`create_index(name, spec)`, `drop_index(name)`, `indexes()`, `find_by(name, &value)` and `scan_index(name, range)` are the whole interface. `find_by` and `scan_index` return a `Scan`, so `.rev()`, `.raw()` and `ExactSizeIterator` work as for `scan_prefix`, and the scan is a snapshot of the moment of the call.
+
+- **What is indexed.** The field at a path (`"email"`, or `"address.city"` for a field of an embedded document), with one key per document. A document without the field is not in the index; `null` is a key like another. A path that passes through an array or anything but a document finds nothing, and a field name with a dot in it cannot be indexed. An array is one value, compared element by element: the index of `tags: ["a", "b"]` has the key `["a", "b"]`, and it does not find `"a"`.
+- **The order.** One total order over every BSON type, documented on `IndexSpec`: `MinKey`, `null`, numbers, strings, documents, arrays, binary data, ObjectIds, booleans, dates, timestamps, regular expressions, the rest, `MaxKey`. Numbers are compared by their exact value whatever their type, so `Int32(5)`, `Int64(5)` and `Double(5.0)` are one key, and an `Int64` above 2^53 is not rounded to a double.
+- **Writes.** Every write (`insert`, `update`, `put`, `update_with`, `delete`, batches, `delete_prefix`, `delete_range`) changes the indexes together with the primary index, under the same lock, once the frame is durable: a reader sees a commit in every index at once, and never an index that is ahead of or behind the documents. A unique index checks the operations of a commit one after another, against the database and the operations before them, and a clash fails the whole commit with `DbError::UniqueViolation` before a byte is appended; the error inside a batch names the operation. As a consequence, swapping two unique values in one batch fails at its first update; go through a free value.
+- **Nothing in the data file changes.** The log has the same format as before, so an older build opens a file written with indexes (and ignores them). The definitions are in a side file, `<file name>.secondary`, written the way the snapshot is (a temporary file, synced, renamed, the directory synced) when an index is created or dropped, and checksummed: unlike the snapshot it is not a cache, so a damaged one fails `open` with `CorruptedData`. `backup` writes the definitions of the copy. Deleting the file opens the database without indexes.
+- **What it costs.** The contents are in memory, and are built again at every `open` from the documents, which reads each of them once, in file order: with 100,000 documents of about 150 bytes, one 12-byte-id index took about 70 ms to create, and opening with two indexes took 150 to 210 ms (three runs) against 3 to 5 ms without them. The memory is about 200 bytes for each document in each index (42 MB for two indexes over 100,000 documents, measured as the growth of the resident set), more with longer ids or values. An indexed write costs a key extraction and two map updates: 2,000 puts with two indexes took 7 ms without fsync. `create_index` holds up writers for the time of the build.
+- **What it does not do.** No compound indexes, no indexing of the elements of an array, no partial or sparse options, no queries beyond equality and ranges of one field, and no choice of the order or of collation.
+- The tests mirror a random sequence of writes, batches (valid and invalid), compactions, reopens and dropped and recreated indexes in a plain map, and compare every index with filtering and sorting all of it, with an order of values written separately. Others cover unique clashes (nothing is appended), the order of every type, missing fields, arrays, nested paths, the definitions file (damaged, unsaveable, copied by a backup) and readers against a writer.
 
 ## Durability and recovery
 
@@ -748,9 +787,12 @@ db.backup("backups/state-2026-11-29.sdb")?;
   serialised under the shared lock, as for a checkpoint, to give the copy its
   own snapshot.
 - **The side files.** The copy gets its own `<dest>.index`, which describes it
-  exactly, so opening the copy reads no frame. Copy nothing else: the
-  database's own `.index` may describe a later state of the log, and the other
-  side files hold nothing the copy needs.
+  exactly, so opening the copy reads no frame, and its own
+  `<dest>.secondary` with the definitions of the [secondary
+  indexes](#secondary-indexes) (an older one at that name is removed if the
+  database has none). Copy nothing else: the database's own `.index` may
+  describe a later state of the log, and the other side files hold nothing the
+  copy needs.
 - **Crash safety.** The copy goes to `<dest>.partial`, is synced and renamed
   over `dest`, then its snapshot the same way: a crash leaves the old backup
   (or none) or the complete new one. A failure after the rename leaves the new
