@@ -635,7 +635,10 @@ const DELETE_CHUNK_OPS: usize = 1000;
 pub struct CompactionPolicy {
     /// Compact when at least this share of the file (0.0 to 1.0) is dead:
     /// bytes that compaction would not write again, estimated the way
-    /// [`Database::info`] does.
+    /// [`Database::info`] does. Because a compaction also waits for the file
+    /// to grow by an eighth of what the last one left, a share below about
+    /// 0.11 (one ninth) acts as 0.11: with 0.05 or 0.1 the first compaction
+    /// came at 11% dead in a measured run.
     pub min_dead_share: f64,
     /// ...and at least this many bytes are dead. This keeps a small file from
     /// being rewritten over and over.

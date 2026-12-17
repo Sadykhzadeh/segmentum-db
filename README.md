@@ -682,8 +682,9 @@ automatic one waits until the file has grown by `min_dead_bytes` and by an
 eighth of what that compaction left, whichever is more, whatever the estimate
 says, so compactions copy at most about nine bytes per byte committed (tested
 with policies that would compact at every commit, `CompactionPolicy::new(0.0, 0)`
-included), and an
-automatic compaction that fails does not fail the commit that triggered it.
+included). The same rule means a `min_dead_share` below about 0.11 acts as 0.11:
+with 0.05 and with 0.1 the first compaction came at 11% dead in a measured run.
+An automatic compaction that fails does not fail the commit that triggered it.
 The rule counts growth, not dead bytes, and a delete adds only a few bytes to
 the file: deleting most of a database (`delete_prefix("")` after a compaction,
 say) leaves it mostly dead without growing it enough to trigger anything. After
