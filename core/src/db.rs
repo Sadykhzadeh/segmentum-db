@@ -888,6 +888,9 @@ impl Database {
     ///   error: it is cut off and kept, see [`Database::recovery`].
     pub fn open_with<P: AsRef<Path>>(path: P, options: Options) -> Result<Self> {
         let path = resolve_link(path.as_ref());
+        // A relative path is kept as an absolute one, so that a later change of
+        // the working directory does not move the files written after open.
+        let path = std::path::absolute(&path).unwrap_or(path);
         // Opening a directory fails anyway, but on Windows only as "access is
         // denied", and only after the lock file has been created beside it.
         if path.is_dir() {

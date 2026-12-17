@@ -16,6 +16,7 @@ The library's changes are additions. In the `segmentum-cli` package's library, `
 - An automatic snapshot that fails (a full disk, a read-only directory) is tried again once the log has grown by the threshold once more, not after every commit; each try serialised the whole index.
 - A checkpoint that a compaction overtook (it copied the index of the old file and finished after the swap) no longer records its length in the old file as the snapshot mark of the new one, which could hold automatic snapshots back.
 - `Database::open`, `Database::verify_file` and `Database::backup` follow a symbolic link to the file it points to. A database opened by the name of a link and by the name of its target was taken for two databases, each with its own lock file, so both could be open for writing at once; and a compaction replaced the link with a regular file and left the target as it was. A backup to a link to an open database is refused, as one to its own name is.
+- `Database::open` keeps a relative path as an absolute one. After the process changed its working directory, the index snapshot, the file a compaction writes and the files of a checkpoint were written in the new directory instead of beside the database.
 
 ### Command-line tool
 
