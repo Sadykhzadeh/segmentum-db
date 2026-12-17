@@ -1114,7 +1114,7 @@ fn handle_help() -> Result<String, CommandError> {
                          is a JSON string, as an id is; so for import, backup)
 
   import <path>          Store the documents of a file written by export (or any
-                         file of one JSON document per line); an _id replaces
+                         file of one JSON document per line, not a pipe); an _id replaces
                          the document stored under it. A bad line imports nothing
 
   verify                 Check the header and every checksum in the file
