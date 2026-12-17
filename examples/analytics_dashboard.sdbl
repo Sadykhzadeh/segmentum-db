@@ -1,7 +1,7 @@
 # Website Analytics Dashboard Example
 # Showcases various chart types: Line (page views over time), Pie (traffic sources), Bar (page performance)
 
-# Page views over time (hourly for one day)
+# Page views over time (hourly, hours 0 to 15)
 insert {"_id": "pv-00", "metric": "pageviews", "value": 1250, "hour": 0, "timestamp": 1699632000, "date": "2024-11-10"}
 insert {"_id": "pv-01", "metric": "pageviews", "value": 980, "hour": 1, "timestamp": 1699635600, "date": "2024-11-10"}
 insert {"_id": "pv-02", "metric": "pageviews", "value": 750, "hour": 2, "timestamp": 1699639200, "date": "2024-11-10"}

@@ -1,7 +1,7 @@
 # Benchmark Script
 # Simple performance test for Segmentum DB operations
 
-# Insert 100 documents
+# Insert 20 documents
 insert {"_id": "bench-001", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632000, "value": 42}
 insert {"_id": "bench-002", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632001, "value": 43}
 insert {"_id": "bench-003", "data": "Lorem ipsum dolor sit amet", "timestamp": 1699632002, "value": 44}

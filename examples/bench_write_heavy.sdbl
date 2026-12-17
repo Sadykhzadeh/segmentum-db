@@ -1,6 +1,6 @@
 # Write-Heavy Benchmark
 # Tests performance under high write load
-# Scenario: 200 sequential inserts with varying document sizes
+# Scenario: 100 sequential inserts with varying document sizes
 
 # Batch 1: Small documents (10 inserts)
 insert {"_id": "write-001", "type": "small", "data": "A"}

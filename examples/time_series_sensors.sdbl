@@ -2,7 +2,7 @@
 # Demonstrates temperature, humidity, and sensor readings over time
 # Best showcased with Line and Area charts
 
-# Sensor 1 - Temperature readings (hourly for 24 hours)
+# Sensor 1 - Temperature readings (hourly for 12 hours)
 insert {"_id": "sensor1-00", "sensorId": "temp-alpha", "sensorType": "temperature", "value": 22.5, "unit": "celsius", "timestamp": 1699632000, "location": "Room A"}
 insert {"_id": "sensor1-01", "sensorId": "temp-alpha", "sensorType": "temperature", "value": 22.8, "unit": "celsius", "timestamp": 1699635600, "location": "Room A"}
 insert {"_id": "sensor1-02", "sensorId": "temp-alpha", "sensorType": "temperature", "value": 23.2, "unit": "celsius", "timestamp": 1699639200, "location": "Room A"}
