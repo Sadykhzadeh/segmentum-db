@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! cargo run --release -p segmentum --example bench -- [--quick] [--runs N] [--dir PATH]
-//!     [--keys | --concurrent | --scans | --snapshots | --compaction | --starvation | --recovery]
+//!     [--keys | --concurrent | --scans | --snapshots | --compaction | --starvation | --indexes | --recovery]
 //! ```
 //!
 //! `--dir` chooses where the scratch databases go (default: the system temp
@@ -13,7 +13,9 @@
 //! without a committing writer), `--scans` (prefix scans) and `--recovery`
 //! (the recovery search on a 1 GB file) run one section only; without a flag
 //! everything but `--recovery` runs. Open times are with a warm page cache.
-//! `--snapshots` measures open with an index snapshot covering all, 99 % and
+//! `--indexes` measures secondary indexes: building them, opening a database
+//! that has them, their memory per entry, writes with them and the last few
+//! entries of a large range. `--snapshots` measures open with an index snapshot covering all, 99 % and
 //! none of the log, its size and the cost of writing it; `--compaction`
 //! measures how long a compaction holds writers and readers; `--starvation`
 //! measures what a long `ids()` or an unconsumed scan does to a writer. The
@@ -28,7 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bson::{Document, doc};
-use segmentum::{Database, HEADER_SIZE, Options, WriteBatch};
+use segmentum::{Database, HEADER_SIZE, IndexSpec, Options, WriteBatch};
 use tempfile::TempDir;
 
 /// A document of about 130 bytes: an id, two numbers and a 64-byte payload.
@@ -1100,6 +1102,176 @@ impl Bench {
         );
     }
 
+    /// Secondary indexes over `user/<n>` documents of about 150 bytes, a unique
+    /// one on an e-mail address and one on an age.
+    fn indexes(&self) {
+        let total = self.size(100_000, 10_000);
+        println!("Secondary indexes over {total} documents");
+        let dir = self.scratch();
+        let path = dir.path().join("indexes.sdb");
+        {
+            let db = Database::open(&path).unwrap();
+            db.set_sync_on_write(false);
+            for chunk in (0..total).collect::<Vec<_>>().chunks(1000) {
+                let mut batch = WriteBatch::new();
+                for &i in chunk {
+                    batch
+                        .insert(doc! {
+                            "_id": format!("user/{i:08}"),
+                            "email": format!("user{i}@example.com"),
+                            "age": (i % 90) as i32,
+                            "name": format!("Name {i}"),
+                            "pad": "p".repeat(40),
+                        })
+                        .unwrap();
+                }
+                db.commit(batch).unwrap();
+            }
+            db.checkpoint().unwrap();
+        }
+        let create = |db: &Database| {
+            db.create_index("by_email", IndexSpec::field("email").unique())
+                .unwrap();
+            db.create_index("by_age", IndexSpec::field("age")).unwrap();
+        };
+        let mut sidecar = path.clone().into_os_string();
+        sidecar.push(".secondary");
+        let secs = measure(self.runs, || {
+            let db = Database::open(&path).unwrap();
+            let t = Instant::now();
+            create(&db);
+            let secs = t.elapsed().as_secs_f64();
+            db.drop_index("by_email").unwrap();
+            db.drop_index("by_age").unwrap();
+            secs
+        });
+        time_line("create_index, two indexes", &secs);
+
+        {
+            let db = Database::open(&path).unwrap();
+            create(&db);
+        }
+        let secs = measure(self.runs, || {
+            let t = Instant::now();
+            let db = Database::open(&path).unwrap();
+            let secs = t.elapsed().as_secs_f64();
+            assert_eq!(db.open_report().indexes_built, 2);
+            secs
+        });
+        time_line("open with the snapshot and two indexes", &secs);
+        let secs = measure(self.runs, || {
+            let db = Database::open(&path).unwrap();
+            let t = Instant::now();
+            let seen = db.scan_prefix("").raw().filter(|item| item.is_ok()).count();
+            assert_eq!(seen, total);
+            t.elapsed().as_secs_f64()
+        });
+        time_line("raw scan of every document (the floor)", &secs);
+
+        // Heap bytes the two indexes keep alive, per document.
+        let plain = {
+            let backup = fs::read(&sidecar).unwrap();
+            fs::remove_file(&sidecar).unwrap();
+            LIVE.store(0, Ordering::SeqCst);
+            COUNTING.store(true, Ordering::SeqCst);
+            let db = Database::open(&path).unwrap();
+            COUNTING.store(false, Ordering::SeqCst);
+            let held = LIVE.load(Ordering::SeqCst);
+            drop(db);
+            fs::write(&sidecar, backup).unwrap();
+            held
+        };
+        LIVE.store(0, Ordering::SeqCst);
+        COUNTING.store(true, Ordering::SeqCst);
+        let db = Database::open(&path).unwrap();
+        COUNTING.store(false, Ordering::SeqCst);
+        let held = LIVE.load(Ordering::SeqCst) - plain;
+        db.set_sync_on_write(false);
+        println!(
+            "  {:<46} {:>10.1} bytes per document and index",
+            "heap held by two indexes",
+            held as f64 / (2 * total) as f64
+        );
+
+        let probes = 20_000.min(total);
+        let secs = measure(self.runs, || {
+            let t = Instant::now();
+            for i in 0..probes {
+                let email = format!("user{}@example.com", i * (total / probes));
+                assert_eq!(db.find_by("by_email", &email.into()).unwrap().count(), 1);
+            }
+            t.elapsed().as_secs_f64()
+        });
+        rate_line("find_by one e-mail (ids, no read)", probes, &secs);
+
+        let secs = measure(self.runs, || {
+            let t = Instant::now();
+            for i in 0..probes {
+                let email = format!("user{}@example.com", i * (total / probes));
+                let found: Vec<_> = db
+                    .find_by("by_email", &email.into())
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                assert_eq!(found.len(), 1);
+            }
+            t.elapsed().as_secs_f64()
+        });
+        rate_line("find_by one e-mail and read the document", probes, &secs);
+
+        let secs = measure(self.runs, || {
+            let t = Instant::now();
+            for _ in 0..20 {
+                assert_eq!(
+                    db.scan_index("by_age", ..).unwrap().rev().take(10).count(),
+                    10
+                );
+            }
+            t.elapsed().as_secs_f64() / 20.0
+        });
+        time_line("scan_index(..).rev().take(10)", &secs);
+        let secs = measure(self.runs, || {
+            let t = Instant::now();
+            for _ in 0..20 {
+                assert_eq!(db.scan_index_last("by_age", .., 10).unwrap().count(), 10);
+            }
+            t.elapsed().as_secs_f64() / 20.0
+        });
+        time_line("scan_index_last(.., 10)", &secs);
+
+        let rounds = 20_000.min(total);
+        let secs = measure(self.runs, || {
+            let t = Instant::now();
+            for i in 0..rounds {
+                db.put(doc! {
+                    "_id": format!("user/{:08}", i % total),
+                    "email": format!("user{}@example.com", i % total),
+                    "age": (i % 90) as i32 + 1,
+                    "name": "n",
+                })
+                .unwrap();
+            }
+            t.elapsed().as_secs_f64()
+        });
+        rate_line("put with two indexes, no fsync", rounds, &secs);
+        db.drop_index("by_email").unwrap();
+        db.drop_index("by_age").unwrap();
+        let secs = measure(self.runs, || {
+            let t = Instant::now();
+            for i in 0..rounds {
+                db.put(doc! {
+                    "_id": format!("user/{:08}", i % total),
+                    "email": format!("user{}@example.com", i % total),
+                    "age": (i % 90) as i32 + 1,
+                    "name": "n",
+                })
+                .unwrap();
+            }
+            t.elapsed().as_secs_f64()
+        });
+        rate_line("put with no index, no fsync", rounds, &secs);
+    }
+
     fn compaction(&self) {
         let n = self.size(100_000, 20_000);
         println!("Compaction");
@@ -1194,7 +1366,7 @@ fn main() {
             "--quick" => bench.quick = true,
             "--recovery" => bench.recovery = true,
             "--commits" | "--keys" | "--concurrent" | "--scans" | "--snapshots"
-            | "--compaction" | "--starvation" => bench.only = Some(arg.clone()),
+            | "--compaction" | "--starvation" | "--indexes" => bench.only = Some(arg.clone()),
             "--runs" => bench.runs = it.next().and_then(|v| v.parse().ok()).expect("--runs N"),
             "--dir" => bench.dir = Some(PathBuf::from(it.next().expect("--dir PATH"))),
             other => panic!("unknown argument {other}"),
@@ -1217,6 +1389,7 @@ fn main() {
         Some("--snapshots") => return bench.snapshots(),
         Some("--compaction") => return bench.compaction_hold(),
         Some("--starvation") => return bench.starvation(),
+        Some("--indexes") => return bench.indexes(),
         _ => {}
     }
     if bench.recovery {
@@ -1246,4 +1419,6 @@ fn main() {
     bench.compaction_hold();
     println!();
     bench.starvation();
+    println!();
+    bench.indexes();
 }

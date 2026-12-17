@@ -654,37 +654,75 @@ pub(crate) struct Built(Index);
 
 /// Builds the indexes `defs` from every document, `(id, document)` in any
 /// order, in one pass. Fails with [`DbError::UniqueViolation`] if a unique
-/// index finds a value twice.
+/// index finds a value twice; it names the document that came first.
+///
+/// The entries of an index are collected, sorted once and put into the map in
+/// order, which makes the map in a fraction of the time that one insert at a
+/// time takes and leaves its nodes full.
 pub(crate) fn build(
     defs: &[(String, IndexSpec)],
     documents: impl Iterator<Item = Result<(String, RawDocumentBuf)>>,
 ) -> Result<Vec<(String, Built)>> {
+    /// An entry, the length of its value and the position of its document.
+    type Row = (Box<[u8]>, u32, u64);
+    let capacity = documents.size_hint().0;
+    let mut rows: Vec<Vec<Row>> = defs.iter().map(|_| Vec::with_capacity(capacity)).collect();
     let mut indexes: Vec<Index> = defs
         .iter()
-        .map(|(_, spec)| Index::new(spec.clone()))
+        .map(|(_, spec)| {
+            let mut index = Index::new(spec.clone());
+            index.values.reserve(capacity);
+            index
+        })
         .collect();
-    for item in documents {
+    for (position, item) in documents.enumerate() {
         let (id, doc) = item?;
-        for (index, (name, _)) in indexes.iter_mut().zip(defs) {
+        for (index, rows) in indexes.iter_mut().zip(&mut rows) {
             let keys = index_keys(&doc, &index.spec)?;
-            if index.spec.unique {
-                for key in &keys {
-                    if let Some(holder) = index.holder(key) {
-                        return Err(DbError::UniqueViolation {
-                            index: name.clone(),
-                            id: holder.to_string(),
-                        });
+            if keys.is_empty() {
+                continue;
+            }
+            for key in &keys {
+                let mut entry = Vec::with_capacity(key.len() + id.len());
+                entry.extend_from_slice(key);
+                entry.extend_from_slice(id.as_bytes());
+                rows.push((entry.into_boxed_slice(), key.len() as u32, position as u64));
+            }
+            index.values.insert(id.clone(), Stored::from_keys(keys));
+        }
+    }
+    let mut built = Vec::with_capacity(defs.len());
+    for (((name, _), mut index), mut rows) in defs.iter().zip(indexes).zip(rows) {
+        rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        if index.spec.unique {
+            let mut worst: Option<(u64, &str)> = None;
+            for pair in rows.windows(2) {
+                let (a, b) = (&pair[0], &pair[1]);
+                if a.0[..a.1 as usize] == b.0[..b.1 as usize] {
+                    // The earlier of the two is the holder; of all the
+                    // clashes, the one that the second document completes
+                    // first is the one that a document-at-a-time build meets.
+                    let (first, second) = if a.2 < b.2 { (a, b) } else { (b, a) };
+                    if worst.is_none_or(|(at, _)| second.2 < at) {
+                        let id = std::str::from_utf8(&first.0[first.1 as usize..]).unwrap_or("");
+                        worst = Some((second.2, id));
                     }
                 }
             }
-            index.set(&id, keys);
+            if let Some((_, id)) = worst {
+                return Err(DbError::UniqueViolation {
+                    index: name.clone(),
+                    id: id.to_string(),
+                });
+            }
         }
+        index.entries = rows
+            .into_iter()
+            .map(|(entry, len, _)| (entry, len))
+            .collect();
+        built.push((name.clone(), Built(index)));
     }
-    Ok(defs
-        .iter()
-        .map(|(name, _)| name.clone())
-        .zip(indexes.into_iter().map(Built))
-        .collect())
+    Ok(built)
 }
 
 /// The file that holds the definitions of the indexes of a database: its name
