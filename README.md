@@ -863,6 +863,8 @@ fn main() -> Result<()> {
 }
 ```
 
+The program `core/examples/read_only_usage.rs` (`cargo run -p segmentum --example read_only_usage`) does this around a writer: readers while the file is closed, the writer refused while they are open, and a new reader after the writer has added a document.
+
 - **Nothing is written.** No header is written, no torn tail is cut and no `.torn` file or `.index` snapshot is made, nothing is compacted, and dropping the handle writes nothing. A torn tail is ignored in memory and reported by `recovery()` (with `sidecar` `None`); the next writer cuts it. The data file and its directory need not be writable. The one thing it may create is the empty lock file, if it is missing; if the directory does not allow even that, the database is read without a lock and a writer is not kept out meanwhile.
 - **What it reads.** Every read, scan, `find_raw`, `info`, `verify` and `backup` works as on a writable database. Every method that would write (`insert`, `update`, `put`, `update_with`, `delete`, `delete_prefix`, `delete_range`, `commit`, `compact`, `checkpoint`, `sync`) returns `DbError::ReadOnly`.
 - **A fixed view.** The reader sees the database as it was at open, and it cannot change while the handle lives, because no writer can open the database meanwhile. There is no refresh: drop the handle and open it again to see what a writer has committed since. A reader that stays open keeps writers out, so close it where they should not wait.

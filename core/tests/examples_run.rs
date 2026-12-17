@@ -16,6 +16,7 @@ fn the_programs_the_readme_shows_run_and_succeed() {
         "scan_usage",
         "feed_usage",
         "secondary_usage",
+        "read_only_usage",
     ] {
         // The programs write their database in the working directory.
         let dir = tempdir().unwrap();
