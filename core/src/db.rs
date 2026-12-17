@@ -2913,7 +2913,16 @@ impl Database {
     ///
     /// [`DbError::NoSuchIndex`] if there is no index of that name.
     pub fn find_by(&self, name: &str, value: &Bson) -> Result<Scan> {
-        self.scan_index(name, value.clone()..=value.clone())
+        self.find_by_values(name, std::slice::from_ref(value))
+    }
+
+    /// The documents of a compound index (see [`IndexSpec::fields`]) whose
+    /// tuple starts with `values`: all of the values for an exact match, or
+    /// the first few for everything that shares them, in order of the rest of
+    /// the tuple and then of id. No values at all is the whole index. More
+    /// values than the index has fields is an [`DbError::InvalidIndex`].
+    pub fn find_by_values(&self, name: &str, values: &[Bson]) -> Result<Scan> {
+        self.scan_index_prefixed(name, values, ..)
     }
 
     /// The documents whose value in the index `name` is within `bounds`, in
@@ -2949,8 +2958,27 @@ impl Database {
     ///
     /// [`DbError::NoSuchIndex`] if there is no index of that name.
     pub fn scan_index<R: RangeBounds<Bson>>(&self, name: &str, bounds: R) -> Result<Scan> {
+        self.scan_index_prefixed(name, &[], bounds)
+    }
+
+    /// The documents of a compound index whose tuple starts with `prefix` and
+    /// whose next value is within `bounds`, in order of the tuple and then of
+    /// id; `scan_index` is this with an empty `prefix`. The `prefix` must be
+    /// shorter than the number of fields, or `bounds` unbounded, and the scan
+    /// is a snapshot like that of [`Database::scan_index`].
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::NoSuchIndex`], and [`DbError::InvalidIndex`] if `prefix` is
+    /// longer than the tuple or leaves no field for `bounds`.
+    pub fn scan_index_prefixed<R: RangeBounds<Bson>>(
+        &self,
+        name: &str,
+        prefix: &[Bson],
+        bounds: R,
+    ) -> Result<Scan> {
         let state = self.read_state();
-        let ids = state.secondary.range(name, &bounds)?;
+        let ids = state.secondary.range(name, prefix, &bounds)?;
         let entries = Taken::from_entries(
             ids.into_iter()
                 .filter_map(|id| state.index.get_key_value(id)),

@@ -594,3 +594,107 @@ fn a_backup_keeps_the_indexes_of_the_original() {
     assert!(Database::open(&copy).unwrap().indexes().is_empty());
     assert!(!definitions_path(&copy).exists());
 }
+
+#[test]
+fn a_compound_index_orders_by_the_first_field_then_the_next() {
+    let (_dir, db) = open();
+    db.create_index("by_city_age", IndexSpec::fields(["city", "age"]))
+        .unwrap();
+    db.insert(doc! { "_id": "1", "city": "Baku", "age": 40 })
+        .unwrap();
+    db.insert(doc! { "_id": "2", "city": "Baku", "age": 25 })
+        .unwrap();
+    db.insert(doc! { "_id": "3", "city": "Ganja", "age": 30 })
+        .unwrap();
+    db.insert(doc! { "_id": "4", "city": "Baku" }).unwrap();
+    db.insert(doc! { "_id": "5", "age": 1 }).unwrap();
+    // A document that lacks one of the fields is not in the index.
+    assert_eq!(db.indexes()[0].entries, 3);
+    assert_eq!(db.indexes()[0].spec.paths(), ["city", "age"]);
+
+    let baku = [Bson::from("Baku")];
+    assert_eq!(
+        ids(db.find_by_values("by_city_age", &baku).unwrap()),
+        ["2", "1"]
+    );
+    assert_eq!(
+        ids(db.find_by("by_city_age", &baku[0]).unwrap()),
+        ["2", "1"]
+    );
+    let exact = [Bson::from("Baku"), Bson::Int32(40)];
+    assert_eq!(
+        ids(db.find_by_values("by_city_age", &exact).unwrap()),
+        ["1"]
+    );
+    assert_eq!(
+        ids(db
+            .scan_index_prefixed("by_city_age", &baku, Bson::Int32(30)..)
+            .unwrap()),
+        ["1"]
+    );
+    assert_eq!(
+        ids(db
+            .scan_index_prefixed("by_city_age", &baku, ..Bson::Int32(30))
+            .unwrap()),
+        ["2"]
+    );
+    // A range without a prefix is over the first field.
+    assert_eq!(
+        ids(db.scan_index("by_city_age", Bson::from("C")..).unwrap()),
+        ["3"]
+    );
+    assert_eq!(ids(db.find_by_values("by_city_age", &[]).unwrap()).len(), 3);
+}
+
+#[test]
+fn too_many_values_for_a_compound_index_are_an_error() {
+    let (_dir, db) = open();
+    db.create_index("ab", IndexSpec::fields(["a", "b"]))
+        .unwrap();
+    let three = [Bson::Null, Bson::Null, Bson::Null];
+    assert!(matches!(
+        db.find_by_values("ab", &three),
+        Err(DbError::InvalidIndex { .. })
+    ));
+    let two = [Bson::Null, Bson::Null];
+    // Nothing is left for a range to apply to.
+    assert!(matches!(
+        db.scan_index_prefixed("ab", &two, Bson::Null..),
+        Err(DbError::InvalidIndex { .. })
+    ));
+    assert!(db.find_by_values("ab", &two).is_ok());
+    for fields in [vec![], vec!["a", "a"], vec!["a", ""]] {
+        assert!(matches!(
+            db.create_index("bad", IndexSpec::fields(fields)),
+            Err(DbError::InvalidIndex { .. })
+        ));
+    }
+}
+
+#[test]
+fn a_unique_compound_index_refuses_only_a_whole_tuple_twice() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("compound.sdb");
+    {
+        let db = Database::open(&path).unwrap();
+        db.create_index("ab", IndexSpec::fields(["a", "b"]).unique())
+            .unwrap();
+        db.insert(doc! { "_id": "1", "a": 1, "b": 1 }).unwrap();
+        db.insert(doc! { "_id": "2", "a": 1, "b": 2 }).unwrap();
+        db.insert(doc! { "_id": "3", "a": 1 }).unwrap();
+        db.insert(doc! { "_id": "4", "a": 1 }).unwrap();
+        let error = db
+            .insert(doc! { "_id": "5", "a": 1.0, "b": 2 })
+            .unwrap_err();
+        assert!(
+            matches!(&error, DbError::UniqueViolation { id, .. } if id == "2"),
+            "{error:?}"
+        );
+    }
+    // The definition, the order of the fields and the constraint come back.
+    let db = Database::open(&path).unwrap();
+    assert_eq!(db.indexes()[0].spec.paths(), ["a", "b"]);
+    assert!(db.indexes()[0].spec.is_unique());
+    assert!(db.insert(doc! { "_id": "6", "a": 1, "b": 1 }).is_err());
+    assert_eq!(db.indexes()[0].entries, 2);
+}

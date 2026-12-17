@@ -109,12 +109,32 @@ fn random_value(rng: &mut Rng) -> Bson {
     }
 }
 
-/// The indexes of the test: the path of each, and whether it is unique.
-const INDEXES: [(&str, &str, bool); 3] = [
-    ("by_k", "k", false),
-    ("by_u", "u", true),
-    ("by_nb", "n.b", false),
+/// The indexes of the test: the paths of each, and whether it is unique.
+const INDEXES: [(&str, &[&str], bool); 5] = [
+    ("by_k", &["k"], false),
+    ("by_u", &["u"], true),
+    ("by_nb", &["n.b"], false),
+    ("by_ku", &["k", "u"], false),
+    ("by_kn", &["k", "n.b"], true),
 ];
+
+fn spec_of(paths: &[&str], unique: bool) -> IndexSpec {
+    let spec = IndexSpec::fields(paths.iter().copied());
+    if unique { spec.unique() } else { spec }
+}
+
+/// The values of `paths` in `doc`, if it has all of them.
+fn tuple<'a>(doc: &'a Document, paths: &[&str]) -> Option<Vec<&'a Bson>> {
+    paths.iter().map(|path| field(doc, path)).collect()
+}
+
+fn compare_tuples(a: &[&Bson], b: &[&Bson]) -> Ordering {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| compare(x, y))
+        .find(|order| order.is_ne())
+        .unwrap_or(Ordering::Equal)
+}
 
 fn random_doc(rng: &mut Rng, id: &str) -> Document {
     let mut doc = doc! { "_id": id };
@@ -165,13 +185,22 @@ fn id_of(doc: &Document) -> String {
     doc.get_str("_id").unwrap().to_string()
 }
 
-/// Whether storing `doc` would give another document the same `u`.
+/// Whether storing `doc` would give another document the same tuple in one of
+/// the unique indexes.
 fn breaks_unique(model: &Model, doc: &Document) -> bool {
-    let Some(u) = doc.get("u") else { return false };
     let id = id_of(doc);
-    model
+    INDEXES
         .iter()
-        .any(|(other, d)| *other != id && d.get("u").is_some_and(|v| compare(u, v).is_eq()))
+        .filter(|(_, _, unique)| *unique)
+        .any(|(_, paths, _)| {
+            let Some(mine) = tuple(doc, paths) else {
+                return false;
+            };
+            model.iter().any(|(other, d)| {
+                *other != id
+                    && tuple(d, paths).is_some_and(|theirs| compare_tuples(&mine, &theirs).is_eq())
+            })
+        })
 }
 
 fn apply(model: &mut Model, op: &Op) -> std::result::Result<(), Fail> {
@@ -235,13 +264,8 @@ impl Harness {
         let path = dir.path().join("secondary.sdb");
         let db = Database::open(&path).unwrap();
         db.set_sync_on_write(false);
-        for (name, path, unique) in INDEXES {
-            let spec = if unique {
-                IndexSpec::field(path).unique()
-            } else {
-                IndexSpec::field(path)
-            };
-            db.create_index(name, spec).unwrap();
+        for (name, paths, unique) in INDEXES {
+            db.create_index(name, spec_of(paths, unique)).unwrap();
         }
         Harness {
             _dir: dir,
@@ -395,52 +419,47 @@ impl Harness {
     /// Dropping an index and creating it again finds the same entries, built
     /// from the documents instead of kept up by writes.
     fn drop_and_recreate(&mut self) {
-        let (name, path, unique) = INDEXES[self.rng.below(3) as usize];
+        let (name, paths, unique) = INDEXES[self.rng.below(INDEXES.len() as u64) as usize];
         assert!(self.db().drop_index(name).unwrap());
         assert!(!self.db().drop_index(name).unwrap());
         assert!(matches!(
             self.db().find_by(name, &Bson::Null),
             Err(DbError::NoSuchIndex(_))
         ));
-        let spec = if unique {
-            IndexSpec::field(path).unique()
-        } else {
-            IndexSpec::field(path)
-        };
-        self.db().create_index(name, spec).unwrap();
+        self.db()
+            .create_index(name, spec_of(paths, unique))
+            .unwrap();
     }
 
-    fn expected_ids<F: Fn(&Bson) -> bool>(&self, path: &str, keep: F) -> Vec<String> {
-        let mut found: Vec<(&Bson, &String)> = self
+    fn expected_ids<F: Fn(&[&Bson]) -> bool>(&self, paths: &[&str], keep: F) -> Vec<String> {
+        let mut found: Vec<(Vec<&Bson>, &String)> = self
             .model
             .iter()
-            .filter_map(|(id, doc)| field(doc, path).map(|v| (v, id)))
+            .filter_map(|(id, doc)| tuple(doc, paths).map(|v| (v, id)))
             .filter(|(v, _)| keep(v))
             .collect();
-        found.sort_by(|a, b| compare(a.0, b.0).then_with(|| a.1.cmp(b.1)));
+        found.sort_by(|a, b| compare_tuples(&a.0, &b.0).then_with(|| a.1.cmp(b.1)));
         found.into_iter().map(|(_, id)| id.clone()).collect()
     }
 
     fn check(&mut self) {
         let info = self.db().indexes();
+        let mut names: Vec<&str> = INDEXES.iter().map(|(name, _, _)| *name).collect();
+        names.sort_unstable();
         assert_eq!(
             info.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
-            ["by_k", "by_nb", "by_u"]
+            names
         );
-        for (name, path, unique) in INDEXES {
+        for (name, paths, unique) in INDEXES {
             let entry = info.iter().find(|i| i.name == name).unwrap();
-            assert_eq!(entry.spec.path(), path);
+            assert_eq!(entry.spec.paths(), paths);
             assert_eq!(entry.spec.is_unique(), unique);
-            assert_eq!(
-                entry.entries,
-                self.expected_ids(path, |_| true).len(),
-                "{name}"
-            );
+            let all = self.expected_ids(paths, |_| true);
+            assert_eq!(entry.entries, all.len(), "{name}");
 
-            let all = self.expected_ids(path, |_| true);
             let scanned: Vec<(String, Document)> = self
                 .db()
-                .scan_index(name, ..)
+                .find_by_values(name, &[])
                 .unwrap()
                 .collect::<Result<_>>()
                 .unwrap();
@@ -462,20 +481,35 @@ impl Harness {
             reversed.reverse();
             assert_eq!(reversed, all, "{name}: reverse scan");
 
+            // The first values of the tuple, or all of them.
             for _ in 0..3 {
-                let probe = random_value(&mut self.rng);
+                let len = 1 + self.rng.below(paths.len() as u64) as usize;
+                let probe: Vec<Bson> = (0..len).map(|_| random_value(&mut self.rng)).collect();
                 let found: Vec<String> = self
                     .db()
-                    .find_by(name, &probe)
+                    .find_by_values(name, &probe)
                     .unwrap()
                     .map(|item| item.unwrap().0)
                     .collect();
-                let mut want = self.expected_ids(path, |v| compare(v, &probe).is_eq());
-                want.sort();
-                assert_eq!(found, want, "{name}: find_by {probe:?}");
+                let want = self.expected_ids(paths, |v| {
+                    probe.iter().zip(v).all(|(p, x)| compare(x, p).is_eq())
+                });
+                assert_eq!(found, want, "{name}: find_by_values {probe:?}");
+                if len == 1 {
+                    let single: Vec<String> = self
+                        .db()
+                        .find_by(name, &probe[0])
+                        .unwrap()
+                        .map(|item| item.unwrap().0)
+                        .collect();
+                    assert_eq!(single, want, "{name}: find_by {probe:?}");
+                }
             }
 
-            for _ in 0..3 {
+            // Leading values fixed, the next one in a range.
+            for _ in 0..4 {
+                let fixed = self.rng.below(paths.len() as u64) as usize;
+                let prefix: Vec<Bson> = (0..fixed).map(|_| random_value(&mut self.rng)).collect();
                 let (a, b) = (random_value(&mut self.rng), random_value(&mut self.rng));
                 let bound = |rng: &mut Rng, v: Bson| match rng.below(3) {
                     0 => Bound::Included(v),
@@ -486,11 +520,13 @@ impl Harness {
                 let upper = bound(&mut self.rng, b);
                 let found: Vec<String> = self
                     .db()
-                    .scan_index(name, (lower.clone(), upper.clone()))
+                    .scan_index_prefixed(name, &prefix, (lower.clone(), upper.clone()))
                     .unwrap()
                     .map(|item| item.unwrap().0)
                     .collect();
-                let want = self.expected_ids(path, |v| {
+                let want = self.expected_ids(paths, |v| {
+                    let same = prefix.iter().zip(v).all(|(p, x)| compare(x, p).is_eq());
+                    let v = v[fixed];
                     let above = match &lower {
                         Bound::Included(l) => compare(v, l).is_ge(),
                         Bound::Excluded(l) => compare(v, l).is_gt(),
@@ -501,9 +537,12 @@ impl Harness {
                         Bound::Excluded(u) => compare(v, u).is_lt(),
                         Bound::Unbounded => true,
                     };
-                    above && below
+                    same && above && below
                 });
-                assert_eq!(found, want, "{name}: range {lower:?} .. {upper:?}");
+                assert_eq!(
+                    found, want,
+                    "{name}: {prefix:?} then {lower:?} .. {upper:?}"
+                );
             }
         }
         assert_eq!(self.db().count(), self.model.len());

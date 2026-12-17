@@ -53,7 +53,7 @@ pub const MAX_INDEX_NAME_LENGTH: usize = 128;
 /// `[1, 2]` has the key `[1, 2]`, and finds nothing for `1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexSpec {
-    path: String,
+    paths: Vec<String>,
     unique: bool,
 }
 
@@ -67,7 +67,56 @@ impl IndexSpec {
     /// as `null` is, under the key `null`.
     pub fn field(path: impl Into<String>) -> Self {
         IndexSpec {
-            path: path.into(),
+            paths: vec![path.into()],
+            unique: false,
+        }
+    }
+
+    /// A compound index on several fields, each given as for
+    /// [`IndexSpec::field`]. A document's key is the tuple of its values, and
+    /// tuples are ordered by the first value, then by the second, and so on;
+    /// the order of the fields matters. A document that lacks any one of the
+    /// fields is not in the index, and a unique compound index refuses two
+    /// documents with the same whole tuple.
+    ///
+    /// Query it with [`Database::find_by_values`](crate::Database::find_by_values)
+    /// and [`Database::scan_index_prefixed`](crate::Database::scan_index_prefixed),
+    /// which take the leading values of the tuple: everything with `city` equal
+    /// to a value, or `city` equal and `age` in a range, is a contiguous run of
+    /// the index.
+    ///
+    /// ```
+    /// use bson::{Bson, doc};
+    /// use segmentum::{Database, IndexSpec, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// let db = Database::open(dir.path().join("people.sdb"))?;
+    /// db.create_index("by_city_age", IndexSpec::fields(["city", "age"]))?;
+    /// db.insert(doc! { "_id": "a", "city": "Baku", "age": 40 })?;
+    /// db.insert(doc! { "_id": "b", "city": "Baku", "age": 25 })?;
+    /// db.insert(doc! { "_id": "c", "city": "Ganja", "age": 30 })?;
+    ///
+    /// // Everyone in Baku, youngest first.
+    /// let baku: Vec<String> = db
+    ///     .find_by_values("by_city_age", &[Bson::from("Baku")])?
+    ///     .map(|item| item.map(|(id, _)| id))
+    ///     .collect::<Result<_>>()?;
+    /// assert_eq!(baku, ["b", "a"]);
+    ///
+    /// // In Baku and at least 30.
+    /// let older = db.scan_index_prefixed("by_city_age", &[Bson::from("Baku")], Bson::Int32(30)..)?;
+    /// assert_eq!(older.count(), 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn fields<I, S>(paths: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        IndexSpec {
+            paths: paths.into_iter().map(Into::into).collect(),
             unique: false,
         }
     }
@@ -81,9 +130,14 @@ impl IndexSpec {
         self
     }
 
-    /// The path of the indexed field.
+    /// The path of the indexed field; of the first one for a compound index.
     pub fn path(&self) -> &str {
-        &self.path
+        self.paths.first().map_or("", String::as_str)
+    }
+
+    /// The paths of the indexed fields, in the order of the key.
+    pub fn paths(&self) -> &[String] {
+        &self.paths
     }
 
     /// Whether the index is unique.
@@ -92,11 +146,19 @@ impl IndexSpec {
     }
 
     pub(crate) fn validate(&self) -> std::result::Result<(), &'static str> {
-        if self.path.is_empty() || self.path.split('.').any(str::is_empty) {
-            return Err("the field path is empty or has an empty part");
+        if self.paths.is_empty() {
+            return Err("there is no field");
         }
-        if self.path.contains('\0') {
-            return Err("the field path contains a NUL byte");
+        for (i, path) in self.paths.iter().enumerate() {
+            if path.is_empty() || path.split('.').any(str::is_empty) {
+                return Err("a field path is empty or has an empty part");
+            }
+            if path.contains('\0') {
+                return Err("a field path contains a NUL byte");
+            }
+            if self.paths[..i].contains(path) {
+                return Err("a field is named twice");
+            }
         }
         Ok(())
     }
@@ -131,6 +193,17 @@ pub(crate) fn validate_name(name: &str) -> std::result::Result<(), String> {
 }
 
 /// The key of the field at `path` in `doc`; `None` if there is no such field.
+fn index_key(doc: &RawDocument, paths: &[String]) -> Result<Option<Vec<u8>>> {
+    let mut key = Vec::new();
+    for path in paths {
+        match field_key(doc, path)? {
+            Some(part) => key.extend_from_slice(&part),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(key))
+}
+
 fn field_key(doc: &RawDocument, path: &str) -> Result<Option<Vec<u8>>> {
     let mut current = doc;
     let mut parts = path.split('.').peekable();
@@ -296,7 +369,7 @@ impl Secondary {
         let mut keys = Vec::with_capacity(self.indexes.len());
         for (i, (name, index)) in self.indexes.iter().enumerate() {
             let key = match doc {
-                Some(doc) => field_key(doc, &index.spec.path)?,
+                Some(doc) => index_key(doc, &index.spec.paths)?,
                 None => None,
             };
             if index.spec.unique
@@ -344,22 +417,51 @@ impl Secondary {
         }
     }
 
-    /// The ids in the index `name` whose value is in `bounds`, in order of
-    /// value and then of id.
-    pub(crate) fn range<R: RangeBounds<Bson>>(&self, name: &str, bounds: &R) -> Result<Vec<&str>> {
+    /// The ids in the index `name` whose tuple starts with the values of
+    /// `prefix` and continues with a value in `bounds`, in order of tuple and
+    /// then of id. With no `prefix`, the first value is in `bounds`.
+    pub(crate) fn range<R: RangeBounds<Bson>>(
+        &self,
+        name: &str,
+        prefix: &[Bson],
+        bounds: &R,
+    ) -> Result<Vec<&str>> {
         let index = self
             .indexes
             .get(name)
             .ok_or_else(|| DbError::NoSuchIndex(name.to_string()))?;
+        let fields = index.spec.paths.len();
+        let unbounded = matches!(
+            (bounds.start_bound(), bounds.end_bound()),
+            (Bound::Unbounded, Bound::Unbounded)
+        );
+        if prefix.len() > fields || (prefix.len() == fields && !unbounded) {
+            return Err(DbError::InvalidIndex {
+                name: name.to_string(),
+                reason: format!(
+                    "the index has {fields} field(s): {} value(s) leave nothing to apply the range to",
+                    prefix.len()
+                ),
+            });
+        }
+        let mut head = Vec::new();
+        for value in prefix {
+            head.extend_from_slice(&keys::encode_bson(value)?);
+        }
+        let with_head = |v: &Bson| -> Result<Vec<u8>> {
+            let mut key = head.clone();
+            key.extend_from_slice(&keys::encode_bson(v)?);
+            Ok(key)
+        };
         let lower = match bounds.start_bound() {
-            Bound::Included(v) => Some(keys::encode_bson(v)?),
-            Bound::Excluded(v) => successor(keys::encode_bson(v)?),
-            Bound::Unbounded => Some(Vec::new()),
+            Bound::Included(v) => Some(with_head(v)?),
+            Bound::Excluded(v) => successor(with_head(v)?),
+            Bound::Unbounded => Some(head.clone()),
         };
         let upper = match bounds.end_bound() {
-            Bound::Included(v) => successor(keys::encode_bson(v)?),
-            Bound::Excluded(v) => Some(keys::encode_bson(v)?),
-            Bound::Unbounded => None,
+            Bound::Included(v) => successor(with_head(v)?),
+            Bound::Excluded(v) => Some(with_head(v)?),
+            Bound::Unbounded => successor(head.clone()),
         };
         // A lower bound that has no successor leaves nothing above it.
         let Some(lower) = lower else {
@@ -404,7 +506,7 @@ pub(crate) fn build(
     for item in documents {
         let (id, doc) = item?;
         for (index, (name, _)) in indexes.iter_mut().zip(defs) {
-            if let Some(key) = field_key(&doc, &index.spec.path)? {
+            if let Some(key) = index_key(&doc, &index.spec.paths)? {
                 if index.spec.unique
                     && let Some(holder) = index.holder(&key)
                 {
@@ -449,7 +551,7 @@ pub(crate) fn encode_definitions(defs: &[(String, IndexSpec)]) -> Vec<u8> {
         .map(|(name, spec)| {
             Bson::Document(bson::doc! {
                 "name": name.as_str(),
-                "field": spec.path.as_str(),
+                "fields": spec.paths.iter().map(|p| Bson::from(p.as_str())).collect::<Vec<_>>(),
                 "unique": spec.unique,
             })
         })
@@ -492,12 +594,14 @@ pub(crate) fn decode_definitions(
     for item in list {
         let entry = item.as_document().ok_or("an index is not a document")?;
         let name = entry.get_str("name").map_err(|e| e.to_string())?;
-        let field = entry.get_str("field").map_err(|e| e.to_string())?;
+        let fields = entry.get_array("fields").map_err(|e| e.to_string())?;
+        let paths = fields
+            .iter()
+            .map(|f| f.as_str().map(str::to_string))
+            .collect::<Option<Vec<String>>>()
+            .ok_or("a field path is not a string")?;
         let unique = entry.get_bool("unique").map_err(|e| e.to_string())?;
-        let spec = IndexSpec {
-            path: field.to_string(),
-            unique,
-        };
+        let spec = IndexSpec { paths, unique };
         validate_name(name).map_err(|e| format!("index '{name}': {e}"))?;
         spec.validate()
             .map_err(|e| format!("index '{name}': {e}"))?;
