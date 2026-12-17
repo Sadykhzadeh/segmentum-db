@@ -42,9 +42,19 @@ pub enum CommandError {
     File { path: String, error: std::io::Error },
 }
 
+/// What an error says, with control characters in it (an id, a path, a word of
+/// the line) written as escapes, so that a terminal never acts on them.
 impl std::fmt::Display for CommandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
+        f.write_str(&one_line(&Plain(self).to_string()))
+    }
+}
+
+struct Plain<'a>(&'a CommandError);
+
+impl std::fmt::Display for Plain<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
             CommandError::Unknown(command) => {
                 write!(f, "Unknown command '{command}'; type 'help' for the list")
             }
@@ -205,7 +215,7 @@ fn handle_insert(db: &Database, args: &str) -> Result<String, CommandError> {
 
     let bson_doc = parse_document(args)?;
     let id = db.insert(bson_doc)?;
-    Ok(format!("Inserted with id: {}", id))
+    Ok(format!("Inserted with id: {}", one_line(&id.to_string())))
 }
 
 fn handle_put(db: &Database, args: &str) -> Result<String, CommandError> {
@@ -215,7 +225,7 @@ fn handle_put(db: &Database, args: &str) -> Result<String, CommandError> {
 
     let bson_doc = parse_document(args)?;
     let id = db.put(bson_doc)?;
-    Ok(format!("Stored with id: {}", id))
+    Ok(format!("Stored with id: {}", one_line(&id.to_string())))
 }
 
 fn handle_update(db: &Database, args: &str) -> Result<String, CommandError> {
@@ -240,7 +250,7 @@ fn handle_update(db: &Database, args: &str) -> Result<String, CommandError> {
     doc.remove("_id");
     updated.extend(doc);
     db.update(updated)?;
-    Ok(format!("Updated doc {}", id))
+    Ok(format!("Updated doc {}", one_line(id)))
 }
 
 /// Splits `<id> <JSON>` at the first space. An id that contains spaces is
@@ -311,7 +321,7 @@ fn handle_delete(db: &Database, args: &str) -> Result<String, CommandError> {
     let id = unquote_id(args)?;
 
     if db.delete(&id)? {
-        Ok(format!("Deleted doc {}", id))
+        Ok(format!("Deleted doc {}", one_line(&id)))
     } else {
         Err(DbError::NotFound(id.into_owned()).into())
     }
@@ -330,7 +340,7 @@ fn handle_backup(db: &Database, args: &str) -> Result<String, CommandError> {
         },
         e => e.into(),
     })?;
-    Ok(format!("Backed up {} bytes to {}", bytes, path))
+    Ok(format!("Backed up {} bytes to {}", bytes, one_line(&path)))
 }
 
 /// `export <path>`: every document, in key order, one per line as canonical
@@ -376,7 +386,11 @@ fn handle_export(db: &Database, args: &str) -> Result<String, CommandError> {
     let count = written.inspect_err(|_| {
         let _ = std::fs::remove_file(path);
     })?;
-    Ok(format!("Exported {} to {path}", documents(count)))
+    Ok(format!(
+        "Exported {} to {}",
+        documents(count),
+        one_line(path)
+    ))
 }
 
 /// Documents an import commits together, at most; a batch is also kept under
@@ -530,7 +544,11 @@ fn import_lines(
         db.commit(batch).map_err(|e| stopped(count, e.into()))?;
         count += n;
     }
-    Ok(format!("Imported {} from {path}", documents(count)))
+    Ok(format!(
+        "Imported {} from {}",
+        documents(count),
+        one_line(path)
+    ))
 }
 
 /// Checks a document of an import file as a commit would, and returns the
@@ -705,7 +723,7 @@ fn handle_scan(db: &Database, args: &str) -> Result<String, CommandError> {
 
     let total = db.count_prefix(prefix);
     if total == 0 {
-        return Ok(format!("No documents with prefix '{prefix}'."));
+        return Ok(format!("No documents with prefix '{}'.", one_line(prefix)));
     }
     let limit = if show_all { total } else { DEFAULT_LIMIT };
     let docs = db
@@ -718,7 +736,10 @@ fn handle_scan(db: &Database, args: &str) -> Result<String, CommandError> {
     if docs.len() < total {
         // The prefix as `scan` takes it back: quoted if it has spaces at an end
         // or starts with a quote.
-        let typed = if prefix.trim() != prefix || prefix.starts_with('"') {
+        let typed = if prefix.trim() != prefix
+            || prefix.starts_with('"')
+            || prefix.chars().any(char::is_control)
+        {
             serde_json::Value::from(prefix).to_string()
         } else {
             prefix.to_string()
@@ -727,7 +748,7 @@ fn handle_scan(db: &Database, args: &str) -> Result<String, CommandError> {
             "Showing {} of {} documents with prefix '{}'. Use 'scan {} *' to show all.\n",
             docs.len(),
             total,
-            prefix,
+            one_line(prefix),
             typed
         ));
     } else {
@@ -753,8 +774,9 @@ fn handle_count(db: &Database, args: &str) -> Result<String, CommandError> {
     }
     let prefix = unquote_id(prefix)?;
     Ok(format!(
-        "{} with prefix '{prefix}'",
-        documents(db.count_prefix(&prefix))
+        "{} with prefix '{}'",
+        documents(db.count_prefix(&prefix)),
+        one_line(&prefix)
     ))
 }
 
@@ -885,7 +907,7 @@ fn shorten(s: &str) -> String {
 /// escape: an id or a field name in the table neither breaks its row nor
 /// sends the terminal an escape sequence. Ids are not shortened, since the
 /// table is where one is read off.
-fn one_line(s: &str) -> String {
+pub(crate) fn one_line(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
         match c {
