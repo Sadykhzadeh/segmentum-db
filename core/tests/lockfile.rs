@@ -228,3 +228,42 @@ fn a_directory_is_refused_and_no_lock_file_is_left() {
     }
     assert!(!lock_of(&path).exists());
 }
+
+/// A database reached through a symbolic link is the file the link points to:
+/// opening it by both names is refused, and a compaction rewrites the target
+/// instead of replacing the link with a regular file.
+#[cfg(unix)]
+#[test]
+fn a_symbolic_link_to_a_database_is_the_same_database() {
+    let _serial = serial();
+    let dir = tempdir().unwrap();
+    let real = dir.path().join("real.sdb");
+    let link = dir.path().join("link.sdb");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let db = Database::open(&real).unwrap();
+    assert_would_block(Database::open(&link));
+    match Database::verify_file(&link) {
+        Err(DbError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock),
+        other => panic!("verify_file through the link ran beside a writer: {other:?}"),
+    }
+    drop(db);
+
+    let db = Database::open(&link).unwrap();
+    assert_would_block(Database::open(&real));
+    for n in 0..20 {
+        db.put(doc! { "_id": "k", "n": n }).unwrap();
+    }
+    db.compact().unwrap();
+    drop(db);
+
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "compaction replaced the link with a file"
+    );
+    let db = Database::open(&real).unwrap();
+    assert_eq!(db.find("k").unwrap().unwrap().get_i32("n").unwrap(), 19);
+}

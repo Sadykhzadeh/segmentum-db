@@ -413,6 +413,18 @@ fn reader_pool_size() -> usize {
         .clamp(2, 16)
 }
 
+/// The file a symbolic link points to, so that the lock file, the sidecar
+/// files and the file a compaction replaces are those of the real file and not
+/// of the link; any other path, and a link that cannot be resolved, as it is.
+fn resolve_link(path: &Path) -> PathBuf {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
 /// The lock file of a database file: its name with `.lock` appended.
 fn lock_path(db_path: &Path) -> PathBuf {
     let mut name = db_path.file_name().unwrap_or_default().to_os_string();
@@ -875,7 +887,7 @@ impl Database {
     ///   [`Database::verify_file`] reports it in full. A torn tail is not an
     ///   error: it is cut off and kept, see [`Database::recovery`].
     pub fn open_with<P: AsRef<Path>>(path: P, options: Options) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
+        let path = resolve_link(path.as_ref());
         // Opening a directory fails anyway, but on Windows only as "access is
         // denied", and only after the lock file has been created beside it.
         if path.is_dir() {
@@ -2312,7 +2324,7 @@ impl Database {
     /// locked for reading, so this fails if another handle has it open for
     /// writing.
     pub fn verify_file<P: AsRef<Path>>(path: P) -> Result<VerifyReport> {
-        let path = path.as_ref();
+        let path = &resolve_link(path.as_ref());
         let file = OpenOptions::new().read(true).open(path)?;
         // A shared lock on the lock file keeps a writer from opening the file
         // while it is read. A database that was never opened has no lock file,
