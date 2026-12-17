@@ -11,6 +11,14 @@ use segmentum::Database;
 use segmentum_cli::commands::execute_command;
 use tempfile::tempdir;
 
+/// The tests run one at a time: a child process started while another test holds
+/// a lock inherits the lock until it executes, which makes its release late.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn cli(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_segmentum"))
         .args(args)
@@ -43,6 +51,7 @@ fn contents(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 
 #[test]
 fn commands_that_write_are_refused_and_the_others_work() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = sample(dir.path());
     let before = contents(dir.path());
@@ -97,6 +106,7 @@ fn commands_that_write_are_refused_and_the_others_work() {
 
 #[test]
 fn the_flag_opens_a_script_read_only_and_a_failing_write_is_an_error_exit() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = sample(dir.path());
     let before = contents(dir.path());
@@ -135,6 +145,7 @@ fn the_flag_opens_a_script_read_only_and_a_failing_write_is_an_error_exit() {
 
 #[test]
 fn two_read_only_sessions_run_together_and_a_writer_is_kept_out() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = sample(dir.path());
     let held = Database::open_read_only(&path).unwrap();
@@ -150,6 +161,7 @@ fn two_read_only_sessions_run_together_and_a_writer_is_kept_out() {
 
 #[test]
 fn a_missing_file_is_not_created() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = dir.path().join("none.sdb");
     let out = cli(&["--read-only", "-f", path.to_str().unwrap(), "-s", "-"]);

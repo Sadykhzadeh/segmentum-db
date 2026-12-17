@@ -56,6 +56,7 @@ fn would_block(error: DbError) -> bool {
 
 #[test]
 fn a_read_only_database_reads_everything() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = sample(dir.path());
     let db = Database::open_read_only(&path).unwrap();
@@ -78,6 +79,7 @@ fn a_read_only_database_reads_everything() {
 
 #[test]
 fn options_and_open_read_only_are_the_same() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = sample(dir.path());
     let db = Database::open_with(&path, Options::new().read_only(true)).unwrap();
@@ -91,6 +93,7 @@ fn options_and_open_read_only_are_the_same() {
 
 #[test]
 fn any_number_of_read_only_handles_coexist() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = sample(dir.path());
     let handles: Vec<Database> = (0..5)
@@ -110,6 +113,7 @@ fn any_number_of_read_only_handles_coexist() {
 
 #[test]
 fn readers_keep_a_writer_out_and_a_writer_keeps_readers_out() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = sample(dir.path());
 
@@ -141,6 +145,7 @@ fn readers_keep_a_writer_out_and_a_writer_keeps_readers_out() {
 
 #[test]
 fn every_method_that_writes_is_refused() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = sample(dir.path());
     let before = contents(dir.path());
@@ -188,6 +193,7 @@ fn every_method_that_writes_is_refused() {
 
 #[test]
 fn nothing_on_disk_changes() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = sample(dir.path());
     // A snapshot is there (close wrote it), and so is the lock file.
@@ -219,6 +225,7 @@ fn nothing_on_disk_changes() {
 
 #[test]
 fn a_torn_tail_is_ignored_in_memory_and_left_on_disk() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = sample(dir.path());
     // Cut the last frame short, as a crash during its write would.
@@ -253,6 +260,7 @@ fn a_torn_tail_is_ignored_in_memory_and_left_on_disk() {
 
 #[test]
 fn a_zero_tail_is_ignored_and_kept_too() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = sample(dir.path());
     let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
@@ -270,6 +278,7 @@ fn a_zero_tail_is_ignored_and_kept_too() {
 
 #[test]
 fn a_missing_file_is_an_error_and_is_not_created() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = dir.path().join("none.sdb");
     match Database::open_read_only(&path) {
@@ -281,6 +290,7 @@ fn a_missing_file_is_an_error_and_is_not_created() {
 
 #[test]
 fn a_file_without_a_complete_header_is_not_finished_by_a_reader() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     for (name, bytes) in [("empty.sdb", 0usize), ("zeros.sdb", 32), ("short.sdb", 10)] {
         let path = dir.path().join(name);
@@ -299,6 +309,7 @@ fn a_file_without_a_complete_header_is_not_finished_by_a_reader() {
 
 #[test]
 fn a_read_only_database_can_be_backed_up() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = sample(dir.path());
     let copy = dir.path().join("copy.sdb");
@@ -310,6 +321,7 @@ fn a_read_only_database_can_be_backed_up() {
 
 #[test]
 fn a_missing_lock_file_is_made_so_that_a_writer_is_kept_out() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = sample(dir.path());
     fs::remove_file(lock_of(&path)).unwrap();
@@ -346,6 +358,7 @@ fn thaw(sub: &Path) {
 #[cfg(unix)]
 #[test]
 fn a_file_and_a_directory_without_write_permission_can_be_read() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let sub = dir.path().join("frozen");
     fs::create_dir(&sub).unwrap();
@@ -373,6 +386,7 @@ fn a_file_and_a_directory_without_write_permission_can_be_read() {
 #[cfg(unix)]
 #[test]
 fn a_directory_that_cannot_take_a_lock_file_is_read_without_one() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let sub = dir.path().join("frozen");
     fs::create_dir(&sub).unwrap();
@@ -500,6 +514,7 @@ fn child_holds_a_writer() {
 
 #[test]
 fn is_read_only_tells_the_two_apart() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = sample(dir.path());
     assert!(Database::open_read_only(&path).unwrap().is_read_only());
