@@ -865,6 +865,16 @@ fn format_bson_value(value: &bson::Bson) -> String {
             shorten(&with_scope.code),
             with_scope.scope.len()
         ),
+        // Its fields are private: read them from the extended JSON.
+        bson::Bson::DbPointer(pointer) => {
+            let json = bson::Bson::DbPointer(pointer.clone()).into_relaxed_extjson();
+            let inner = &json["$dbPointer"];
+            format!(
+                "DbPointer(\"{}\", ObjectId(\"{}\"))",
+                shorten(inner["$ref"].as_str().unwrap_or_default()),
+                inner["$id"]["$oid"].as_str().unwrap_or_default()
+            )
+        }
         bson::Bson::Undefined => "undefined".to_string(),
         bson::Bson::Int32(i) => i.to_string(),
         bson::Bson::Int64(i) => i.to_string(),

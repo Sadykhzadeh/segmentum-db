@@ -188,3 +188,25 @@ fn ids_and_field_names_stay_on_one_line() {
     assert!(out.contains(r"x\u{1b}[2J: 1"), "{out}");
     assert!(!out.contains('\u{1b}'), "{out}");
 }
+
+/// A value is never longer in the table than a short string is, whatever its
+/// type: a DbPointer's namespace is cut like any other string.
+#[test]
+fn a_long_db_pointer_namespace_is_cut() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("table.sdb")).unwrap();
+    let namespace = "n".repeat(500);
+    execute_command(
+        &db,
+        &format!(
+            r#"put {{"_id": "a", "p": {{"$dbPointer": {{"$ref": "{namespace}", "$id": {{"$oid": "507f1f77bcf86cd799439011"}}}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let out = execute_command(&db, "select").unwrap();
+    assert!(!out.contains(&"n".repeat(60)), "{out}");
+    assert!(
+        out.contains("DbPointer(") && out.contains("507f1f77bcf86cd799439011"),
+        "{out}"
+    );
+}
