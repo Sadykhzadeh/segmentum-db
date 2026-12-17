@@ -415,3 +415,60 @@ fn fields_choose_what_the_table_and_the_json_show() {
         r#"{"_id":"q","a.b.c d":1,"plain":2}"#
     );
 }
+
+#[test]
+fn export_writes_only_the_documents_that_match() {
+    let (db, dir) = people();
+    let lines = |name: &str| -> Vec<String> {
+        std::fs::read_to_string(dir.path().join(name))
+            .unwrap()
+            .lines()
+            .map(|l| {
+                let json: serde_json::Value = serde_json::from_str(l).unwrap();
+                json["_id"].as_str().unwrap().to_string()
+            })
+            .collect()
+    };
+    let path = |name: &str| dir.path().join(name).display().to_string();
+
+    let out = run(
+        &db,
+        &format!(
+            "export {} where age >= 59 or _id prefix \"w/\"",
+            path("a.jsonl")
+        ),
+    );
+    assert!(out.starts_with("Exported 4 documents to "), "{out}");
+    assert_eq!(lines("a.jsonl"), ["u59", "u60", "w/1", "w/2"]);
+
+    let out = run(&db, &format!("export {} limit 2", path("b.jsonl")));
+    assert!(out.starts_with("Exported 2 documents"), "{out}");
+    assert_eq!(lines("b.jsonl"), ["u01", "u02"]);
+
+    // A quoted path with a space, then the clause.
+    let quoted = dir.path().join("my dump.jsonl");
+    let out = run(
+        &db,
+        &format!("export \"{}\" where age = 40 limit 1", quoted.display()),
+    );
+    assert!(out.starts_with("Exported 1 document to "), "{out}");
+    assert_eq!(lines("my dump.jsonl"), ["u40"]);
+
+    // Nothing matching writes an empty file; a bad clause writes none.
+    run(
+        &db,
+        &format!("export {} where age > 1000", path("none.jsonl")),
+    );
+    assert_eq!(lines("none.jsonl"), Vec::<String>::new());
+    let e = error(&db, &format!("export {} where age ~ 1", path("bad.jsonl")));
+    assert!(e.starts_with("Invalid condition"), "{e}");
+    assert!(!dir.path().join("bad.jsonl").exists());
+    let e = error(&db, &format!("export {} order by age", path("bad2.jsonl")));
+    assert!(e.contains("export <path>"), "{e}");
+    assert!(!dir.path().join("bad2.jsonl").exists());
+
+    // What was exported imports back.
+    let other = Database::open(dir.path().join("other.sdb")).unwrap();
+    run(&other, &format!("import {}", path("a.jsonl")));
+    assert_eq!(other.count(), 4);
+}

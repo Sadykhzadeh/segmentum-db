@@ -370,11 +370,40 @@ fn handle_backup(db: &Database, args: &str) -> Result<String, CommandError> {
 /// a date), so that `import` gives back the same documents. An existing file
 /// is never overwritten: `<path>` could be the database itself or one of its
 /// own files, and truncating that would destroy it.
+/// The path of `export` and what follows it: a path in quotes ends at its
+/// closing quote (it has no escapes unless it is a JSON string), an unquoted
+/// one at its first space.
+fn split_path_clauses(args: &str) -> (&str, &str) {
+    if !args.starts_with('"') {
+        return split_clauses(args);
+    }
+    let mut strings = serde_json::Deserializer::from_str(args).into_iter::<String>();
+    let end = match strings.next() {
+        Some(Ok(_)) => strings.byte_offset(),
+        _ => args[1..].find('"').map_or(args.len(), |i| i + 2),
+    };
+    let rest = args[end..].trim_start();
+    let probe = format!("x {rest}");
+    let clauses = split_clauses(&probe).1.len();
+    if clauses == 0 {
+        (args, "")
+    } else {
+        (args[..end].trim_end(), &args[args.len() - clauses..])
+    }
+}
+
 fn handle_export(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
         return Err(CommandError::Usage("export <path>"));
     }
-    let path = &*path_argument(args, "export <path>")?;
+    let (path_text, clauses) = split_path_clauses(args);
+    let query = Query::parse(clauses)?;
+    if query.shapes_output() {
+        return Err(CommandError::Usage(
+            "export <path> [where <conditions>] [limit N] (order by and fields are for select and scan)",
+        ));
+    }
+    let path = &*path_argument(path_text, "export <path>")?;
     let io = |error: std::io::Error| CommandError::File {
         path: path.to_string(),
         error,
@@ -390,12 +419,19 @@ fn handle_export(db: &Database, args: &str) -> Result<String, CommandError> {
     let written = (|| -> Result<usize, CommandError> {
         let mut out = std::io::BufWriter::new(file);
         let mut count = 0usize;
-        for item in db.scan_prefix("") {
+        for item in db.scan_prefix("").raw() {
             let (_, doc) = item?;
+            if !query.matches(&doc) {
+                continue;
+            }
+            let doc = bson::Document::try_from(&doc).map_err(DbError::from)?;
             let json = bson::Bson::Document(doc).into_canonical_extjson();
             serde_json::to_writer(&mut out, &json).map_err(|e| io(e.into()))?;
             out.write_all(b"\n").map_err(io)?;
             count += 1;
+            if query.limit == Some(count) {
+                break;
+            }
         }
         out.into_inner()
             .map_err(|e| io(e.into_error()))?
@@ -1277,7 +1313,7 @@ fn handle_help() -> Result<String, CommandError> {
                          Example: count ws/alpha/
                          count [<prefix>] where <conditions> [limit N] - only those that match
 
-  Clauses of select, scan and count, in this order:
+  Clauses of select, scan and count (export takes where and limit), in this order:
     where <conditions>     order by <field> [asc|desc]     fields <f>, <f>     limit N
   A condition is <field> <op> <value>, joined by and, or, not and parentheses
   (and binds tighter than or; not applies to the next condition or group):
@@ -1303,6 +1339,7 @@ fn handle_help() -> Result<String, CommandError> {
   Examples: select where age >= 30 and (address.city = "Baku" or vip exists)
             scan user- where name prefix "A" order by age desc fields name, age limit 10
             count where tags contains "red"
+            export "my dump.jsonl" where age < 18
   Cost: there is no index on fields. Every document in the range (all of them for
   select and count, the prefix for scan) is read and its bytes checked, and only the
   documents that are shown are decoded, so the time grows with the size of the range
@@ -1324,6 +1361,8 @@ fn handle_help() -> Result<String, CommandError> {
 
   export <path>          Write every document to a new file <path>, one per line
                          as extended JSON that keeps every BSON type
+                         (export <path> where <conditions> [limit N] writes only the
+                         documents that match, see the clauses below)
                          (a path with spaces is written in quotes, with no escapes:
                          export "C:\my dir\dump.jsonl"; one with a quote inside
                          is a JSON string, as an id is; so for import, backup)
