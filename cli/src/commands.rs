@@ -278,6 +278,26 @@ fn unquote_id(arg: &str) -> Result<std::borrow::Cow<'_, str>, CommandError> {
     }
 }
 
+/// The path given to `export`, `import` and `backup`. In quotes it is what is
+/// between them, with no escapes, so that `"C:\temp\new.jsonl"` is the path it
+/// looks like; a quote inside it makes it a JSON string, as an id is.
+fn path_argument<'a>(
+    arg: &'a str,
+    usage: &'static str,
+) -> Result<std::borrow::Cow<'a, str>, CommandError> {
+    let path = match arg
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        Some(inside) if !inside.contains('"') => inside.into(),
+        _ => unquote_id(arg)?,
+    };
+    if path.is_empty() {
+        return Err(CommandError::Usage(usage));
+    }
+    Ok(path)
+}
+
 fn handle_delete(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
         return Err(CommandError::Usage("delete <id>"));
@@ -295,7 +315,7 @@ fn handle_backup(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
         return Err(CommandError::Usage("backup <path>"));
     }
-    let path = unquote_id(args)?;
+    let path = path_argument(args, "backup <path>")?;
     // An I/O error names the destination, as in `export` and `import`.
     let bytes = db.backup(&*path).map_err(|e| match e {
         DbError::Io(error) => CommandError::File {
@@ -316,7 +336,7 @@ fn handle_export(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
         return Err(CommandError::Usage("export <path>"));
     }
-    let path = &*unquote_id(args)?;
+    let path = &*path_argument(args, "export <path>")?;
     let io = |error: std::io::Error| CommandError::File {
         path: path.to_string(),
         error,
@@ -367,7 +387,7 @@ fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
         return Err(CommandError::Usage("import <path>"));
     }
-    let path = &*unquote_id(args)?;
+    let path = &*path_argument(args, "import <path>")?;
     let io = |error: std::io::Error| CommandError::File {
         path: path.to_string(),
         error,
@@ -1042,8 +1062,9 @@ fn handle_help() -> Result<String, CommandError> {
 
   export <path>          Write every document to a new file <path>, one per line
                          as extended JSON that keeps every BSON type
-                         (a path with a leading quote is a JSON string, as an
-                         id is: export "my file.jsonl"; so for import, backup)
+                         (a path with spaces is written in quotes, with no escapes:
+                         export "C:\my dir\dump.jsonl"; one with a quote inside
+                         is a JSON string, as an id is; so for import, backup)
 
   import <path>          Store the documents of a file written by export (or any
                          file of one JSON document per line); an _id replaces
