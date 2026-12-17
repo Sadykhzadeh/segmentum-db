@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
-use crate::commands::execute_command;
+use crate::commands::{execute_command, one_line};
 use crate::text::decode;
 
 /// Runs commands from a script file, or from standard input if the path is
@@ -41,7 +41,7 @@ pub fn run_script(db: &Database, path: &PathBuf) -> Result<(), Box<dyn Error>> {
         let stopped = |e: &dyn std::fmt::Display| {
             format!("{e}\nScript execution stopped at line {}", number + 1)
         };
-        writeln!(out, "> {trimmed}").map_err(|e| stopped(&e))?;
+        writeln!(out, "> {}", one_line(trimmed)).map_err(|e| stopped(&e))?;
         let response = execute_command(db, trimmed).map_err(|e| stopped(&e))?;
         writeln!(out, "{response}").map_err(|e| stopped(&e))?;
     }
