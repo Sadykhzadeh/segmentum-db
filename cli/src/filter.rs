@@ -1,14 +1,21 @@
-//! The `where` and `limit` clauses of `select`, `scan` and `count`: a list of
-//! conditions on the fields of a document, joined by `and`, that every
-//! document read by the command is tested against.
+//! The clauses of `select`, `scan`, `count` and `export`: `where` (conditions
+//! on the fields of a document, with `and`, `or`, `not` and parentheses),
+//! `order by`, `fields` and `limit`.
+//!
+//! Conditions are tested on the stored BSON bytes, walking to the field
+//! without decoding the document.
 
 use std::cmp::Ordering;
 
+use bson::raw::{RawBsonRef, RawDocument};
 use bson::{Bson, Document};
 
-use crate::commands::{CommandError, out_of_range_integer};
+use crate::commands::{CommandError, one_line, out_of_range_integer};
 
-/// What the condition compares a field with.
+/// A field: the names to follow from the document inward, `address.city`
+/// being `["address", "city"]`. A name may be a position in an array.
+pub type Path = Vec<String>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Op {
     Eq,
@@ -19,29 +26,47 @@ enum Op {
     Ge,
     Exists,
     Prefix,
+    Contains,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct Condition {
-    path: String,
+    path: Path,
     op: Op,
     /// `Bson::Null` for `exists`, which has no value.
     value: Bson,
 }
 
-/// The conditions and the limit of one command.
+#[derive(Debug, Clone, PartialEq)]
+enum Expr {
+    Cond(Condition),
+    And(Vec<Expr>),
+    Or(Vec<Expr>),
+    Not(Box<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Order {
+    path: Path,
+    desc: bool,
+}
+
+/// The clauses of one command.
 #[derive(Debug, Default, PartialEq)]
 pub struct Query {
-    conditions: Vec<Condition>,
-    /// At most this many matching documents; at least 1.
+    expr: Option<Expr>,
+    order: Option<Order>,
+    fields: Option<Vec<Path>>,
+    /// At most this many documents; at least 1. Applies after the ordering.
     pub limit: Option<usize>,
 }
 
-/// Splits what follows a command word into the part before the first `where`
-/// or `limit` and the part from it on (empty if there is none). A word that
-/// stands alone (`select where`, `count limit`) is an id or a prefix, as it
-/// was before these clauses existed; and an id or prefix in quotes ends at its
-/// closing quote, so that it may contain the words.
+/// Splits what follows a command word into the part before the first clause
+/// (`where`, `order by`, `fields` or `limit`) and the part from it on (empty
+/// if there is none). A word that stands alone (`select where`, `count
+/// limit`) is an id or a prefix, as it was before these clauses existed; and
+/// an id or prefix in quotes ends at its closing quote, so that it may
+/// contain the words.
 pub fn split_clauses(args: &str) -> (&str, &str) {
     let args = args.trim();
     let mut start = 0;
@@ -62,7 +87,12 @@ pub fn split_clauses(args: &str) -> (&str, &str) {
     }
     let mut words = words_from(args, start).peekable();
     while let Some((at, word)) = words.next() {
-        if is_keyword(word, &["where", "limit"]) && (at > 0 || words.peek().is_some()) {
+        let starts_clause = is_keyword(word, &["where", "limit", "fields"])
+            || (is_keyword(word, &["order"])
+                && words
+                    .peek()
+                    .is_some_and(|(_, next)| is_keyword(next, &["by"])));
+        if starts_clause && (at > 0 || words.peek().is_some()) {
             return (args[..at].trim_end(), &args[at..]);
         }
     }
@@ -94,178 +124,498 @@ fn bad(message: impl Into<String>) -> CommandError {
     CommandError::Condition(message.into())
 }
 
-impl Query {
-    /// Parses `clauses`, which is empty or starts with `where` or `limit`:
-    /// `where <field> <op> [<value>] [and ...] [limit N]`, or `limit N` alone.
-    pub fn parse(clauses: &str) -> Result<Query, CommandError> {
-        let mut query = Query::default();
-        let mut rest = clauses.trim();
-        if rest.is_empty() {
-            return Ok(query);
+/// How deep `not` and parentheses may nest.
+const MAX_DEPTH: usize = 64;
+
+struct Parser<'a> {
+    src: &'a str,
+    at: usize,
+    depth: usize,
+}
+
+type Parsed<T> = Result<T, CommandError>;
+
+impl<'a> Parser<'a> {
+    /// An error at byte `at`, with the character it is at.
+    fn fail<T>(&self, at: usize, message: impl std::fmt::Display) -> Parsed<T> {
+        let column = self.src[..at].chars().count() + 1;
+        Err(bad(format!(
+            "{message} (at character {column} of '{}')",
+            one_line(self.src)
+        )))
+    }
+
+    fn skip(&mut self) {
+        let rest = &self.src[self.at..];
+        self.at += rest.len() - rest.trim_start().len();
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.at..]
+    }
+
+    /// The next word and where it starts: up to a space or a parenthesis, or
+    /// the parenthesis itself.
+    fn word(&mut self) -> Option<(usize, &'a str)> {
+        self.skip();
+        let rest = self.rest();
+        let first = rest.chars().next()?;
+        let len = if matches!(first, '(' | ')') {
+            1
+        } else {
+            rest.find(|c: char| c.is_whitespace() || matches!(c, '(' | ')'))
+                .unwrap_or(rest.len())
+        };
+        Some((self.at, &rest[..len]))
+    }
+
+    fn peek(&mut self, keyword: &str) -> bool {
+        self.word()
+            .is_some_and(|(_, w)| w.eq_ignore_ascii_case(keyword))
+    }
+
+    fn keyword(&mut self, keyword: &str) -> bool {
+        match self.word() {
+            Some((_, w)) if w.eq_ignore_ascii_case(keyword) => {
+                self.at += w.len();
+                true
+            }
+            _ => false,
         }
-        if let Some(after) = strip_keyword(rest, "where") {
-            rest = after;
-            loop {
-                let (condition, after) = condition(rest)?;
-                query.conditions.push(condition);
-                rest = after.trim_start();
-                match first_word(rest) {
-                    None => return Ok(query),
-                    Some(word) if word.eq_ignore_ascii_case("and") => {
-                        rest = &rest[word.len()..];
+    }
+
+    fn or(&mut self) -> Parsed<Expr> {
+        let mut parts = vec![self.and()?];
+        while self.keyword("or") {
+            parts.push(self.and()?);
+        }
+        Ok(if parts.len() == 1 {
+            parts.pop().unwrap()
+        } else {
+            Expr::Or(parts)
+        })
+    }
+
+    fn and(&mut self) -> Parsed<Expr> {
+        let mut parts = vec![self.not()?];
+        while self.keyword("and") {
+            parts.push(self.not()?);
+        }
+        Ok(if parts.len() == 1 {
+            parts.pop().unwrap()
+        } else {
+            Expr::And(parts)
+        })
+    }
+
+    fn not(&mut self) -> Parsed<Expr> {
+        self.skip();
+        if self.depth >= MAX_DEPTH {
+            return self.fail(self.at, "conditions are nested too deeply");
+        }
+        self.depth += 1;
+        let expr = if self.keyword("not") {
+            Expr::Not(Box::new(self.not()?))
+        } else if self.rest().starts_with('(') {
+            let open = self.at;
+            self.at += 1;
+            let inner = self.or()?;
+            self.skip();
+            if !self.rest().starts_with(')') {
+                return self.fail(open, "this '(' is never closed");
+            }
+            self.at += 1;
+            inner
+        } else {
+            Expr::Cond(self.condition()?)
+        };
+        self.depth -= 1;
+        Ok(expr)
+    }
+
+    fn condition(&mut self) -> Parsed<Condition> {
+        let path = self.path("a field name after 'where', 'and', 'or' or 'not'")?;
+        self.skip();
+        let (op, after) = self.operator()?;
+        self.at = after;
+        if op == Op::Exists {
+            return Ok(Condition {
+                path,
+                op,
+                value: Bson::Null,
+            });
+        }
+        let value = self.value(op)?;
+        Ok(Condition { path, op, value })
+    }
+
+    /// A field: names joined by dots, each bare or in quotes (`"a.b".c`,
+    /// for a name that has a dot, a space or another character that ends a
+    /// bare one).
+    fn path(&mut self, what: &str) -> Parsed<Path> {
+        self.skip();
+        let mut names = Vec::new();
+        loop {
+            let rest = self.rest();
+            if rest.starts_with('"') {
+                let mut strings = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+                match strings.next() {
+                    Some(Ok(name)) => {
+                        self.at += strings.byte_offset();
+                        names.push(name);
                     }
-                    Some(word) if word.eq_ignore_ascii_case("limit") => break,
-                    Some(word) => {
-                        return Err(bad(format!(
-                            "expected 'and' or 'limit' after a condition, found '{word}'"
-                        )));
-                    }
+                    Some(Err(e)) => return self.fail(self.at, format!("invalid quoted name: {e}")),
+                    None => return self.fail(self.at, format!("expected {what}")),
                 }
+            } else {
+                let len = rest
+                    .find(|c: char| {
+                        c.is_whitespace()
+                            || matches!(c, '.' | '=' | '!' | '<' | '>' | '(' | ')' | ',' | '"')
+                    })
+                    .unwrap_or(rest.len());
+                if len == 0 {
+                    return if names.is_empty() {
+                        self.fail(self.at, format!("expected {what}"))
+                    } else {
+                        self.fail(self.at, "the field has an empty part")
+                    };
+                }
+                names.push(rest[..len].to_string());
+                self.at += len;
+            }
+            if self.rest().starts_with('.') {
+                self.at += 1;
+            } else {
+                return Ok(names);
             }
         }
-        let after = strip_keyword(rest, "limit")
-            .ok_or_else(|| bad(format!("unexpected '{rest}'; expected 'where' or 'limit'")))?;
-        query.limit = Some(limit(after)?);
-        Ok(query)
     }
 
-    /// Whether the document satisfies every condition.
-    pub fn matches(&self, doc: &Document) -> bool {
-        self.conditions.iter().all(|c| c.matches(doc))
+    /// The operator at the cursor, and the byte after it.
+    fn operator(&mut self) -> Parsed<(Op, usize)> {
+        let rest = self.rest();
+        for (symbol, op) in [
+            ("!=", Op::Ne),
+            ("<=", Op::Le),
+            (">=", Op::Ge),
+            ("=", Op::Eq),
+            ("<", Op::Lt),
+            (">", Op::Gt),
+        ] {
+            if rest.starts_with(symbol) {
+                return Ok((op, self.at + symbol.len()));
+            }
+        }
+        match self.word() {
+            Some((at, word)) => {
+                let op = [
+                    ("exists", Op::Exists),
+                    ("prefix", Op::Prefix),
+                    ("contains", Op::Contains),
+                ]
+                .into_iter()
+                .find(|(name, _)| word.eq_ignore_ascii_case(name));
+                match op {
+                    Some((_, op)) => Ok((op, at + word.len())),
+                    None => self.fail(
+                        at,
+                        format!(
+                            "unknown operator '{}'; use = != < <= > >= exists prefix contains",
+                            one_line(word)
+                        ),
+                    ),
+                }
+            }
+            None => self.fail(
+                self.at,
+                "expected an operator (= != < <= > >= exists prefix contains) after the field",
+            ),
+        }
     }
 
-    /// Whether there is a condition (a limit alone matches every document).
-    pub fn is_filtering(&self) -> bool {
-        !self.conditions.is_empty()
-    }
-}
-
-fn first_word(text: &str) -> Option<&str> {
-    words_from(text, 0).next().map(|(_, word)| word)
-}
-
-/// `text` after its first word, if that is `keyword`.
-fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
-    let word = first_word(text)?;
-    word.eq_ignore_ascii_case(keyword)
-        .then(|| text[text.find(word).unwrap_or(0) + word.len()..].trim_start())
-}
-
-fn limit(text: &str) -> Result<usize, CommandError> {
-    let text = text.trim();
-    match text.parse::<usize>() {
-        Ok(n) if n >= 1 => Ok(n),
-        _ => Err(bad(format!(
-            "'limit' takes a whole number of at least 1, not '{}'",
-            crate::commands::one_line(text)
-        ))),
-    }
-}
-
-/// One condition from the start of `text`, and what follows it.
-fn condition(text: &str) -> Result<(Condition, &str), CommandError> {
-    let text = text.trim_start();
-    let end = text
-        .find(|c: char| c.is_whitespace() || matches!(c, '=' | '!' | '<' | '>'))
-        .unwrap_or(text.len());
-    let path = &text[..end];
-    if path.is_empty() {
-        return Err(bad("expected a field name after 'where' or 'and'"));
-    }
-    if path.split('.').any(str::is_empty) {
-        return Err(bad(format!(
-            "the field path '{}' has an empty part",
-            crate::commands::one_line(path)
-        )));
-    }
-    let rest = text[end..].trim_start();
-    let (op, rest) = operator(rest)?;
-    if op == Op::Exists {
-        let condition = Condition {
-            path: path.to_string(),
-            op,
-            value: Bson::Null,
+    /// The JSON value at the cursor, read as the CLI reads one in a document.
+    fn value(&mut self, op: Op) -> Parsed<Bson> {
+        self.skip();
+        let text = self.rest();
+        if text.is_empty() {
+            return self.fail(self.at, "expected a value after the operator");
+        }
+        // A string, an object or an array ends where its own syntax does; a
+        // number, `true`, `false` or `null` ends at a space or a parenthesis.
+        let extent = if text.starts_with(['"', '{', '[']) {
+            let mut values =
+                serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>();
+            let parsed = values.next();
+            parsed.map(|parsed| parsed.map(|json| (json, values.byte_offset())))
+        } else {
+            let end = text
+                .find(|c: char| c.is_whitespace() || matches!(c, '(' | ')'))
+                .unwrap_or(text.len());
+            Some(serde_json::from_str::<serde_json::Value>(&text[..end]).map(|json| (json, end)))
         };
-        return Ok((condition, rest));
-    }
-    let (value, rest) = value(rest, op)?;
-    let condition = Condition {
-        path: path.to_string(),
-        op,
-        value,
-    };
-    Ok((condition, rest))
-}
-
-fn operator(text: &str) -> Result<(Op, &str), CommandError> {
-    for (symbol, op) in [
-        ("!=", Op::Ne),
-        ("<=", Op::Le),
-        (">=", Op::Ge),
-        ("=", Op::Eq),
-        ("<", Op::Lt),
-        (">", Op::Gt),
-    ] {
-        if let Some(rest) = text.strip_prefix(symbol) {
-            return Ok((op, rest));
+        let (json, end) = match extent {
+            Some(Ok(found)) => found,
+            Some(Err(e)) => {
+                let word = text
+                    .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')'))
+                    .next()
+                    .unwrap_or(text);
+                let hint = if word.starts_with(|c: char| c.is_alphabetic()) {
+                    "; write a string in quotes"
+                } else {
+                    ""
+                };
+                return self.fail(
+                    self.at,
+                    format!("'{}' is not a JSON value ({e}){hint}", one_line(word)),
+                );
+            }
+            None => return self.fail(self.at, "expected a value after the operator"),
+        };
+        if let Some(n) = out_of_range_integer(&text[..end]) {
+            return self.fail(
+                self.at,
+                format!("the integer {n} does not fit in a 64-bit signed integer"),
+            );
         }
-    }
-    match first_word(text) {
-        Some(word) if word.eq_ignore_ascii_case("exists") => Ok((Op::Exists, &text[word.len()..])),
-        Some(word) if word.eq_ignore_ascii_case("prefix") => Ok((Op::Prefix, &text[word.len()..])),
-        Some(word) => Err(bad(format!(
-            "unknown operator '{}'; use = != < <= > >= exists prefix",
-            crate::commands::one_line(word)
-        ))),
-        None => Err(bad(
-            "expected an operator (= != < <= > >= exists prefix) after the field",
-        )),
+        let value = match Bson::try_from(json) {
+            Ok(value) => value,
+            Err(e) => return self.fail(self.at, format!("invalid value: {e}")),
+        };
+        match op {
+            Op::Prefix if !matches!(value, Bson::String(_)) => {
+                return self.fail(self.at, "'prefix' takes a string");
+            }
+            Op::Lt | Op::Le | Op::Gt | Op::Ge if !is_ordered(&value) => {
+                return self.fail(
+                    self.at,
+                    "< <= > >= compare a number, a string, a boolean, a date or an ObjectId",
+                );
+            }
+            _ => {}
+        }
+        self.at += end;
+        Ok(value)
     }
 }
 
-/// The JSON value at the start of `text`, read as the CLI reads one in a
-/// document, and what follows it.
-fn value(text: &str, op: Op) -> Result<(Bson, &str), CommandError> {
-    let text = text.trim_start();
-    if text.is_empty() {
-        return Err(bad("expected a value after the operator"));
-    }
-    let mut values = serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>();
-    let json = match values.next() {
-        Some(Ok(json)) => json,
-        Some(Err(e)) => {
-            let word = first_word(text).unwrap_or(text);
-            let hint = if word.starts_with(|c: char| c.is_alphabetic()) {
-                "; write a string in quotes"
+impl Query {
+    /// Parses `clauses`, which is empty or starts with a clause: `where
+    /// <conditions>`, `order by <field> [asc|desc]`, `fields <field>[, ...]`
+    /// and `limit N`, in that order and each at most once.
+    pub fn parse(clauses: &str) -> Result<Query, CommandError> {
+        let mut p = Parser {
+            src: clauses.trim(),
+            at: 0,
+            depth: 0,
+        };
+        let mut query = Query::default();
+        if p.keyword("where") {
+            query.expr = Some(p.or()?);
+        }
+        if p.peek("order") {
+            p.keyword("order");
+            if !p.keyword("by") {
+                return p.fail(p.at, "expected 'by' after 'order'");
+            }
+            let path = p.path("a field name after 'order by'")?;
+            let desc = if p.keyword("desc") {
+                true
             } else {
-                ""
+                p.keyword("asc");
+                false
             };
-            return Err(bad(format!(
-                "'{}' is not a JSON value ({e}){hint}",
-                crate::commands::one_line(word)
-            )));
+            query.order = Some(Order { path, desc });
         }
-        None => return Err(bad("expected a value after the operator")),
-    };
-    let end = values.byte_offset();
-    if let Some(n) = out_of_range_integer(&text[..end]) {
-        return Err(bad(format!(
-            "the integer {n} does not fit in a 64-bit signed integer"
-        )));
+        if p.keyword("fields") {
+            let mut fields = vec![p.path("a field name after 'fields'")?];
+            p.skip();
+            while p.rest().starts_with(',') {
+                p.at += 1;
+                fields.push(p.path("a field name after ','")?);
+                p.skip();
+            }
+            query.fields = Some(fields);
+        }
+        if p.keyword("limit") {
+            let Some((at, word)) = p.word() else {
+                return p.fail(p.at, "'limit' takes a whole number of at least 1");
+            };
+            match word.parse::<usize>() {
+                Ok(n) if n >= 1 => query.limit = Some(n),
+                _ => {
+                    return p.fail(
+                        at,
+                        format!(
+                            "'limit' takes a whole number of at least 1, not '{}'",
+                            one_line(word)
+                        ),
+                    );
+                }
+            }
+            p.at += word.len();
+        }
+        match p.word() {
+            None => Ok(query),
+            Some((at, ")")) => p.fail(at, "this ')' has no '(' before it"),
+            Some((at, word)) => p.fail(
+                at,
+                format!(
+                    "unexpected '{}'; the clauses are where, order by, fields and limit, in that order, and conditions are joined by and, or",
+                    one_line(word)
+                ),
+            ),
+        }
     }
-    let value = Bson::try_from(json).map_err(|e| bad(format!("invalid value: {e}")))?;
-    match op {
-        Op::Prefix if !matches!(value, Bson::String(_)) => {
-            return Err(bad("'prefix' takes a string"));
-        }
-        Op::Lt | Op::Le | Op::Gt | Op::Ge if !is_ordered(&value) => {
-            return Err(bad(
-                "< <= > >= compare a number, a string, a boolean, a date or an ObjectId",
-            ));
-        }
-        _ => {}
+
+    /// Whether the document satisfies the `where` (every document does if
+    /// there is none).
+    pub fn matches(&self, doc: &RawDocument) -> bool {
+        self.expr.as_ref().is_none_or(|e| e.eval(doc))
     }
-    Ok((value, &text[end..]))
+
+    /// Whether there is a `where`.
+    pub fn is_filtering(&self) -> bool {
+        self.expr.is_some()
+    }
+
+    /// Whether the matches have to be ordered, and so all kept.
+    pub fn is_ordered(&self) -> bool {
+        self.order.is_some()
+    }
+
+    /// Whether there is a `where`, an `order by` or a `limit`: anything but
+    /// `fields` alone.
+    pub fn restricts(&self) -> bool {
+        self.expr.is_some() || self.order.is_some() || self.limit.is_some()
+    }
+
+    /// Whether there is an `order by` or a `fields`, which `count` and
+    /// `export` do not take.
+    pub fn shapes_output(&self) -> bool {
+        self.order.is_some() || self.fields.is_some()
+    }
+
+    /// The key of the document in the `order by`, `Missing` if there is none.
+    pub fn sort_key(&self, doc: &RawDocument) -> SortKey {
+        let Some(order) = &self.order else {
+            return SortKey::Missing;
+        };
+        match lookup(doc, &order.path) {
+            None => SortKey::Missing,
+            Some(RawBsonRef::Null) => SortKey::Null,
+            Some(RawBsonRef::String(s)) => SortKey::Str(s.to_string()),
+            Some(RawBsonRef::Document(_)) => SortKey::Doc,
+            Some(RawBsonRef::Array(_)) => SortKey::Arr,
+            Some(RawBsonRef::ObjectId(id)) => SortKey::Oid(id.bytes()),
+            Some(RawBsonRef::Boolean(b)) => SortKey::Bool(b),
+            Some(RawBsonRef::DateTime(d)) => SortKey::Date(d.timestamp_millis()),
+            Some(other) => match number(other) {
+                Some(n) => SortKey::Num(n),
+                None => SortKey::Other,
+            },
+        }
+    }
+
+    /// How two sort keys are ordered by the `order by` (`desc` reverses what
+    /// is there; a missing field is last either way).
+    pub fn compare_keys(&self, a: &SortKey, b: &SortKey) -> Ordering {
+        let desc = self.order.as_ref().is_some_and(|o| o.desc);
+        match (a, b) {
+            (SortKey::Missing, SortKey::Missing) => Ordering::Equal,
+            (SortKey::Missing, _) => Ordering::Greater,
+            (_, SortKey::Missing) => Ordering::Less,
+            _ => {
+                let o = a.cmp_present(b);
+                if desc { o.reverse() } else { o }
+            }
+        }
+    }
+
+    /// The document as it is shown: decoded whole, or only its `_id` and the
+    /// `fields`, each under the name it was written with.
+    pub fn render(&self, doc: &RawDocument) -> Result<Document, CommandError> {
+        let Some(fields) = &self.fields else {
+            return Ok(Document::try_from(doc).map_err(segmentum::DbError::from)?);
+        };
+        let mut out = Document::new();
+        if let Some(id) = doc.get("_id").ok().flatten().and_then(to_bson) {
+            out.insert("_id", id);
+        }
+        for path in fields {
+            if let Some(value) = lookup(doc, path).and_then(to_bson) {
+                out.insert(path.join("."), value);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// What a document is ordered by: see [`Query::compare_keys`]. Kinds are
+/// ordered null, numbers, strings, documents, arrays, ObjectIds, booleans,
+/// dates and then anything else; within a kind numbers go by value (a NaN
+/// first), strings by their bytes, and documents, arrays and the rest tie.
+#[derive(Debug, Clone)]
+pub enum SortKey {
+    Missing,
+    Null,
+    Num(Number),
+    Str(String),
+    Doc,
+    Arr,
+    Oid([u8; 12]),
+    Bool(bool),
+    Date(i64),
+    Other,
+}
+
+impl SortKey {
+    fn rank(&self) -> u8 {
+        match self {
+            SortKey::Missing => 0,
+            SortKey::Null => 1,
+            SortKey::Num(_) => 2,
+            SortKey::Str(_) => 3,
+            SortKey::Doc => 4,
+            SortKey::Arr => 5,
+            SortKey::Oid(_) => 6,
+            SortKey::Bool(_) => 7,
+            SortKey::Date(_) => 8,
+            SortKey::Other => 9,
+        }
+    }
+
+    fn cmp_present(&self, other: &SortKey) -> Ordering {
+        match (self, other) {
+            (SortKey::Num(a), SortKey::Num(b)) => {
+                compare_numbers(*a, *b).unwrap_or_else(|| {
+                    // Only a NaN is not ordered: it goes before the numbers.
+                    nan(*b).cmp(&nan(*a))
+                })
+            }
+            (SortKey::Str(a), SortKey::Str(b)) => a.as_bytes().cmp(b.as_bytes()),
+            (SortKey::Oid(a), SortKey::Oid(b)) => a.cmp(b),
+            (SortKey::Bool(a), SortKey::Bool(b)) => a.cmp(b),
+            (SortKey::Date(a), SortKey::Date(b)) => a.cmp(b),
+            (a, b) => a.rank().cmp(&b.rank()),
+        }
+    }
+}
+
+fn nan(n: Number) -> bool {
+    matches!(n, Number::Float(f) if f.is_nan())
+}
+
+impl Expr {
+    fn eval(&self, doc: &RawDocument) -> bool {
+        match self {
+            Expr::Cond(c) => c.matches(doc),
+            Expr::And(parts) => parts.iter().all(|e| e.eval(doc)),
+            Expr::Or(parts) => parts.iter().any(|e| e.eval(doc)),
+            Expr::Not(inner) => !inner.eval(doc),
+        }
+    }
 }
 
 /// The types that `<`, `<=`, `>` and `>=` order.
@@ -283,7 +633,7 @@ fn is_ordered(value: &Bson) -> bool {
 }
 
 impl Condition {
-    fn matches(&self, doc: &Document) -> bool {
+    fn matches(&self, doc: &RawDocument) -> bool {
         let found = lookup(doc, &self.path);
         match self.op {
             Op::Exists => found.is_some(),
@@ -291,7 +641,13 @@ impl Condition {
             Op::Ne => !found.is_some_and(|v| equal(v, &self.value)),
             Op::Eq => found.is_some_and(|v| equal(v, &self.value)),
             Op::Prefix => match (found, &self.value) {
-                (Some(Bson::String(s)), Bson::String(p)) => s.starts_with(p.as_str()),
+                (Some(RawBsonRef::String(s)), Bson::String(p)) => s.starts_with(p.as_str()),
+                _ => false,
+            },
+            Op::Contains => match found {
+                Some(RawBsonRef::Array(items)) => items
+                    .into_iter()
+                    .any(|item| item.is_ok_and(|item| equal(item, &self.value))),
                 _ => false,
             },
             Op::Lt => ordering(found, &self.value).is_some_and(Ordering::is_lt),
@@ -302,53 +658,74 @@ impl Condition {
     }
 }
 
-/// The value at a dotted path: a part names a field of a document, or a
-/// position (`tags.0`) in an array.
-fn lookup<'a>(doc: &'a Document, path: &str) -> Option<&'a Bson> {
-    let mut parts = path.split('.');
-    let mut current = doc.get(parts.next()?)?;
-    for part in parts {
+/// The value at a path: a name is a field of a document, or a position
+/// (`tags.0`) in an array.
+fn lookup<'a>(doc: &'a RawDocument, path: &[String]) -> Option<RawBsonRef<'a>> {
+    let (first, rest) = path.split_first()?;
+    let mut current = doc.get(first).ok()??;
+    for name in rest {
         current = match current {
-            Bson::Document(inner) => inner.get(part)?,
-            Bson::Array(items) => items.get(part.parse::<usize>().ok()?)?,
+            RawBsonRef::Document(inner) => inner.get(name).ok()??,
+            RawBsonRef::Array(items) => items.get(name.parse::<usize>().ok()?).ok()??,
             _ => return None,
         };
     }
     Some(current)
 }
 
-fn equal(a: &Bson, b: &Bson) -> bool {
-    match (number(a), number(b)) {
-        (Some(x), Some(y)) => compare_numbers(x, y) == Some(Ordering::Equal),
-        (None, None) => a == b,
-        _ => false,
+fn to_bson(value: RawBsonRef<'_>) -> Option<Bson> {
+    Bson::try_from(value).ok()
+}
+
+fn equal(field: RawBsonRef<'_>, value: &Bson) -> bool {
+    if let (Some(x), Some(y)) = (number(field), number_of(value)) {
+        return compare_numbers(x, y) == Some(Ordering::Equal);
+    }
+    match (field, value) {
+        (RawBsonRef::String(x), Bson::String(y)) => x == y,
+        (RawBsonRef::Boolean(x), Bson::Boolean(y)) => x == *y,
+        (RawBsonRef::Null, Bson::Null) => true,
+        (RawBsonRef::DateTime(x), Bson::DateTime(y)) => x == *y,
+        (RawBsonRef::ObjectId(x), Bson::ObjectId(y)) => x == *y,
+        // A number against another kind, or a string against a number.
+        (field, value) if number(field).is_some() || number_of(value).is_some() => false,
+        (field, value) => to_bson(field).is_some_and(|f| f == *value),
     }
 }
 
 /// How the field compares with the value, if the two types can be ordered.
-fn ordering(field: Option<&Bson>, value: &Bson) -> Option<Ordering> {
+fn ordering(field: Option<RawBsonRef<'_>>, value: &Bson) -> Option<Ordering> {
     let field = field?;
-    if let (Some(x), Some(y)) = (number(field), number(value)) {
+    if let (Some(x), Some(y)) = (number(field), number_of(value)) {
         return compare_numbers(x, y);
     }
     match (field, value) {
-        (Bson::String(x), Bson::String(y)) => Some(x.as_bytes().cmp(y.as_bytes())),
-        (Bson::Boolean(x), Bson::Boolean(y)) => Some(x.cmp(y)),
-        (Bson::DateTime(x), Bson::DateTime(y)) => {
+        (RawBsonRef::String(x), Bson::String(y)) => Some(x.as_bytes().cmp(y.as_bytes())),
+        (RawBsonRef::Boolean(x), Bson::Boolean(y)) => Some(x.cmp(y)),
+        (RawBsonRef::DateTime(x), Bson::DateTime(y)) => {
             Some(x.timestamp_millis().cmp(&y.timestamp_millis()))
         }
-        (Bson::ObjectId(x), Bson::ObjectId(y)) => Some(x.bytes().cmp(&y.bytes())),
+        (RawBsonRef::ObjectId(x), Bson::ObjectId(y)) => Some(x.bytes().cmp(&y.bytes())),
         _ => None,
     }
 }
 
-#[derive(Clone, Copy)]
-enum Number {
+#[derive(Debug, Clone, Copy)]
+pub enum Number {
     Int(i64),
     Float(f64),
 }
 
-fn number(value: &Bson) -> Option<Number> {
+fn number(value: RawBsonRef<'_>) -> Option<Number> {
+    match value {
+        RawBsonRef::Int32(n) => Some(Number::Int(i64::from(n))),
+        RawBsonRef::Int64(n) => Some(Number::Int(n)),
+        RawBsonRef::Double(n) => Some(Number::Float(n)),
+        _ => None,
+    }
+}
+
+fn number_of(value: &Bson) -> Option<Number> {
     match value {
         Bson::Int32(n) => Some(Number::Int(i64::from(*n))),
         Bson::Int64(n) => Some(Number::Int(*n)),
@@ -398,10 +775,22 @@ fn int_against_float(int: i64, float: f64) -> Option<Ordering> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bson::doc;
+    use bson::{RawDocumentBuf, doc};
 
     fn q(text: &str) -> Query {
         Query::parse(text).unwrap_or_else(|e| panic!("{text}: {e}"))
+    }
+
+    fn raw(doc: &Document) -> RawDocumentBuf {
+        RawDocumentBuf::try_from(doc).unwrap()
+    }
+
+    fn hits(text: &str, doc: &Document) -> bool {
+        q(text).matches(&raw(doc))
+    }
+
+    fn err(text: &str) -> String {
+        Query::parse(text).unwrap_err().to_string()
     }
 
     #[test]
@@ -410,9 +799,17 @@ mod tests {
         assert_eq!(split_clauses("* limit 5"), ("*", "limit 5"));
         assert_eq!(split_clauses("where a = 1"), ("", "where a = 1"));
         assert_eq!(split_clauses("WHERE a = 1"), ("", "WHERE a = 1"));
+        assert_eq!(split_clauses("u order by a"), ("u", "order by a"));
+        assert_eq!(
+            split_clauses("u fields a, b limit 2"),
+            ("u", "fields a, b limit 2")
+        );
         // A word that stands alone is an id or a prefix, as before.
         assert_eq!(split_clauses("where"), ("where", ""));
         assert_eq!(split_clauses("limit"), ("limit", ""));
+        assert_eq!(split_clauses("fields"), ("fields", ""));
+        assert_eq!(split_clauses("order"), ("order", ""));
+        assert_eq!(split_clauses("order form"), ("order form", ""));
         assert_eq!(split_clauses("user-1"), ("user-1", ""));
         assert_eq!(split_clauses("a nowhere"), ("a nowhere", ""));
         // Quotes keep the words in an id or a prefix.
@@ -433,65 +830,136 @@ mod tests {
 
     #[test]
     fn conditions_are_parsed() {
-        assert!(q("limit 3").limit == Some(3));
+        assert_eq!(q("limit 3").limit, Some(3));
         let query = q(
             r#"where age >= 30 and name = "Al ice" and tags.0 prefix "x" and a.b exists limit 10"#,
         );
-        assert_eq!(query.conditions.len(), 4);
+        let Some(Expr::And(parts)) = &query.expr else {
+            panic!("{query:?}")
+        };
+        assert_eq!(parts.len(), 4);
         assert_eq!(query.limit, Some(10));
-        assert_eq!(query.conditions[1].value, Bson::String("Al ice".into()));
         // The operator may touch the field and the value.
-        assert_eq!(q("where age>=30").conditions[0].op, Op::Ge);
-        assert_eq!(q("where a!=1").conditions[0].op, Op::Ne);
-        assert_eq!(q("where a<-1").conditions[0].value, Bson::Int32(-1));
+        let op = |text: &str| match q(text).expr {
+            Some(Expr::Cond(c)) => (c.op, c.value),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(op("where age>=30").0, Op::Ge);
+        assert_eq!(op("where a!=1").0, Op::Ne);
+        assert_eq!(op("where a<-1").1, Bson::Int32(-1));
         // Values as the CLI reads them in a document.
-        assert_eq!(q("where a = 5").conditions[0].value, Bson::Int32(5));
-        assert_eq!(
-            q("where a = 5000000000").conditions[0].value,
-            Bson::Int64(5_000_000_000)
-        );
-        assert_eq!(q("where a = 1.5").conditions[0].value, Bson::Double(1.5));
-        assert_eq!(q("where a = null").conditions[0].value, Bson::Null);
-        assert_eq!(
-            q(r#"where a = [1, "x y"]"#).conditions[0]
-                .value
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
+        assert_eq!(op("where a = 5").1, Bson::Int32(5));
+        assert_eq!(op("where a = 5000000000").1, Bson::Int64(5_000_000_000));
+        assert_eq!(op("where a = 1.5").1, Bson::Double(1.5));
+        assert_eq!(op("where a = null").1, Bson::Null);
+        assert_eq!(op(r#"where a = [1, "x y"]"#).1.as_array().unwrap().len(), 2);
         assert!(matches!(
-            q(r#"where a = {"$oid": "507f1f77bcf86cd799439011"}"#).conditions[0].value,
+            op(r#"where a = {"$oid": "507f1f77bcf86cd799439011"}"#).1,
             Bson::ObjectId(_)
         ));
         assert_eq!(q("WHERE a EXISTS AND b = 1 LIMIT 2").limit, Some(2));
+        assert_eq!(op(r#"where "a.b".c = 1"#), (Op::Eq, Bson::Int32(1)));
+        let Some(Expr::Cond(c)) = q(r#"where "a.b"."c d".e = 1"#).expr else {
+            panic!()
+        };
+        assert_eq!(c.path, ["a.b", "c d", "e"]);
     }
 
     #[test]
-    fn bad_clauses_say_what_is_wrong() {
-        let err = |text: &str| Query::parse(text).unwrap_err().to_string();
+    fn bad_clauses_say_what_is_wrong_and_where() {
         assert!(err("where").contains("field name"));
         assert!(err("where a").contains("operator"));
         assert!(err("where a ~ 1").contains("unknown operator '~'"));
+        assert!(err("where a ~ 1").contains("at character 9 of 'where a ~ 1'"));
         assert!(err("where a =").contains("value"));
         assert!(err("where a = Alice").contains("in quotes"));
-        assert!(err("where a = 1 or b = 2").contains("found 'or'"));
+        assert!(err("where a = 1 xor b = 2").contains("unexpected 'xor'"));
         assert!(err("where a = 1 and").contains("field name"));
         assert!(err("where a..b = 1").contains("empty part"));
+        assert!(err("where a. = 1").contains("empty part"));
         assert!(err("where a prefix 5").contains("takes a string"));
         assert!(err("where a < null").contains("compare a number"));
         assert!(err("where a < [1]").contains("compare a number"));
         assert!(err("where a = 123456789012345678901234567890").contains("does not fit"));
+        assert!(err("where (a = 1").contains("this '(' is never closed (at character 7"));
+        assert!(err("where a = 1)").contains("this ')' has no '(' before it (at character 12"));
+        assert!(err("where ()").contains("field name"));
+        assert!(err("where not").contains("field name"));
+        assert!(err(r#"where "a = 1"#).contains("invalid quoted name"));
         assert!(err("limit").contains("at least 1"));
         assert!(err("limit 0").contains("at least 1"));
         assert!(err("limit x").contains("at least 1"));
         assert!(err("limit -1").contains("at least 1"));
-        assert!(err("limit 3 extra").contains("at least 1"));
+        assert!(err("limit 3 extra").contains("unexpected 'extra'"));
         assert!(err("where a = 1 limit").contains("at least 1"));
+        assert!(err("limit 3 where a = 1").contains("unexpected 'where'"));
+        assert!(err("order a").contains("expected 'by'"));
+        assert!(err("order by").contains("field name"));
+        assert!(err("fields").contains("field name"));
+        assert!(err("fields a,").contains("field name"));
+        assert!(err("fields a b").contains("unexpected 'b'"));
+        let deep = format!("where {}a = 1{}", "(".repeat(100), ")".repeat(100));
+        assert!(err(&deep).contains("nested too deeply"));
+        let nots = format!("where {}a = 1", "not ".repeat(100));
+        assert!(err(&nots).contains("nested too deeply"));
     }
 
-    fn hits(text: &str, doc: &Document) -> bool {
-        q(text).matches(doc)
+    #[test]
+    fn and_binds_tighter_than_or_and_not_and_parentheses_apply() {
+        let d = |a, b, c| doc! { "a": a, "b": b, "c": c };
+        // a = 1 or (b = 2 and c = 3)
+        let text = "where a = 1 or b = 2 and c = 3";
+        assert!(hits(text, &d(1, 0, 0)));
+        assert!(hits(text, &d(0, 2, 3)));
+        assert!(!hits(text, &d(0, 2, 0)));
+        assert!(!hits(text, &d(0, 0, 3)));
+        // (a = 1 or b = 2) and c = 3
+        let text = "where (a = 1 or b = 2) and c = 3";
+        assert!(!hits(text, &d(1, 0, 0)));
+        assert!(hits(text, &d(1, 0, 3)));
+        assert!(hits(text, &d(0, 2, 3)));
+        // not binds to the next condition or group only.
+        let text = "where not a = 1 and b = 2";
+        assert!(hits(text, &d(0, 2, 0)));
+        assert!(!hits(text, &d(1, 2, 0)));
+        assert!(!hits(text, &d(0, 0, 0)));
+        let text = "where not (a = 1 and b = 2)";
+        assert!(hits(text, &d(1, 0, 0)));
+        assert!(!hits(text, &d(1, 2, 0)));
+        assert!(hits("where not not a = 1", &d(1, 0, 0)));
+        assert!(hits("where NOT a EXISTS OR b = 2", &d(0, 2, 0)));
+        // A missing field: `not a = 1` is true, as `a != 1` is.
+        assert!(hits("where not a = 1", &doc! {}));
+        assert!(!hits("where not a exists", &doc! { "a": 1 }));
+        assert!(hits("where (a=1)or(b=2)", &d(0, 2, 0)));
+        // A field named like a keyword is written in quotes.
+        assert!(hits(
+            r#"where "not" = 1 and "and" = 2"#,
+            &doc! { "not": 1, "and": 2 }
+        ));
+    }
+
+    #[test]
+    fn contains_looks_inside_an_array() {
+        let doc =
+            doc! { "tags": ["a", "b", 5, 6.5], "s": "ab", "o": { "t": ["x"] }, "n": [[1, 2]] };
+        assert!(hits(r#"where tags contains "a""#, &doc));
+        assert!(hits(r#"where tags contains "b""#, &doc));
+        assert!(!hits(r#"where tags contains "c""#, &doc));
+        // Numbers by value, whatever their type.
+        assert!(hits("where tags contains 5", &doc));
+        assert!(hits("where tags contains 5.0", &doc));
+        assert!(hits("where tags contains 6.5", &doc));
+        assert!(!hits("where tags contains 6", &doc));
+        assert!(!hits(r#"where tags contains "5""#, &doc));
+        // Only an array is looked into.
+        assert!(!hits(r#"where s contains "ab""#, &doc));
+        assert!(!hits(r#"where nope contains "a""#, &doc));
+        assert!(hits(r#"where o.t contains "x""#, &doc));
+        // Items that are arrays are whole values.
+        assert!(hits("where n contains [1, 2]", &doc));
+        assert!(!hits("where n contains 1", &doc));
+        assert!(hits(r#"where not tags contains "c""#, &doc));
     }
 
     #[test]
@@ -517,7 +985,6 @@ mod tests {
         assert!(hits("where big > 9007199254740992.0", &doc));
         assert!(!hits("where big = 9007199254740992.0", &doc));
         assert!(hits("where big = 9007199254740993", &doc));
-        // Far outside the range of an i64.
         assert!(hits("where big < 1e30 and big > -1e30", &doc));
     }
 
@@ -542,12 +1009,10 @@ mod tests {
         assert!(!hits("where z >= 0", &doc));
         assert!(!hits("where arr > 0", &doc));
         assert!(!hits("where o <= 1", &doc));
-        // Equality across types is false, so inequality is true.
         assert!(!hits("where s = 10", &doc));
         assert!(hits("where s != 10", &doc));
         assert!(!hits("where n = \"10\"", &doc));
         assert!(!hits("where b = 1", &doc));
-        // Missing fields match no order and no equality, and are not equal.
         assert!(!hits("where nope > 1", &doc));
         assert!(!hits("where nope = null", &doc));
         assert!(hits("where nope != 1", &doc));
@@ -564,7 +1029,6 @@ mod tests {
             r#"where s > "apple" and s < "cherry" and s >= "banana" and s <= "banana""#,
             &doc
         ));
-        // Byte order, as ids are ordered: upper case before lower case.
         assert!(hits(r#"where s > "Zebra""#, &doc));
         assert!(hits("where t > false and t >= true and t = true", &doc));
         assert!(hits(
@@ -583,7 +1047,6 @@ mod tests {
             r#"where id < {"$oid": "507f1f77bcf86cd799439012"}"#,
             &doc
         ));
-        // The date is not the number of its milliseconds.
         assert!(!hits("where when = 1000000", &doc));
     }
 
@@ -595,6 +1058,8 @@ mod tests {
             "tags": ["a", "b"],
             "items": [ { "sku": "x1" } ],
             "n": 3,
+            "a.b": { "c": 1 },
+            "two words": 7,
         };
         assert!(hits(r#"where name prefix "Al""#, &doc));
         assert!(hits(r#"where name prefix """#, &doc));
@@ -609,17 +1074,313 @@ mod tests {
         assert!(!hits("where address.zip exists", &doc));
         assert!(!hits("where name.first exists", &doc));
         assert!(hits(r#"where tags.1 = "b""#, &doc));
-        assert!(!hits(r#"where tags.2 exists"#, &doc));
-        assert!(!hits(r#"where tags.x exists"#, &doc));
+        assert!(!hits("where tags.2 exists", &doc));
+        assert!(!hits("where tags.x exists", &doc));
         assert!(hits(r#"where items.0.sku prefix "x""#, &doc));
-        // An array is not searched: `tags = "a"` does not look inside it.
         assert!(!hits(r#"where tags = "a""#, &doc));
         assert!(hits(r#"where tags = ["a", "b"]"#, &doc));
         assert!(hits(r#"where address.geo = {"lat": 40}"#, &doc));
-        // Structural equality: the number types inside must agree.
         assert!(!hits(r#"where address.geo = {"lat": 40.0}"#, &doc));
-        assert!(hits(r#"where address.geo.lat = 40.0"#, &doc));
+        assert!(hits("where address.geo.lat = 40.0", &doc));
         assert!(hits("where n = 3 and n != 4 and n >= 3", &doc));
         assert!(!hits("where n = 3 and n != 3", &doc));
+        // Names with a dot or a space are written in quotes.
+        assert!(hits(r#"where "a.b".c = 1"#, &doc));
+        assert!(!hits("where a.b.c = 1", &doc));
+        assert!(hits(r#"where "two words" = 7"#, &doc));
+        assert!(hits(r#"where "address"."geo".lat = 40"#, &doc));
+    }
+
+    #[test]
+    fn order_by_puts_kinds_in_a_fixed_order_and_missing_last() {
+        let docs = [
+            doc! { "_id": "missing" },
+            doc! { "_id": "str-b", "k": "b" },
+            doc! { "_id": "int", "k": 2 },
+            doc! { "_id": "float", "k": 1.5 },
+            doc! { "_id": "nan", "k": f64::NAN },
+            doc! { "_id": "null", "k": Bson::Null },
+            doc! { "_id": "str-a", "k": "a" },
+            doc! { "_id": "doc", "k": { "x": 1 } },
+            doc! { "_id": "arr", "k": [1] },
+            doc! { "_id": "bool", "k": true },
+            doc! { "_id": "date", "k": bson::DateTime::from_millis(5) },
+            doc! { "_id": "big", "k": 9_007_199_254_740_993i64 },
+            doc! { "_id": "same-int", "k": 2i64 },
+        ];
+        let order = |text: &str| {
+            let query = q(text);
+            let mut rows: Vec<(SortKey, &str)> = docs
+                .iter()
+                .map(|d| (query.sort_key(&raw(d)), d.get_str("_id").unwrap()))
+                .collect();
+            rows.sort_by(|a, b| query.compare_keys(&a.0, &b.0));
+            rows.into_iter().map(|(_, id)| id).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order("order by k"),
+            [
+                "null", "nan", "float", "int", "same-int", "big", "str-a", "str-b", "doc", "arr",
+                "bool", "date", "missing"
+            ]
+        );
+        // Descending reverses what is there, ties keep their order, and a
+        // missing field is still last.
+        assert_eq!(
+            order("order by k desc"),
+            [
+                "date", "bool", "arr", "doc", "str-b", "str-a", "big", "int", "same-int", "float",
+                "nan", "null", "missing"
+            ]
+        );
+        assert_eq!(order("order by k asc")[0], "null");
+    }
+
+    #[test]
+    fn fields_keep_the_id_and_name_each_value_as_written() {
+        let doc = doc! { "_id": "u1", "name": "A", "address": { "city": "Baku", "zip": 1 }, "tags": ["x", "y"], "a.b": 3 };
+        let render = |text: &str| q(text).render(&raw(&doc)).unwrap();
+        assert_eq!(
+            render("fields name, address.city, tags.1, nope"),
+            doc! { "_id": "u1", "name": "A", "address.city": "Baku", "tags.1": "y" }
+        );
+        assert_eq!(render(r#"fields "a.b""#), doc! { "_id": "u1", "a.b": 3 });
+        assert_eq!(
+            render("fields address"),
+            doc! { "_id": "u1", "address": { "city": "Baku", "zip": 1 } }
+        );
+        assert_eq!(render("where name = \"A\""), doc);
+    }
+
+    // ---- The decoded evaluation the raw one must agree with.
+
+    fn lookup_b<'a>(doc: &'a Document, path: &[String]) -> Option<&'a Bson> {
+        let (first, rest) = path.split_first()?;
+        let mut current = doc.get(first)?;
+        for name in rest {
+            current = match current {
+                Bson::Document(inner) => inner.get(name)?,
+                Bson::Array(items) => items.get(name.parse::<usize>().ok()?)?,
+                _ => return None,
+            };
+        }
+        Some(current)
+    }
+
+    fn equal_b(a: &Bson, b: &Bson) -> bool {
+        match (number_of(a), number_of(b)) {
+            (Some(x), Some(y)) => compare_numbers(x, y) == Some(Ordering::Equal),
+            (None, None) => a == b,
+            _ => false,
+        }
+    }
+
+    fn ordering_b(field: Option<&Bson>, value: &Bson) -> Option<Ordering> {
+        let field = field?;
+        if let (Some(x), Some(y)) = (number_of(field), number_of(value)) {
+            return compare_numbers(x, y);
+        }
+        match (field, value) {
+            (Bson::String(x), Bson::String(y)) => Some(x.as_bytes().cmp(y.as_bytes())),
+            (Bson::Boolean(x), Bson::Boolean(y)) => Some(x.cmp(y)),
+            (Bson::DateTime(x), Bson::DateTime(y)) => {
+                Some(x.timestamp_millis().cmp(&y.timestamp_millis()))
+            }
+            (Bson::ObjectId(x), Bson::ObjectId(y)) => Some(x.bytes().cmp(&y.bytes())),
+            _ => None,
+        }
+    }
+
+    fn eval_b(expr: &Expr, doc: &Document) -> bool {
+        match expr {
+            Expr::And(parts) => parts.iter().all(|e| eval_b(e, doc)),
+            Expr::Or(parts) => parts.iter().any(|e| eval_b(e, doc)),
+            Expr::Not(inner) => !eval_b(inner, doc),
+            Expr::Cond(c) => {
+                let found = lookup_b(doc, &c.path);
+                match c.op {
+                    Op::Exists => found.is_some(),
+                    Op::Ne => !found.is_some_and(|v| equal_b(v, &c.value)),
+                    Op::Eq => found.is_some_and(|v| equal_b(v, &c.value)),
+                    Op::Prefix => match (found, &c.value) {
+                        (Some(Bson::String(s)), Bson::String(p)) => s.starts_with(p.as_str()),
+                        _ => false,
+                    },
+                    Op::Contains => match found {
+                        Some(Bson::Array(items)) => items.iter().any(|i| equal_b(i, &c.value)),
+                        _ => false,
+                    },
+                    Op::Lt => ordering_b(found, &c.value).is_some_and(Ordering::is_lt),
+                    Op::Le => ordering_b(found, &c.value).is_some_and(Ordering::is_le),
+                    Op::Gt => ordering_b(found, &c.value).is_some_and(Ordering::is_gt),
+                    Op::Ge => ordering_b(found, &c.value).is_some_and(Ordering::is_ge),
+                }
+            }
+        }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// Values as JSON text, and as the document stores them.
+    fn pool() -> Vec<(&'static str, Bson)> {
+        vec![
+            ("-1", Bson::Int32(-1)),
+            ("0", Bson::Int32(0)),
+            ("5", Bson::Int32(5)),
+            ("5.0", Bson::Double(5.0)),
+            ("2.5", Bson::Double(2.5)),
+            ("5000000000", Bson::Int64(5_000_000_000)),
+            ("9007199254740993", Bson::Int64(9_007_199_254_740_993)),
+            ("9007199254740992.0", Bson::Double(9_007_199_254_740_992.0)),
+            ("1e30", Bson::Double(1e30)),
+            ("\"\"", Bson::String(String::new())),
+            ("\"a\"", Bson::String("a".into())),
+            ("\"B\"", Bson::String("B".into())),
+            ("\"apple\"", Bson::String("apple".into())),
+            ("true", Bson::Boolean(true)),
+            ("false", Bson::Boolean(false)),
+            ("null", Bson::Null),
+            (
+                "{\"$date\": {\"$numberLong\": \"1000\"}}",
+                Bson::DateTime(bson::DateTime::from_millis(1000)),
+            ),
+            (
+                "{\"$oid\": \"507f1f77bcf86cd799439011\"}",
+                Bson::ObjectId(bson::oid::ObjectId::parse_str("507f1f77bcf86cd799439011").unwrap()),
+            ),
+            (
+                "[1, \"a\"]",
+                Bson::Array(vec![Bson::Int32(1), Bson::String("a".into())]),
+            ),
+            ("{\"x\": 1}", Bson::Document(doc! { "x": 1 })),
+        ]
+    }
+
+    #[test]
+    fn raw_evaluation_agrees_with_decoded_evaluation() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut values: Vec<Bson> = pool().into_iter().map(|(_, v)| v).collect();
+        values.push(Bson::Double(f64::NAN));
+        values.push(Bson::Double(f64::INFINITY));
+        values.push(Bson::Double(-0.0));
+        values.push(Bson::Int32(i32::MIN));
+        values.push(Bson::Int64(i64::MAX));
+        values.push(Bson::Int64(i64::MIN));
+        values.push(Bson::Timestamp(bson::Timestamp {
+            time: 1,
+            increment: 2,
+        }));
+        values.push(Bson::Binary(bson::Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes: vec![1, 2],
+        }));
+
+        let docs: Vec<Document> = (0..400)
+            .map(|_| {
+                let mut d = Document::new();
+                for key in ["a", "b", "c"] {
+                    if rng.below(4) != 0 {
+                        d.insert(key, values[rng.below(values.len())].clone());
+                    }
+                }
+                match rng.below(3) {
+                    0 => {}
+                    1 => {
+                        d.insert("d", values[rng.below(values.len())].clone());
+                    }
+                    _ => {
+                        let mut inner = Document::new();
+                        for key in ["a", "b"] {
+                            if rng.below(3) != 0 {
+                                inner.insert(key, values[rng.below(values.len())].clone());
+                            }
+                        }
+                        d.insert("d", inner);
+                    }
+                }
+                let items: Vec<Bson> = (0..rng.below(4))
+                    .map(|_| values[rng.below(values.len())].clone())
+                    .collect();
+                d.insert("arr", items);
+                d
+            })
+            .collect();
+        let raws: Vec<RawDocumentBuf> = docs.iter().map(raw).collect();
+
+        let paths = [
+            "a", "b", "c", "d", "d.a", "d.b", "arr", "arr.0", "arr.1", "e", "a.x",
+        ];
+        let ordered: Vec<_> = pool().into_iter().filter(|(_, v)| is_ordered(v)).collect();
+        let condition = |rng: &mut Rng| -> String {
+            let path = paths[rng.below(paths.len())];
+            match rng.below(9) {
+                0 => format!("{path} exists"),
+                1 => format!(
+                    "{path} prefix {}",
+                    ["\"\"", "\"a\"", "\"app\"", "\"B\""][rng.below(4)]
+                ),
+                2 => format!("{path} contains {}", pool()[rng.below(pool().len())].0),
+                3 => format!("{path} = {}", pool()[rng.below(pool().len())].0),
+                4 => format!("{path} != {}", pool()[rng.below(pool().len())].0),
+                n => {
+                    let op = ["<", "<=", ">", ">="][n - 5];
+                    format!("{path} {op} {}", ordered[rng.below(ordered.len())].0)
+                }
+            }
+        };
+        fn expr(rng: &mut Rng, depth: usize, cond: &dyn Fn(&mut Rng) -> String) -> String {
+            if depth == 0 || rng.below(3) == 0 {
+                return cond(rng);
+            }
+            match rng.below(4) {
+                0 => format!(
+                    "({} and {})",
+                    expr(rng, depth - 1, cond),
+                    expr(rng, depth - 1, cond)
+                ),
+                1 => format!(
+                    "({} or {})",
+                    expr(rng, depth - 1, cond),
+                    expr(rng, depth - 1, cond)
+                ),
+                2 => format!("not {}", expr(rng, depth - 1, cond)),
+                _ => format!(
+                    "{} and {}",
+                    expr(rng, depth - 1, cond),
+                    expr(rng, depth - 1, cond)
+                ),
+            }
+        }
+
+        let mut matched = 0usize;
+        let mut total = 0usize;
+        for _ in 0..600 {
+            let text = format!("where {}", expr(&mut rng, 3, &condition));
+            let query = q(&text);
+            let tree = query.expr.as_ref().unwrap();
+            for (doc, raw) in docs.iter().zip(&raws) {
+                let decoded = eval_b(tree, doc);
+                assert_eq!(query.matches(raw), decoded, "{text} on {doc}");
+                total += 1;
+                matched += usize::from(decoded);
+            }
+        }
+        // The queries are neither all true nor all false.
+        assert!(
+            matched > total / 50 && matched < total * 49 / 50,
+            "{matched} of {total}"
+        );
     }
 }

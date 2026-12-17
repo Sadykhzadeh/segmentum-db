@@ -120,7 +120,7 @@ fn the_first_fifty_are_shown_unless_there_is_a_star_or_a_limit() {
     let out = run(&db, "select where age >= 1");
     assert_eq!(ids(&out).len(), 50);
     assert!(
-        out.contains("Showing 50 of 59 matching documents. Use 'select * where ...' to show all."),
+        out.contains("Showing 50 of 59 matching documents. Use 'select * ...' with the same clauses to show all."),
         "{out}"
     );
     assert_eq!(ids(&run(&db, "select * where age >= 1")).len(), 59);
@@ -164,7 +164,7 @@ fn scan_filters_inside_its_prefix() {
     assert_eq!(ids(&run(&db, "scan u limit 3")), ["u01", "u02", "u03"]);
     let out = run(&db, "scan u where age > 0");
     assert!(
-        out.contains("Showing 50 of 57 matching documents with prefix 'u'. Use 'scan u * where ...' to show all."),
+        out.contains("Showing 50 of 57 matching documents with prefix 'u'. Use 'scan u * ...' with the same clauses to show all."),
         "{out}"
     );
     assert_eq!(ids(&run(&db, "scan u * where age > 0")).len(), 57);
@@ -244,7 +244,7 @@ fn bad_clauses_are_errors_that_say_why_and_change_nothing() {
         ("select where age ~ 1", "unknown operator '~'"),
         ("select where age >", "value"),
         ("select where name = Alice", "in quotes"),
-        ("select where age = 1 or age = 2", "found 'or'"),
+        ("select where age = 1 xor age = 2", "unexpected 'xor'"),
         ("select where age = 1 and", "field name"),
         ("select where age > null", "compare a number"),
         ("select where age prefix 1", "takes a string"),
@@ -253,8 +253,8 @@ fn bad_clauses_are_errors_that_say_why_and_change_nothing() {
         ("select where age = 1 limit x", "at least 1"),
         ("scan u where age", "operator"),
         ("count where age ~ 1", "unknown operator"),
-        ("select u01 where age = 1", "do not go with an id"),
-        ("select u01 limit 1", "do not go with an id"),
+        ("select u01 where age = 1", "only fields goes with an id"),
+        ("select u01 limit 1", "only fields goes with an id"),
         ("scan where age = 1", "scan <prefix>"),
     ] {
         let e = error(&db, line);
@@ -298,4 +298,120 @@ fn a_damaged_record_that_is_read_is_an_error_not_a_skipped_row() {
 fn a_lone_where_selects_the_document_of_that_id() {
     let (db, _dir) = people();
     assert!(error(&db, "select where").contains("not found"));
+}
+
+#[test]
+fn or_not_and_parentheses_use_the_usual_precedence() {
+    let (db, _dir) = people();
+    // and binds tighter than or.
+    let out = run(
+        &db,
+        "select where age = 1 or age = 2 and age = 3 or age = 4",
+    );
+    assert_eq!(ids(&out), ["u01", "u04"]);
+    let out = run(&db, "select where (age = 1 or age = 2) and age < 2");
+    assert_eq!(ids(&out), ["u01"]);
+    let out = run(&db, "select where not age >= 3 and age exists");
+    // A string and a null are not >= 3, so `not` takes them.
+    assert_eq!(ids(&out), ["u01", "u02", "u07", "u08"]);
+    let out = run(&db, "select where not (age >= 3 or age = 1) and age exists");
+    assert_eq!(ids(&out), ["u02", "u07", "u08"]);
+    assert_eq!(
+        run(&db, "count where age = 40 or _id prefix \"w/\""),
+        "3 matching documents"
+    );
+    // The position of the problem is in the message.
+    let e = error(&db, "select where (age = 1 or age = 2");
+    assert!(
+        e.contains("this '(' is never closed (at character 7 of"),
+        "{e}"
+    );
+    let e = error(&db, "select where age = 1 or");
+    assert!(e.contains("expected a field name"), "{e}");
+    let e = error(&db, "select where age = 1) or age = 2");
+    assert!(
+        e.contains("this ')' has no '(' before it (at character 14 of"),
+        "{e}"
+    );
+}
+
+#[test]
+fn contains_looks_for_an_item_of_an_array() {
+    let (db, _dir) = people();
+    db.put(doc! { "_id": "t1", "tags": ["red", 5, 2.5] })
+        .unwrap();
+    db.put(doc! { "_id": "t2", "tags": ["blue", 5.0] }).unwrap();
+    db.put(doc! { "_id": "t3", "tags": "red" }).unwrap();
+    assert_eq!(
+        ids(&run(&db, r#"select where tags contains "red""#)),
+        ["t1"]
+    );
+    assert_eq!(ids(&run(&db, "select where tags contains 5")), ["t1", "t2"]);
+    assert_eq!(ids(&run(&db, "select where tags contains 2.5")), ["t1"]);
+    assert_eq!(
+        ids(&run(
+            &db,
+            r#"select where tags contains "a" or tags.0 = "blue""#
+        )),
+        ["t2", "u10"]
+    );
+    assert_eq!(
+        run(
+            &db,
+            r#"count where not tags contains "red" and tags exists"#
+        ),
+        "3 matching documents"
+    );
+}
+
+#[test]
+fn order_by_sorts_the_matches_and_limit_cuts_after_it() {
+    let (db, _dir) = people();
+    let out = run(&db, "select where age >= 56 order by age desc");
+    assert_eq!(ids(&out), ["u60", "u59", "u58", "u57", "u56"]);
+    let out = run(&db, "select where age >= 56 order by age desc limit 2");
+    assert_eq!(ids(&out), ["u60", "u59"]);
+    assert!(out.contains("Showing 2 of 5 matching documents."), "{out}");
+    // Ascending is the default; ties keep their key order; missing last.
+    let out = run(
+        &db,
+        r#"select where _id prefix "u0" order by address.city limit 4"#,
+    );
+    assert_eq!(ids(&out), ["u02", "u04", "u06", "u08"]);
+    let out = run(&db, "scan u0 order by age limit 9");
+    // u07 is a string, u08 null and u09 has no age: after the numbers, in that kind order.
+    assert_eq!(
+        ids(&out),
+        [
+            "u08", "u01", "u02", "u03", "u04", "u05", "u06", "u07", "u09"
+        ]
+    );
+    assert!(error(&db, "count order by age").contains("count"));
+}
+
+#[test]
+fn fields_choose_what_the_table_and_the_json_show() {
+    let (db, _dir) = people();
+    let out = run(&db, "select where age = 2 fields name, address.city");
+    assert!(
+        out.contains(r#"name: "Person 2", address.city: "Baku""#),
+        "{out}"
+    );
+    assert!(!out.contains("age"), "{out}");
+    let json = run(&db, "select u02 fields age, address.city, nope");
+    assert_eq!(json, r#"{"_id":"u02","age":2,"address.city":"Baku"}"#);
+    assert_eq!(
+        run(&db, r#"select "u02" fields name"#),
+        r#"{"_id":"u02","name":"Person 2"}"#
+    );
+    assert!(error(&db, "select u02 where age = 2").contains("only fields goes with an id"));
+    assert!(error(&db, "select nope fields age").contains("not found"));
+    // A quoted segment names a field with a dot or a space.
+    db.put(doc! { "_id": "q", "a.b": { "c d": 1 }, "plain": 2 })
+        .unwrap();
+    assert_eq!(ids(&run(&db, r#"select where "a.b"."c d" = 1"#)), ["q"]);
+    assert_eq!(
+        run(&db, r#"select q fields "a.b"."c d", plain"#),
+        r#"{"_id":"q","a.b.c d":1,"plain":2}"#
+    );
 }

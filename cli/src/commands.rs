@@ -6,7 +6,7 @@ use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use tabled::{Table, Tabled, settings::Style};
 
-use crate::filter::{Query, split_clauses};
+use crate::filter::{Query, SortKey, split_clauses};
 
 /// Why a command line was not carried out. New kinds of failure may be added
 /// in a minor release.
@@ -680,16 +680,25 @@ fn handle_select(db: &Database, args: &str) -> Result<String, CommandError> {
     // With a `where` or a `limit`, the listing of the matching documents.
     let (head, clauses) = split_clauses(args);
     if !clauses.is_empty() {
+        let query = Query::parse(clauses)?;
         let show_all = match head {
             "" => false,
             "*" => true,
+            // One document, with `fields` to pick what is shown of it.
+            id if !query.restricts() => {
+                let id = unquote_id(id)?;
+                let doc = db
+                    .find_raw(&id)?
+                    .ok_or_else(|| DbError::NotFound(id.to_string()))?;
+                return Ok(relaxed_json(bson::Bson::Document(query.render(&doc)?)).to_string());
+            }
             _ => {
                 return Err(CommandError::Usage(
-                    "select [*] [where <field> <op> <value> [and ...]] [limit N]; they do not go with an id (quote an id that contains the words)",
+                    "select [*] [where <conditions>] [order by <field> [desc]] [fields <fields>] [limit N]; only fields goes with an id (quote an id that contains the words)",
                 ));
             }
         };
-        return list_matching(db, None, show_all, &Query::parse(clauses)?);
+        return list_matching(db, None, show_all, &query);
     }
 
     // Case 1: select <id> - show one document as relaxed extended JSON, which
@@ -825,11 +834,13 @@ fn handle_count(db: &Database, args: &str) -> Result<String, CommandError> {
     ))
 }
 
-/// The listing of `select` and `scan` when the line has a `where` or a
-/// `limit`: the table of the documents that match, the first 50 unless the
-/// line has a `*` or a limit. Every document in the range is read and decoded
-/// to be tested, since there is no index on fields; a limit stops the walk
-/// when it is reached.
+/// The listing of `select` and `scan` when the line has clauses: the table of
+/// the documents that match, the first 50 unless the line has a `*` or a
+/// limit. The conditions are tested on the stored bytes, and only the
+/// documents that are shown are decoded. Every document in the range is
+/// read, since there is no index on fields; without an `order by` a limit
+/// ends the walk when it is reached, with one every match is kept (the bytes
+/// of each) to be ordered.
 fn list_matching(
     db: &Database,
     prefix: Option<&str>,
@@ -838,24 +849,38 @@ fn list_matching(
 ) -> Result<String, CommandError> {
     const DEFAULT_LIMIT: usize = 50;
 
+    let ordered = query.is_ordered();
     let cap = query
         .limit
         .unwrap_or(if show_all { usize::MAX } else { DEFAULT_LIMIT });
-    let mut shown = Vec::new();
+    let mut rows: Vec<(SortKey, bson::RawDocumentBuf)> = Vec::new();
     let mut total = 0usize;
-    for item in db.scan_prefix(prefix.unwrap_or("")) {
+    for item in db.scan_prefix(prefix.unwrap_or("")).raw() {
         let (_, doc) = item?;
         if !query.matches(&doc) {
             continue;
         }
         total += 1;
-        if shown.len() < cap {
-            shown.push(doc);
-        }
-        if query.limit == Some(total) {
-            break;
+        if ordered {
+            rows.push((query.sort_key(&doc), doc));
+        } else {
+            if rows.len() < cap {
+                rows.push((SortKey::Missing, doc));
+            }
+            if query.limit == Some(total) {
+                break;
+            }
         }
     }
+    if ordered {
+        // Stable: documents with equal keys stay in key order.
+        rows.sort_by(|a, b| query.compare_keys(&a.0, &b.0));
+        rows.truncate(cap);
+    }
+    let shown = rows
+        .iter()
+        .map(|(_, doc)| query.render(doc))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let matching = if query.is_filtering() {
         "matching "
@@ -869,7 +894,7 @@ fn list_matching(
         return Ok(format!("No {matching}documents{with_prefix}."));
     }
     let mut output = format!("{}\n\n", render_table(&shown));
-    if query.limit == Some(total) {
+    if !ordered && query.limit == Some(total) {
         output.push_str(&format!(
             "Documents: {total} (limit {total} reached; there may be more)"
         ));
@@ -883,12 +908,17 @@ fn list_matching(
                     } else {
                         p.to_string()
                     };
-                format!("scan {typed} * where ...")
+                format!("scan {typed} * ...")
             }
-            None => "select * where ...".to_string(),
+            None => "select * ...".to_string(),
+        };
+        let hint = if query.limit.is_some() {
+            String::new()
+        } else {
+            format!(" Use '{again}' with the same clauses to show all.")
         };
         output.push_str(&format!(
-            "Showing {} of {total} {matching}documents{with_prefix}. Use '{again}' to show all.\n",
+            "Showing {} of {total} {matching}documents{with_prefix}.{hint}\n",
             shown.len()
         ));
     } else {
@@ -900,13 +930,18 @@ fn list_matching(
 /// `count [<prefix>] where ...` and `count ... limit N`: how many documents
 /// match, reading every document of the range (or until the limit).
 fn count_matching(db: &Database, prefix: &str, query: &Query) -> Result<String, CommandError> {
+    if query.shapes_output() {
+        return Err(CommandError::Usage(
+            "count [<prefix>] [where <conditions>] [limit N] (order by and fields are for select and scan)",
+        ));
+    }
     let prefix = if prefix.is_empty() {
         None
     } else {
         Some(unquote_id(prefix)?)
     };
     let mut count = 0usize;
-    for item in db.scan_prefix(prefix.as_deref().unwrap_or("")) {
+    for item in db.scan_prefix(prefix.as_deref().unwrap_or("")).raw() {
         let (_, doc) = item?;
         if query.matches(&doc) {
             count += 1;
@@ -1228,41 +1263,51 @@ fn handle_help() -> Result<String, CommandError> {
                                            enough comes back as an Int32;
                                            export keeps every type)
                          select *        - show all documents without limit
-                         select [*] where <conditions> [limit N] - only the documents
-                                           that match (see "where" below)
+                         select [*] [clauses]  - only the documents that match, ordered, cut
+                                           (see the clauses below)
 
   scan <prefix> [*]      Show the documents whose id starts with <prefix>, in key order
                          scan ws/alpha/   - the first 50 of them
                          scan ws/alpha/ * - all of them
                          A prefix with spaces at an end is quoted: scan "user " *
-                         scan <prefix> [*] where <conditions> [limit N] - only those that match
+                         scan <prefix> [*] [clauses] - only those that match, as below
 
   count [<prefix>]       Count the documents whose id starts with <prefix>,
                          or all of them
                          Example: count ws/alpha/
                          count [<prefix>] where <conditions> [limit N] - only those that match
 
-  where <field> <op> <value> [and ...]   (after select, scan or count), limit N
-                         <field> is a name or a dotted path: address.city, tags.0
-                         <op> is one of  =  !=  <  <=  >  >=  exists  prefix
-                         <value> is JSON, as in a document: "Alice", 30, 1.5, true,
-                         null, {"$oid": "..."}; exists takes no value, prefix takes a string
-                         Numbers compare by value whatever their type (Int32, Int64,
-                         Double); strings by their bytes; booleans, dates and ObjectIds
-                         among themselves. < <= > >= match only a field of the same kind
-                         as the value; = matches the same kind and value (an array or a
-                         document must be equal as a whole, number types included);
-                         != is the opposite of =, so it also matches a missing field.
-                         A field is not searched inside an array. limit N stops after N
-                         matches (it also replaces the default of 50 rows shown)
-                         Examples: select where age >= 30 and address.city = "Baku"
-                                   scan user- where name prefix "A" limit 10
-                                   count where email exists
-                         Cost: there is no index on fields. Every document in the range
-                         (all of them for select and count, the prefix for scan) is read
-                         and checked, so it takes time in proportion to the size of the
-                         range, and a limit ends the walk early. Write an id or a prefix
-                         that contains the words where or limit in quotes
+  Clauses of select, scan and count, in this order:
+    where <conditions>     order by <field> [asc|desc]     fields <f>, <f>     limit N
+  A condition is <field> <op> <value>, joined by and, or, not and parentheses
+  (and binds tighter than or; not applies to the next condition or group):
+    <field> is a name or a dotted path: address.city, tags.0 (a position in an
+      array); a name with a dot, a space or a quote is written in quotes: "a.b".c
+    <op> is one of  =  !=  <  <=  >  >=  exists  prefix  contains
+    <value> is JSON, as in a document: "Alice", 30, 1.5, true, null, {"$oid": "..."};
+      exists takes no value, prefix takes a string, contains a value to find
+      among the items of an array field (numbers by value)
+  Numbers compare by value whatever their type (Int32, Int64, Double); strings by
+  their bytes; booleans, dates and ObjectIds among themselves. < <= > >= match only
+  a field of the same kind as the value; = matches the same kind and value (an array
+  or a document must be equal as a whole, number types included); != is the opposite
+  of =, so it also matches a missing field. A field is not searched inside an array
+  except by contains.
+  order by sorts the matches (stably, so ties stay in key order): null, numbers,
+  strings, documents, arrays, ObjectIds, booleans, dates, in that order; a missing
+  field goes last, also with desc. It holds every match in memory.
+  fields shows only _id and the fields listed, each under the name you wrote
+  (select <id> fields a, b.c shows one document so). limit N stops after N matches,
+  or, with order by, keeps the first N after the ordering; it replaces the default
+  of 50 rows shown.
+  Examples: select where age >= 30 and (address.city = "Baku" or vip exists)
+            scan user- where name prefix "A" order by age desc fields name, age limit 10
+            count where tags contains "red"
+  Cost: there is no index on fields. Every document in the range (all of them for
+  select and count, the prefix for scan) is read and its bytes checked, and only the
+  documents that are shown are decoded, so the time grows with the size of the range
+  and a limit without order by ends the walk early. Write an id or a prefix that
+  contains the words where, limit, fields or order by in quotes
 
   info                   Show database statistics and fragmentation
                          Displays live documents, file size, and compaction recommendations
