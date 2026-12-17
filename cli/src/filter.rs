@@ -6,9 +6,11 @@
 //! without decoding the document.
 
 use std::cmp::Ordering;
+use std::ops::Bound;
 
 use bson::raw::{RawBsonRef, RawDocument};
 use bson::{Bson, Document};
+use segmentum::IndexInfo;
 
 use crate::commands::{CommandError, one_line, out_of_range_integer};
 
@@ -557,6 +559,158 @@ pub fn same_value(path: &[String], a: &RawDocument, b: &RawDocument) -> bool {
     match (lookup(a, path).and_then(to_bson), lookup(b, path)) {
         (Some(value), Some(other)) => equal(other, &value),
         _ => false,
+    }
+}
+
+/// An index that can give a superset of the documents a `where` matches: the
+/// documents whose indexed value is within `bounds`.
+#[derive(Debug, Clone)]
+pub struct IndexChoice {
+    pub name: String,
+    pub field: String,
+    pub bounds: (Bound<Bson>, Bound<Bson>),
+    /// `=` or the range, as it is shown by `explain`.
+    pub what: String,
+}
+
+/// The kinds the index and the conditions order alike, each with the lowest and
+/// highest key of the kind (an end that is not a key of the kind is excluded).
+fn kind_range(value: &Bson) -> Option<(Bound<Bson>, Bound<Bson>)> {
+    use bson::oid::ObjectId;
+    Some(match value {
+        Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) => (
+            Bound::Included(Bson::Double(f64::NEG_INFINITY)),
+            Bound::Included(Bson::Double(f64::INFINITY)),
+        ),
+        Bson::String(_) => (
+            Bound::Included(Bson::String(String::new())),
+            Bound::Excluded(Bson::Document(Document::new())),
+        ),
+        Bson::Boolean(_) => (
+            Bound::Included(Bson::Boolean(false)),
+            Bound::Included(Bson::Boolean(true)),
+        ),
+        Bson::DateTime(_) => (
+            Bound::Included(Bson::DateTime(bson::DateTime::from_millis(i64::MIN))),
+            Bound::Excluded(Bson::Timestamp(bson::Timestamp {
+                time: 0,
+                increment: 0,
+            })),
+        ),
+        Bson::ObjectId(_) => (
+            Bound::Included(Bson::ObjectId(ObjectId::from_bytes([0; 12]))),
+            Bound::Included(Bson::ObjectId(ObjectId::from_bytes([255; 12]))),
+        ),
+        _ => return None,
+    })
+}
+
+fn same_kind(a: &Bson, b: &Bson) -> bool {
+    std::mem::discriminant(a) == std::mem::discriminant(b)
+        || (number_of(a).is_some() && number_of(b).is_some())
+}
+
+impl Query {
+    /// The indexes that can narrow the `where`, with the range of each.
+    ///
+    /// Only the tests that are `and`ed at the top level are looked at (`a = 1
+    /// and (b = 2 or c = 3)` can use an index on `a`), and the whole `where`
+    /// is tested again on every document the index returns, so a range only
+    /// has to hold every document that matches: it may hold others. A field is
+    /// matched with an index only if both read it alike: a path of document
+    /// fields (not a position in an array, which the index does not follow,
+    /// and no name with a dot), compared with a number, string, boolean, date,
+    /// ObjectId or, for `=`, null. For an order test the range is kept to the
+    /// value's own kind, since the index orders every kind and the test
+    /// matches only the same one.
+    pub fn index_choices(&self, indexes: &[IndexInfo]) -> Vec<IndexChoice> {
+        let conditions: Vec<&Condition> = match &self.expr {
+            Some(Expr::Cond(c)) => vec![c],
+            Some(Expr::And(parts)) => parts
+                .iter()
+                .filter_map(|p| match p {
+                    Expr::Cond(c) => Some(c),
+                    _ => None,
+                })
+                .collect(),
+            _ => return Vec::new(),
+        };
+        let mut choices = Vec::new();
+        for index in indexes {
+            let on = |c: &Condition| {
+                c.path
+                    .iter()
+                    .all(|name| !name.contains('.') && name.parse::<usize>().is_err())
+                    && c.path.join(".") == index.spec.path()
+            };
+            let mine: Vec<&Condition> = conditions.iter().copied().filter(|c| on(c)).collect();
+            if let Some(eq) = mine.iter().find(|c| {
+                c.op == Op::Eq && (c.value == Bson::Null || kind_range(&c.value).is_some())
+            }) {
+                choices.push(IndexChoice {
+                    name: index.name.clone(),
+                    field: index.spec.path().to_string(),
+                    bounds: (
+                        Bound::Included(eq.value.clone()),
+                        Bound::Included(eq.value.clone()),
+                    ),
+                    what: format!("= {}", eq.value),
+                });
+                continue;
+            }
+            let ranged = |c: &&&Condition| {
+                matches!(c.op, Op::Lt | Op::Le | Op::Gt | Op::Ge) && kind_range(&c.value).is_some()
+            };
+            let Some(first) = mine.iter().find(ranged) else {
+                continue;
+            };
+            let Some((mut low, mut high)) = kind_range(&first.value) else {
+                continue;
+            };
+            let (mut has_low, mut has_high) = (false, false);
+            let mut shown = Vec::new();
+            for c in mine.iter().filter(ranged) {
+                if !same_kind(&c.value, &first.value) {
+                    continue;
+                }
+                match c.op {
+                    Op::Gt | Op::Ge if !has_low => {
+                        has_low = true;
+                        shown.push(format!(
+                            "{} {}",
+                            if c.op == Op::Gt { ">" } else { ">=" },
+                            c.value
+                        ));
+                        low = if c.op == Op::Gt {
+                            Bound::Excluded(c.value.clone())
+                        } else {
+                            Bound::Included(c.value.clone())
+                        };
+                    }
+                    Op::Lt | Op::Le if !has_high => {
+                        has_high = true;
+                        shown.push(format!(
+                            "{} {}",
+                            if c.op == Op::Lt { "<" } else { "<=" },
+                            c.value
+                        ));
+                        high = if c.op == Op::Lt {
+                            Bound::Excluded(c.value.clone())
+                        } else {
+                            Bound::Included(c.value.clone())
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            choices.push(IndexChoice {
+                name: index.name.clone(),
+                field: index.spec.path().to_string(),
+                bounds: (low, high),
+                what: format!("range {}", shown.join(" and ")),
+            });
+        }
+        choices
     }
 }
 

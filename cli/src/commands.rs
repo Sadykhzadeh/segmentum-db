@@ -6,7 +6,7 @@ use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use tabled::{Table, Tabled, settings::Style};
 
-use crate::filter::{Query, SortKey, same_value, split_clauses};
+use crate::filter::{IndexChoice, Query, SortKey, same_value, split_clauses};
 
 /// Why a command line was not carried out. New kinds of failure may be added
 /// in a minor release.
@@ -160,6 +160,7 @@ pub fn execute_command(db: &Database, line: &str) -> Result<String, CommandError
             no_arguments(rest, "indexes")?;
             handle_indexes(db)
         }
+        "explain" => handle_explain(db, rest),
         "select" => handle_select(db, rest),
         "scan" => handle_scan(db, rest),
         "count" => handle_count(db, rest),
@@ -988,6 +989,80 @@ fn handle_count(db: &Database, args: &str) -> Result<String, CommandError> {
     ))
 }
 
+type Source = Box<dyn Iterator<Item = Result<(String, bson::RawDocumentBuf), DbError>>>;
+
+/// An index is used only when its range holds at most this share of the
+/// documents (1 in 5). Reading a document through an index is a seek, and a
+/// range that holds half of them is slower to read than the file from the
+/// start, which is read in one sweep.
+const INDEX_SHARE: usize = 5;
+
+/// The index a `where` can start from, if there is one and its range is small
+/// enough to pay: an equality is preferred to a range. Gives the index and its
+/// documents.
+fn pick_index(
+    db: &Database,
+    query: &Query,
+) -> Result<Option<(IndexChoice, segmentum::Scan)>, DbError> {
+    let choices = query.index_choices(&db.indexes());
+    let first = choices.iter().position(|c| c.what.starts_with('='));
+    let order = first.into_iter().chain(0..choices.len());
+    let total = db.count();
+    for at in order {
+        let choice = &choices[at];
+        let scan = db.scan_index(&choice.name, choice.bounds.clone())?;
+        if scan.len() * INDEX_SHARE <= total {
+            return Ok(Some((choice.clone(), scan)));
+        }
+    }
+    Ok(None)
+}
+
+/// The documents `where` has to look at, in key order. Through an index only
+/// the documents in its range are read, and they are put in key order so that
+/// the result is the one a full scan gives.
+fn candidates(db: &Database, prefix: Option<&str>, query: &Query) -> Result<Source, CommandError> {
+    let prefix = prefix.unwrap_or("");
+    if let Some((_, scan)) = pick_index(db, query)? {
+        let mut docs = scan
+            .raw()
+            .filter(|item| item.as_ref().map_or(true, |(id, _)| id.starts_with(prefix)))
+            .collect::<Result<Vec<_>, DbError>>()?;
+        docs.sort_by(|a, b| a.0.cmp(&b.0));
+        return Ok(Box::new(docs.into_iter().map(Ok)));
+    }
+    Ok(Box::new(db.scan_prefix(prefix).raw()))
+}
+
+/// `explain select|scan|count ...`: how the line would find its documents.
+fn handle_explain(db: &Database, args: &str) -> Result<String, CommandError> {
+    const USAGE: &str = "explain select|scan|count [...] where <conditions>";
+    let (cmd, rest) = args
+        .trim()
+        .split_once(char::is_whitespace)
+        .map_or((args.trim(), ""), |(c, r)| (c, r.trim()));
+    let cmd = cmd.to_lowercase();
+    if !matches!(cmd.as_str(), "select" | "scan" | "count") {
+        return Err(CommandError::Usage(USAGE));
+    }
+    let (head, clauses) = split_clauses(rest);
+    let query = Query::parse(clauses)?;
+    if clauses.is_empty() || (cmd == "select" && !matches!(head, "" | "*")) {
+        return Ok("full scan".to_string());
+    }
+    Ok(match pick_index(db, &query)? {
+        Some((choice, scan)) => format!(
+            "index {}, {} (on {}): {} of {} documents are read, and the other conditions are tested on each",
+            one_line(&choice.name),
+            one_line(&choice.what),
+            one_line(&choice.field),
+            scan.len(),
+            db.count()
+        ),
+        None => "full scan".to_string(),
+    })
+}
+
 /// The listing of `select` and `scan` when the line has clauses: the table of
 /// the documents that match, the first 50 unless the line has a `*` or a
 /// limit. The conditions are tested on the stored bytes, and only the
@@ -1009,7 +1084,7 @@ fn list_matching(
         .unwrap_or(if show_all { usize::MAX } else { DEFAULT_LIMIT });
     let mut rows: Vec<(SortKey, bson::RawDocumentBuf)> = Vec::new();
     let mut total = 0usize;
-    for item in db.scan_prefix(prefix.unwrap_or("")).raw() {
+    for item in candidates(db, prefix, query)? {
         let (_, doc) = item?;
         if !query.matches(&doc) {
             continue;
@@ -1095,7 +1170,7 @@ fn count_matching(db: &Database, prefix: &str, query: &Query) -> Result<String, 
         Some(unquote_id(prefix)?)
     };
     let mut count = 0usize;
-    for item in db.scan_prefix(prefix.as_deref().unwrap_or("")).raw() {
+    for item in candidates(db, prefix.as_deref(), query)? {
         let (_, doc) = item?;
         if query.matches(&doc) {
             count += 1;
@@ -1450,6 +1525,9 @@ fn handle_help() -> Result<String, CommandError> {
   order by sorts the matches (stably, so ties stay in key order): null, numbers,
   strings, documents, arrays, ObjectIds, booleans, dates, in that order; a missing
   field goes last, also with desc. It holds every match in memory.
+  A where that is and-ed at the top level and holds field = value or a range on a
+  field with an index reads only that range of the index (explain select where ...
+  says which index, or full scan); the result is the one a full scan gives.
   fields shows only _id and the fields listed, each under the name you wrote
   (select <id> fields a, b.c shows one document so). limit N stops after N matches,
   or, with order by, keeps the first N after the ordering; it replaces the default
@@ -1469,6 +1547,9 @@ fn handle_help() -> Result<String, CommandError> {
                          where and order by can use it; unique refuses two documents with
                          the same value. index drop <name> removes it; it never changes
                          a document. Example: index create by_age on age
+
+  explain <select|scan|count ...>
+                         Say which index a line with where would read, or full scan
 
   indexes                Show the indexes: name, field, unique, how many documents
 
