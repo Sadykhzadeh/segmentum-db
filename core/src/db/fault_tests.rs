@@ -940,3 +940,73 @@ fn a_checkpoint_overtaken_by_a_compaction_leaves_the_new_file_unmarked() {
         db.read_state().len
     );
 }
+
+/// Creating and dropping a secondary index replace the file of definitions:
+/// whichever file operation fails, the index is not created or dropped in
+/// memory, the file on disk is the old one or the new one, no temporary file
+/// stays, the database keeps writing, and trying again works.
+#[test]
+fn every_point_of_saving_index_definitions() {
+    let base = base(true);
+    let names =
+        |db: &Database| -> Vec<String> { db.indexes().into_iter().map(|i| i.name).collect() };
+    let on_disk = |dir: &Path| -> Vec<String> {
+        let copy = tempdir().unwrap();
+        fs::copy(dir.join("db.sdb"), copy.path().join("db.sdb")).unwrap();
+        let sidecar = dir.join("db.sdb.secondary");
+        if sidecar.exists() {
+            fs::copy(&sidecar, copy.path().join("db.sdb.secondary")).unwrap();
+        }
+        names(&Database::open(copy.path().join("db.sdb")).unwrap())
+    };
+    for creating in [true, false] {
+        let operate = |db: &Database| {
+            if creating {
+                db.create_index("new", IndexSpec::field("v"))
+            } else {
+                db.drop_index("old").map(|_| ())
+            }
+        };
+        let (dir, _path, db) = base.fresh(true);
+        db.create_index("old", IndexSpec::field("v").unique())
+            .unwrap();
+        let before = names(&db);
+        db.io.reset();
+        operate(&db).unwrap();
+        let n = db.io.seen();
+        let ok_log = db.io.log();
+        let after = names(&db);
+        assert_ne!(before, after);
+        assert_eq!(on_disk(dir.path()), after);
+        drop(db);
+
+        let mut runs = 0;
+        for (set, partial) in fault_plans(n) {
+            let what = format!("creating: {creating} fail {set:?} partial {partial}");
+            let (dir, _path, db) = base.fresh(true);
+            db.create_index("old", IndexSpec::field("v").unique())
+                .unwrap();
+            db.io.reset();
+            db.io.fail_at(&set, partial);
+            let result = operate(&db);
+            db.io.stop_failing();
+            assert!(result.is_err(), "{what}: the failure was swallowed");
+            assert!(db.stopped().is_none(), "{what}");
+            assert_eq!(names(&db), before, "{what}: the index changed in memory");
+            let disk = on_disk(dir.path());
+            assert!(disk == before || disk == after, "{what}: {disk:?}");
+            assert!(
+                !dir.path().join("db.sdb.secondary.tmp").exists(),
+                "{what}: a temporary file stayed"
+            );
+            db.insert(doc! { "_id": "still-writes", "v": 99 }).unwrap();
+            operate(&db).unwrap();
+            assert_eq!(names(&db), after, "{what}");
+            assert_eq!(on_disk(dir.path()), after, "{what}");
+            runs += 1;
+        }
+        println!(
+            "index definitions (creating: {creating}): {n} points {ok_log:?}, {runs} fault runs"
+        );
+    }
+}
