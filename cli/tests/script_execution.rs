@@ -342,3 +342,20 @@ fn a_closed_output_does_not_panic_the_repl() {
     assert!(!err.contains("panicked"), "{err}");
     assert_eq!(out.status.code(), Some(0), "{err}");
 }
+
+/// A script with bytes that are not UTF-8 is refused, and the error says where
+/// they are.
+#[test]
+fn a_script_that_is_not_utf8_names_the_line() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("latin1.sdb")).unwrap();
+    let path = dir.path().join("latin1.sdbl");
+    fs::write(
+        &path,
+        b"insert {\"_id\": \"a\"}\r\n\r\nput {\"_id\": \"caf\xe9\"}\r\n",
+    )
+    .unwrap();
+    let err = run_script(&db, &path).unwrap_err().to_string();
+    assert!(err.contains("line 3"), "{err}");
+    assert_eq!(db.count(), 0);
+}

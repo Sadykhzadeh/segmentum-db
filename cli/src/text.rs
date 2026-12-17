@@ -15,13 +15,23 @@ pub fn decode(bytes: Vec<u8>) -> io::Result<String> {
         String::from_utf16(&units.iter().map(|u| unit(*u)).collect::<Vec<_>>())
             .map_err(|_| invalid("stream did not contain valid UTF-16"))
     };
+    // The line of the first byte that is not UTF-8.
+    let utf8 = |bytes: &[u8], e: std::str::Utf8Error| {
+        let line = 1 + bytes[..e.valid_up_to()]
+            .iter()
+            .filter(|b| **b == b'\n')
+            .count();
+        invalid(&format!(
+            "stream did not contain valid UTF-8 at line {line}"
+        ))
+    };
     match bytes.as_slice() {
-        [0xEF, 0xBB, 0xBF, rest @ ..] => Ok(std::str::from_utf8(rest)
-            .map_err(|_| invalid("stream did not contain valid UTF-8"))?
-            .to_string()),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => std::str::from_utf8(rest)
+            .map(str::to_string)
+            .map_err(|e| utf8(rest, e)),
         [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
         [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
-        _ => String::from_utf8(bytes).map_err(|_| invalid("stream did not contain valid UTF-8")),
+        _ => String::from_utf8(bytes).map_err(|e| utf8(e.as_bytes(), e.utf8_error())),
     }
 }
 
