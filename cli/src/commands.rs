@@ -38,6 +38,9 @@ pub enum CommandError {
     /// Line `line` of a file being imported is not a document; nothing was
     /// imported.
     Import { line: usize, reason: String },
+    /// Line `line` of a file being imported is a JSON object but not a document
+    /// the database takes (its `_id`, its size); nothing was imported.
+    Rejected { line: usize, reason: String },
     /// A file named in the command could not be read or written.
     File { path: String, error: std::io::Error },
 }
@@ -83,6 +86,10 @@ impl std::fmt::Display for Plain<'_> {
                     "Line {line} is not a document, nothing was imported: {reason}"
                 )
             }
+            CommandError::Rejected { line, reason } => write!(
+                f,
+                "Line {line} is a document that cannot be stored, nothing was imported: {reason}"
+            ),
             CommandError::File { path, error } => write!(f, "{path}: {error}"),
         }
     }
@@ -484,9 +491,11 @@ fn import_lines(
         // A line that passed the check and fails now was changed meanwhile
         // (a file still being written, say).
         let error = match error {
-            CommandError::Import { line, reason } => io(std::io::Error::other(format!(
-                "line {line} changed after the file was checked: {reason}"
-            ))),
+            CommandError::Import { line, reason } | CommandError::Rejected { line, reason } => {
+                io(std::io::Error::other(format!(
+                    "line {line} changed after the file was checked: {reason}"
+                )))
+            }
             error => error,
         };
         CommandError::ImportStopped {
@@ -554,7 +563,7 @@ fn import_lines(
 /// Checks a document of an import file as a commit would, and returns the
 /// bytes its operation takes in a commit, at most.
 fn check_document(doc: &bson::Document, number: usize) -> Result<usize, CommandError> {
-    let fail = |reason: String| CommandError::Import {
+    let fail = |reason: String| CommandError::Rejected {
         line: number,
         reason,
     };

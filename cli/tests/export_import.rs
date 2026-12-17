@@ -103,8 +103,16 @@ fn a_bad_line_imports_nothing_and_names_the_line() {
         std::fs::write(&file, format!("{good}{bad}\n")).unwrap();
         let err = execute_command(&db, &format!("import {}", file.display())).unwrap_err();
         assert!(
-            matches!(err, CommandError::Import { line: 2501, .. }),
+            matches!(err, CommandError::Rejected { line: 2501, .. }),
             "{what}: {err}"
+        );
+        // The line is JSON and an object: it is the document that is refused.
+        let said = err.to_string();
+        assert!(
+            said.starts_with(
+                "Line 2501 is a document that cannot be stored, nothing was imported:"
+            ),
+            "{what}: {said}"
         );
         assert_eq!(db.count(), 0, "{what}");
     }
