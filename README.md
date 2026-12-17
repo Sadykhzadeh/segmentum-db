@@ -345,6 +345,8 @@ fn main() -> Result<()> {
 }
 ```
 
+The program `core/examples/secondary_usage.rs` (`cargo run -p segmentum --example secondary_usage`) runs a unique, a range, a compound and a multikey index over a few users.
+
 `create_index(name, spec)`, `drop_index(name)`, `indexes()`, `find_by(name, &value)` and `scan_index(name, range)` are the interface, with `find_by_values` and `scan_index_prefixed` for compound indexes (below). `find_by` and `scan_index` return a `Scan`, so `.rev()`, `.raw()` and `ExactSizeIterator` work as for `scan_prefix`, and the scan is a snapshot of the moment of the call.
 
 - **What is indexed.** The field at a path (`"email"`, or `"address.city"` for a field of an embedded document), with one key per document. A document without the field is not in the index; `null` is a key like another. A path that passes through an array or anything but a document finds nothing, and a field name with a dot in it cannot be indexed. By default an array is one value, compared element by element: the index of `tags: ["a", "b"]` has the key `["a", "b"]`, and it does not find `"a"`. `IndexSpec::field("tags").multikey()` makes an entry for each distinct element instead, so that `find_by("by_tag", &"a".into())` finds every document whose array holds `"a"`; an empty array has no entry, a nested array is one key, a range scan returns a document once for each of its elements in the range, and a unique multikey index refuses two documents that share any element (repeats within a document are one). It is for one field only.

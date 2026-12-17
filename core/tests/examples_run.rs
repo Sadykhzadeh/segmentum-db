@@ -1,4 +1,4 @@
-//! The programs of `core/examples/` that the README shows run to the end and
+//! The programs of `core/examples/` that the README shows or names run to the end and
 //! succeed, so that what the README shows works as well as compiles.
 
 use std::path::PathBuf;
@@ -10,7 +10,13 @@ use tempfile::tempdir;
 fn the_programs_the_readme_shows_run_and_succeed() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    for name in ["quickstart", "batch_usage", "scan_usage", "feed_usage"] {
+    for name in [
+        "quickstart",
+        "batch_usage",
+        "scan_usage",
+        "feed_usage",
+        "secondary_usage",
+    ] {
         // The programs write their database in the working directory.
         let dir = tempdir().unwrap();
         let out = Command::new(&cargo)
