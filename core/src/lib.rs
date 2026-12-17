@@ -48,7 +48,9 @@
 //!
 //! # What to know before using it
 //!
-//! - **One process.** A lock file next to the database allows one opener at a time.
+//! - **One writing process.** A lock file next to the database allows one writer at a
+//!   time. Any number of processes can read together with [`Database::open_read_only`],
+//!   which writes nothing, while no writer has the database open.
 //! - **Every key is in memory.** Open reads the log written since the last index
 //!   snapshot ([`Database::checkpoint`]), or all of it when there is none.
 //! - **Documents are found by id**, or by a prefix or a range of ids. There are no

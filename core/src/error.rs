@@ -101,6 +101,11 @@ pub enum DbError {
         cause: String,
     },
 
+    /// The database was opened read-only ([`Database::open_read_only`](crate::Database::open_read_only)
+    /// or [`Options::read_only`](crate::Options::read_only)), so nothing can be
+    /// written, compacted or checkpointed. Open it for writing to change it.
+    ReadOnly,
+
     /// The encoded operations of a batch exceed [`MAX_BATCH_BYTES`](crate::MAX_BATCH_BYTES).
     BatchTooLarge {
         /// Size of the encoded operations in bytes.
@@ -160,6 +165,9 @@ impl fmt::Display for DbError {
             DbError::WriteStopped { cause } => write!(
                 f,
                 "The database stopped accepting writes after an I/O failure ({cause}); the end of its file is in an unknown state, so nothing more is written. Reads still work. Drop the database and open it again: opening checks the file and cuts off whatever does not verify"
+            ),
+            DbError::ReadOnly => f.write_str(
+                "The database is open read-only, so nothing can be written; open it for writing to change it",
             ),
             DbError::BatchTooLarge { size, max } => write!(
                 f,

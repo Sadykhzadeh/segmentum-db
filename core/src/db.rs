@@ -187,7 +187,9 @@ pub struct Recovery {
     pub bytes_cut: u64,
     /// True if every removed byte was zero. Nothing was saved in that case.
     pub all_zero: bool,
-    /// The file the removed bytes were saved to, `None` if they were all zero.
+    /// The file the removed bytes were saved to, `None` if they were all zero,
+    /// and always `None` for a database opened read-only, which removes and
+    /// saves nothing (`bytes_cut` is then the number of bytes ignored).
     pub sidecar: Option<PathBuf>,
 }
 
@@ -386,8 +388,10 @@ struct Files {
     readers: Vec<File>,
     /// The database id in this file's header (see [FORMAT.md](https://github.com/Sadykhzadeh/segmentum-db/blob/master/FORMAT.md)).
     id: u64,
-    /// The lock file, locked exclusively: see [`acquire_lock`].
-    _lock: Arc<File>,
+    /// The lock file, locked exclusively (shared for a read-only database, which
+    /// has none if the directory does not let it create one): see
+    /// [`acquire_lock`] and [`acquire_shared_lock`].
+    _lock: Option<Arc<File>>,
 }
 
 impl Files {
@@ -452,6 +456,40 @@ fn acquire_lock(db_path: &Path) -> std::io::Result<Arc<File>> {
         TryLockError::Error(e) => e,
     })?;
     Ok(Arc::new(lock))
+}
+
+/// Takes a shared lock on `<name>.lock` for a read-only database: any number of
+/// these coexist, and none with the exclusive lock of a writer, in either
+/// order. A lock file that is missing is created, as a writer would, because
+/// a reader without one could not keep a writer out; if it cannot be created
+/// (a directory without write permission), the database is read without a
+/// lock, which is `None`.
+fn acquire_shared_lock(db_path: &Path) -> std::io::Result<Option<Arc<File>>> {
+    let path = lock_path(db_path);
+    let lock = match OpenOptions::new().read(true).open(&path) {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+            {
+                Ok(lock) => lock,
+                Err(_) => return Ok(None),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    lock.try_lock_shared().map_err(|e| match e {
+        TryLockError::WouldBlock => std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "database file is already open for writing in another process or handle",
+        ),
+        TryLockError::Error(e) => e,
+    })?;
+    Ok(Some(Arc::new(lock)))
 }
 
 /// Opens the read handles of the file at `path`.
@@ -576,6 +614,8 @@ pub(crate) struct Hooks {
 /// not panic.
 pub struct Database {
     path: PathBuf,
+    /// Opened with `Options::read_only`: nothing is ever written.
+    read_only: bool,
     sync_on_write: AtomicBool,
     writer: Mutex<Writer>,
     state: RwLock<State>,
@@ -713,6 +753,7 @@ pub struct Options {
     full_walk: bool,
     checkpoint_every: Option<u64>,
     auto_compaction: Option<CompactionPolicy>,
+    read_only: bool,
 }
 
 impl Default for Options {
@@ -721,6 +762,7 @@ impl Default for Options {
             full_walk: false,
             checkpoint_every: Some(DEFAULT_CHECKPOINT_EVERY_BYTES),
             auto_compaction: Some(CompactionPolicy::default()),
+            read_only: false,
         }
     }
 }
@@ -796,6 +838,17 @@ impl Options {
         self.auto_compaction = policy;
         self
     }
+
+    /// Opens the database for reading only, see [`Database::open_read_only`]:
+    /// a shared lock that any number of readers (in any number of processes)
+    /// hold together and that keeps writers out, and nothing written to the
+    /// file or beside it. The checkpoint and compaction options have no effect
+    /// then. The default is `false`.
+    #[must_use = "the options are returned, not changed in place"]
+    pub fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
 }
 
 /// How [`Database::open`] built the index. See [`Database::open_report`].
@@ -856,6 +909,71 @@ impl Database {
         Self::open_with(path, Options::default())
     }
 
+    /// Opens an existing database for reading only, so that any number of
+    /// processes can read it together.
+    ///
+    /// It takes a shared lock on the lock file: any number of read-only
+    /// handles coexist, in one process or many, and a writer is refused (with
+    /// the `WouldBlock` error [`Database::open`] gives for a second writer)
+    /// while one of them is open, as a reader is refused while a writer holds
+    /// the exclusive lock. Everything else about the lock is as for
+    /// [`Database::open`]: one lock file per database, created if it is
+    /// missing and never deleted. If the directory does not let it create the
+    /// missing lock file, the database is read without a lock, and a writer
+    /// opened meanwhile is not kept out.
+    ///
+    /// Nothing is written to disk: no header is written, a torn tail is not
+    /// cut off and no `.torn` file is made, no `.index` snapshot is written
+    /// (one that is there is read), and nothing is compacted. A torn tail is
+    /// ignored in memory and reported by [`Database::recovery`], with
+    /// `sidecar` always `None`. The file need not be writable, nor its
+    /// directory. A file that does not exist is an error and is not created,
+    /// and so is one shorter than a header (a creation that was cut short):
+    /// open it for writing once to finish it.
+    ///
+    /// What a reader sees is the file as it was at open, and it cannot change
+    /// while the handle is open, because no writer can get the exclusive lock
+    /// meanwhile; that is why there is no refresh. To see what a writer
+    /// commits later, drop the handle and open the database again. A reader
+    /// that is kept open therefore also holds writers off, so open it, read and
+    /// drop it where the writers should not wait long.
+    ///
+    /// Reads, scans, raw reads, [`Database::info`], [`Database::verify`] and
+    /// [`Database::backup`] work as on a writable database. Every method that
+    /// would write ([`Database::insert`], [`Database::commit`], [`Database::delete`],
+    /// [`Database::compact`], [`Database::checkpoint`], [`Database::sync`] and
+    /// the others) returns [`DbError::ReadOnly`] and touches nothing.
+    ///
+    /// ```
+    /// use bson::doc;
+    /// use segmentum::{Database, DbError, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// # let path = dir.path().join("shared.sdb");
+    /// let db = Database::open(&path)?;
+    /// db.insert(doc! { "_id": "a", "n": 1 })?;
+    /// drop(db);
+    ///
+    /// let first = Database::open_read_only(&path)?;
+    /// let second = Database::open_read_only(&path)?; // any number at once
+    /// assert_eq!(first.find("a")?, second.find("a")?);
+    /// assert!(matches!(first.insert(doc! { "_id": "b" }), Err(DbError::ReadOnly)));
+    /// assert!(Database::open(&path).is_err()); // a writer waits for them
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::open_with`], with [`ErrorKind::WouldBlock`](std::io::ErrorKind::WouldBlock)
+    /// meaning that a writer has the database open, [`ErrorKind::NotFound`](std::io::ErrorKind::NotFound)
+    /// for a file that is not there, and [`DbError::NotADatabase`] for one
+    /// shorter than a header.
+    pub fn open_read_only<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Self::open_with(path, Options::default().read_only(true))
+    }
+
     /// Opens a database with the given [`Options`].
     ///
     /// If `<file name>.index` holds a snapshot of the index that is intact,
@@ -903,13 +1021,26 @@ impl Database {
             )
             .into());
         }
-        let lock = acquire_lock(&path)?;
-        let write = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
+        let read_only = options.read_only;
+        let lock = if read_only {
+            // Before the lock file, which is created if it is missing.
+            std::fs::metadata(&path)?;
+            acquire_shared_lock(&path)?
+        } else {
+            Some(acquire_lock(&path)?)
+        };
+        // A read-only database keeps a handle that cannot write in the slot of
+        // the write handle, so that nothing can reach the file through it.
+        let write = if read_only {
+            OpenOptions::new().read(true).open(&path)?
+        } else {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)?
+        };
 
         let Recovered {
             index,
@@ -934,6 +1065,7 @@ impl Database {
         let compacted_len = estimated_compacted_size(state.index.len(), state.live_bytes);
         Ok(Database {
             path,
+            read_only,
             sync_on_write: AtomicBool::new(true),
             writer: Mutex::new(Writer {
                 files: Arc::clone(&files),
@@ -1200,6 +1332,9 @@ impl Database {
     /// ```
     pub fn close(self) -> Result<()> {
         self.closed.store(true, Ordering::Relaxed);
+        if self.read_only {
+            return Ok(());
+        }
         self.check_writable()?;
         self.trim_preallocation();
         let _guard = self
@@ -1346,6 +1481,9 @@ impl Database {
 
     /// The error every write returns once the database has stopped.
     fn check_writable(&self) -> Result<()> {
+        if self.read_only {
+            return Err(DbError::ReadOnly);
+        }
         match self.stopped.get() {
             Some(cause) => Err(DbError::WriteStopped {
                 cause: cause.clone(),
@@ -2628,7 +2766,7 @@ impl Drop for Database {
     /// than 64 KiB since the last one, or if the database
     /// stopped writing.
     fn drop(&mut self) {
-        if self.closed.load(Ordering::Relaxed) || self.stopped.get().is_some() {
+        if self.read_only || self.closed.load(Ordering::Relaxed) || self.stopped.get().is_some() {
             return;
         }
         self.trim_preallocation();
@@ -3168,6 +3306,10 @@ fn recover(file: &File, path: &Path, options: &Options) -> Result<Recovered> {
         report: OpenReport::default(),
     };
     let file_len = file.metadata()?.len();
+    if options.read_only && file_len < HEADER_SIZE as u64 {
+        // Writing the header is for a writer to do.
+        return Err(DbError::NotADatabase);
+    }
     if file_len == 0 {
         return Ok(fresh(write_header(file, path)?));
     }
@@ -3181,6 +3323,9 @@ fn recover(file: &File, path: &Path, options: &Options) -> Result<Recovered> {
         // bytes land (only zeros, no longer than a header): no frame can have
         // been written yet, so nothing is lost by writing the header again.
         if is_interrupted_creation(short) {
+            if options.read_only {
+                return Err(DbError::NotADatabase);
+            }
             log::warn!("Rewriting an incomplete header ({file_len} bytes).");
             return Ok(fresh(write_header(file, path)?));
         }
@@ -3258,12 +3403,21 @@ fn recover(file: &File, path: &Path, options: &Options) -> Result<Recovered> {
             Search::NotFound => {}
         }
         log::warn!(
-            "Cutting {} bytes that do not verify off the end of the log (offset {}): {}.",
+            "{} {} bytes that do not verify at the end of the log (offset {}): {}.",
+            if options.read_only {
+                "Ignoring"
+            } else {
+                "Cutting"
+            },
             file_len - walk.valid_end,
             walk.valid_end,
             reason
         );
-        recovery = Some(cut_tail(file, path, walk.valid_end, file_len)?);
+        recovery = Some(if options.read_only {
+            ignored_tail(file, walk.valid_end, file_len)?
+        } else {
+            cut_tail(file, path, walk.valid_end, file_len)?
+        });
         len = walk.valid_end;
     }
     log::info!("Index rebuild finished. {} entries loaded.", index.len());
@@ -3274,6 +3428,17 @@ fn recover(file: &File, path: &Path, options: &Options) -> Result<Recovered> {
         tail,
         recovery,
         report,
+    })
+}
+
+/// What a read-only open reports for a tail that does not verify: nothing is
+/// saved or cut, and the bytes stay in the file.
+fn ignored_tail(file: &File, offset: u64, file_len: u64) -> Result<Recovery> {
+    Ok(Recovery {
+        offset,
+        bytes_cut: file_len - offset,
+        all_zero: range_is_zero(file, offset, file_len)?,
+        sidecar: None,
     })
 }
 
@@ -3435,7 +3600,7 @@ fn write_compacted(
             write: new_file,
             readers,
             id,
-            _lock: Arc::clone(&state.files._lock),
+            _lock: state.files._lock.clone(),
         }),
         new_entries.into_iter().collect(),
         out_pos,

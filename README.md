@@ -21,7 +21,7 @@ It guarantees:
 
 It does not provide:
 
-- **Access from more than one process.** A lock file allows one opener at a time. There is no server and no async API.
+- **Writing from more than one process.** A lock file allows one writer at a time; any number of processes can read together with [`Database::open_read_only`](#reading-from-several-processes), but not while a writer has the database open. There is no server and no async API.
 - **Keys that do not fit in memory.** The index of every key and its offset is held in memory. Open reads only the log written since the last index snapshot, but it must read all of it when there is no snapshot.
 - **Transactions that read.** A `WriteBatch` commits its writes together, but nothing checks that what was read before it is still current. `update_with` ties the read and the write of one document together; there is nothing like it for several documents.
 - **Secondary indexes or queries.** Documents are found by `_id`, and by a prefix or a range of `_id`. There is no query on other fields.
@@ -551,8 +551,8 @@ structure would remove the wait); ask for a prefix, not for everything, and do
 not scan everything in a loop on several threads while a writer has to keep
 up.
 
-- **One process.** The lock file is held exclusively. There is no
-  multi-process access, no async API, and a slow caller blocks only its own
+- **One writing process.** The lock file is held exclusively by a writer. Other
+  processes can read only through [`open_read_only`](#reading-from-several-processes), while no writer is open; there is no async API, and a slow caller blocks only its own
   thread.
 
 ## Index snapshots and fast open
@@ -787,6 +787,32 @@ fn main() -> Result<()> {
 - **Cost.** A commit with no subscriber pays one atomic load. The channel is unbounded and a commit never waits for a subscriber, so a receiver that is never read keeps every message; drop it to unsubscribe. Messages carry ids only: read the documents you need with `find`.
 - **Scope.** The feed covers this `Database` value from the moment of `subscribe`, not commits made before, and not a restart: after a crash, compare what you saw with the database rather than replaying the feed.
 
+## Reading from several processes
+
+`Database::open_read_only(path)` (or `Options::new().read_only(true)` with `open_with`) opens an existing database for reading and takes a *shared* lock on the lock file. Any number of read-only handles, in one process or in many, hold it together; a writer is refused with the usual `WouldBlock` error while one is open, and a reader is refused while a writer has the database.
+
+```rust
+use segmentum::{Database, Result};
+
+fn main() -> Result<()> {
+    let first = Database::open_read_only("shop.sdb")?;
+    let second = Database::open_read_only("shop.sdb")?; // another handle, or another process
+    for item in first.scan_prefix("user/") {
+        let (id, document) = item?;
+        println!("{id}: {document}");
+    }
+    assert_eq!(first.count(), second.count());
+    // first.insert(..) is Err(DbError::ReadOnly)
+    Ok(())
+}
+```
+
+- **Nothing is written.** No header is written, no torn tail is cut and no `.torn` file or `.index` snapshot is made, nothing is compacted, and dropping the handle writes nothing. A torn tail is ignored in memory and reported by `recovery()` (with `sidecar` `None`); the next writer cuts it. The data file and its directory need not be writable. The one thing it may create is the empty lock file, if it is missing; if the directory does not allow even that, the database is read without a lock and a writer is not kept out meanwhile.
+- **What it reads.** Every read, scan, `find_raw`, `info`, `verify` and `backup` works as on a writable database. Every method that would write (`insert`, `update`, `put`, `update_with`, `delete`, `delete_prefix`, `delete_range`, `commit`, `compact`, `checkpoint`, `sync`) returns `DbError::ReadOnly`.
+- **A fixed view.** The reader sees the database as it was at open, and it cannot change while the handle lives, because no writer can open the database meanwhile. There is no refresh: drop the handle and open it again to see what a writer has committed since. A reader that stays open keeps writers out, so close it where they should not wait.
+- **A file that is not finished.** A file that does not exist, or is shorter than a header, is an error (`NotFound`, `NotADatabase`): a reader does not create or complete a database.
+
+
 ## The lock file
 
 Opening `shop.sdb` creates `shop.sdb.lock` next to it (empty; it is never
@@ -798,6 +824,8 @@ shared lock on the same file, so it refuses a database that is open for writing
 and does not mind other verifiers; a data file without a lock file (a copy made
 by another tool, say; `backup` leaves one next to its copy) is verified without one, and `verify_file` never creates it. A `Scan`
 that outlives the `Database` keeps the lock until it is dropped.
+
+A database opened with `Database::open_read_only` takes a shared lock on the same file instead, see [Reading from several processes](#reading-from-several-processes).
 
 What this protects against: two openers that use this library, from threads of
 one process or from different processes on the same machine (a lock on a
