@@ -376,7 +376,6 @@ fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
     // file saved on Windows starts with, which is not JSON. A UTF-8 file is
     // read as it goes; a UTF-16 one (Windows PowerShell 5.1's `>` and
     // `Out-File`) is decoded whole first.
-    type Lines = Box<dyn Iterator<Item = std::io::Result<String>>>;
     let read = || -> Result<Lines, CommandError> {
         let file = std::fs::File::open(path).map_err(io)?;
         // The file is read twice, to check it and to store it: a pipe or a
@@ -404,6 +403,23 @@ fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
             })
         })))
     };
+    import_lines(db, path, &read)
+}
+
+/// The lines of an import file.
+type Lines = Box<dyn Iterator<Item = std::io::Result<String>>>;
+
+/// Checks every line `read` gives, then stores them. `read` is called twice,
+/// and a file that is not the same the second time is an error.
+fn import_lines(
+    db: &Database,
+    path: &str,
+    read: &dyn Fn() -> Result<Lines, CommandError>,
+) -> Result<String, CommandError> {
+    let io = |error: std::io::Error| CommandError::File {
+        path: path.to_string(),
+        error,
+    };
     // Bytes that are not UTF-8 are the fault of their line, as bad JSON is.
     let text_of = |i: usize, line: std::io::Result<String>| {
         line.map_err(|e| match e.kind() {
@@ -414,10 +430,12 @@ fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
             _ => io(e),
         })
     };
+    let mut checked = 0usize;
     for (i, line) in read()?.enumerate() {
         let line = text_of(i, line)?;
         if !line.trim().is_empty() {
             check_document(&parse_line(&line, i + 1)?, i + 1)?;
+            checked += 1;
         }
     }
     // From here on documents are committed, so an error says how many.
@@ -438,6 +456,7 @@ fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
     };
     let mut batch = WriteBatch::new();
     let mut bytes = 0usize;
+    let mut seen = 0usize;
     let mut lines = read().map_err(|e| stopped(0, e))?.enumerate();
     loop {
         let next = lines.next().map(|(i, line)| -> Result<_, CommandError> {
@@ -453,6 +472,7 @@ fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
         let Some((doc, op)) = next.map_err(|e| stopped(count, e))? else {
             continue;
         };
+        seen += 1;
         if !batch.is_empty() && (batch.len() == IMPORT_BATCH || bytes + op > MAX_BATCH_BYTES) {
             let n = batch.len();
             db.commit(std::mem::take(&mut batch))
@@ -467,6 +487,17 @@ fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
             batch.insert(doc)
         };
         added.map_err(|e| stopped(count, e.into()))?;
+    }
+    // A file cut short or added to between the two reads: what is still in
+    // the last batch is not stored.
+    if seen != checked {
+        return Err(stopped(
+            count,
+            io(std::io::Error::other(format!(
+                "the file changed after it was checked: it had {} and now has {seen}",
+                documents(checked)
+            ))),
+        ));
     }
     if !batch.is_empty() {
         let n = batch.len();
@@ -1602,5 +1633,38 @@ mod tests {
         let help = execute_command(&db, "help").unwrap();
         assert!(help.contains("scan <prefix>"));
         assert!(help.contains("count [<prefix>]"));
+    }
+
+    /// The file the check read is not the file the import reads: cut short,
+    /// or added to. Nothing from the last batch is stored, and the error says
+    /// so.
+    #[test]
+    fn a_file_that_changes_between_the_two_reads_is_an_error() {
+        let (db, _dir) = create_test_db();
+        let lines = |n: usize| -> Lines {
+            Box::new(
+                (0..n)
+                    .map(|i| Ok(format!("{{\"_id\": \"d{i}\"}}")))
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            )
+        };
+        for (first, second) in [(3, 2), (3, 4)] {
+            let calls = std::cell::Cell::new(0);
+            let read = || -> Result<Lines, CommandError> {
+                calls.set(calls.get() + 1);
+                Ok(lines(if calls.get() == 1 { first } else { second }))
+            };
+            let err = import_lines(&db, "f.jsonl", &read).unwrap_err();
+            assert!(
+                matches!(err, CommandError::ImportStopped { imported: 0, .. }),
+                "{err}"
+            );
+            assert!(
+                err.to_string().contains("changed after it was checked"),
+                "{err}"
+            );
+            assert_eq!(db.count(), 0);
+        }
     }
 }
