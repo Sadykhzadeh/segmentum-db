@@ -260,3 +260,17 @@ fn a_line_that_is_not_utf8_names_its_line() {
     assert!(matches!(err, CommandError::Import { line: 3, .. }), "{err}");
     assert_eq!(db.count(), 0);
 }
+
+/// `import` reads its file twice, to check it and then to store it, so a pipe
+/// or a device would give it nothing the second time and report a success.
+#[cfg(unix)]
+#[test]
+fn a_file_that_is_not_a_regular_file_is_refused() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
+    let err = execute_command(&db, "import /dev/null").unwrap_err();
+    assert!(
+        matches!(err, CommandError::File { .. }) && err.to_string().contains("regular file"),
+        "{err}"
+    );
+}

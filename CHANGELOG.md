@@ -44,6 +44,7 @@ The library's changes are additions. In the `segmentum-cli` package's library, `
 - A date after the year 9999 is shown as the instant it is: `select <id>` prints it in canonical form (`{"$date": {"$numberLong": "..."}}`) and the table as `DateTime(<milliseconds>)`, where both printed 9999-12-31T23:59:59.999999999Z whatever the date was.
 - `import` names the line of a file that is not UTF-8 (`Line 3 is not a document, nothing was imported: stream did not contain valid UTF-8`); it said only that the file was not valid UTF-8, which in a large file leaves the line to be found by hand. A script, or standard input with `--script -`, that is not UTF-8 says at which line (`stream did not contain valid UTF-8 at line 3`).
 - `info`, `verify`, `compact` and `checkpoint` refuse an argument (`Usage: verify`); it was ignored, so `verify other.sdb` reported on the open database as if it were that file.
+- `import` refuses a pipe or a device (`import /dev/stdin`) as "not a regular file". It reads its file twice, to check it and to store it, so the second read found nothing and it reported `Imported 0 documents`; a named pipe made it wait forever.
 
 ## 0.2.0 (2026-12-15)
 

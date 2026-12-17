@@ -378,7 +378,17 @@ fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
     // `Out-File`) is decoded whole first.
     type Lines = Box<dyn Iterator<Item = std::io::Result<String>>>;
     let read = || -> Result<Lines, CommandError> {
-        let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(io)?);
+        let file = std::fs::File::open(path).map_err(io)?;
+        // The file is read twice, to check it and to store it: a pipe or a
+        // device would be empty the second time and the import would report
+        // a success. (A directory fails on its first read, saying what it is.)
+        let kind = file.metadata().map_err(io)?.file_type();
+        if !kind.is_file() && !kind.is_dir() {
+            return Err(io(std::io::Error::other(
+                "not a regular file; import reads the file twice, so it cannot take a pipe or a device",
+            )));
+        }
+        let mut file = std::io::BufReader::new(file);
         let start = file.fill_buf().map_err(io)?;
         if crate::text::is_utf16(start) {
             let mut bytes = Vec::new();
