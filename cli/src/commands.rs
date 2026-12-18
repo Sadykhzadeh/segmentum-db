@@ -1067,7 +1067,7 @@ fn handle_explain(db: &Database, args: &str) -> Result<String, CommandError> {
 /// the documents that match, the first 50 unless the line has a `*` or a
 /// limit. The conditions are tested on the stored bytes, and only the
 /// documents that are shown are decoded. Every document in the range is
-/// read, since there is no index on fields; without an `order by` a limit
+/// read, when no index fits; without an `order by` a limit
 /// ends the walk when it is reached, with one only as many as are shown are kept (the bytes
 /// of each) to be ordered.
 fn list_matching(
@@ -1547,7 +1547,7 @@ fn handle_help() -> Result<String, CommandError> {
             scan user- where name prefix "A" order by age desc fields name, age limit 10
             count where tags contains "red"
             export "my dump.jsonl" where age < 18
-  Cost: there is no index on fields. Every document in the range (all of them for
+  Cost: without an index that fits, every document in the range (all of them for
   select and count, the prefix for scan) is read and its bytes checked, and only the
   documents that are shown are decoded, so the time grows with the size of the range
   and a limit without order by ends the walk early. Write an id or a prefix that
@@ -1601,7 +1601,8 @@ fn handle_help() -> Result<String, CommandError> {
                          there without an error
 
 Started with --read-only, the database is read, never written: insert, put, update,
-delete, import, compact and checkpoint fail, the other commands work as usual.
+delete, import, compact, checkpoint, index create and index drop fail, the other
+commands work as usual.
 
 Note: Database files are created automatically when you specify --file <path>"#
         .to_string())
