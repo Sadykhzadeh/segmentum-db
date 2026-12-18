@@ -96,8 +96,10 @@ A frame is the unit of commit. Everything in it is applied, or none of it.
 |      8 |    4 | header CRC     | CRC-32C of bytes 0 to 7 of the frame header       |
 
 A frame is therefore at most 12 + 67,108,864 + 4 bytes. The limits are the
-largest a writer may produce and the largest a reader accepts. 64 MiB holds
-three documents of the maximum size, and most of a fourth: each put adds 11 bytes and its key.
+largest a writer may produce and the largest a reader accepts. Each put adds 11 bytes and its key to its
+document, so with one-byte keys three documents of the maximum size take
+50,331,684 bytes of the payload and a fourth fits if it is at most 16,777,168
+bytes (48 under the maximum); four of the maximum size do not fit.
 
 The header CRC exists so that a reader can decide whether an offset starts a
 frame after reading twelve bytes, without reading or checksumming the payload.
