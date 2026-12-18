@@ -223,7 +223,9 @@ checksum) or 7 bytes and the key for a delete.
    consists only of zero bytes, or its bytes are a prefix of a header: the right
    signature, version and flags (as far as the file goes), any id, zero reserved
    bytes, and a header CRC that matches the bytes before it if the file reaches
-   it. Both are a creation that was interrupted before the header was complete
+   it (a file of 29 to 31 bytes has the first one to three bytes of the CRC, and
+   they must equal the first bytes of the CRC-32C of bytes 0 to 27, as the file
+   holds them). Both are a creation that was interrupted before the header was complete
    (the zeros are what a file system that extends a file before the bytes land
    can leave); the file contains no data, and a new header, with a new id, is
    written. Bytes inside the id cannot be checked, so a file that ends inside the
