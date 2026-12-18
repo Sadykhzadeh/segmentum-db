@@ -660,6 +660,11 @@ impl Query {
         };
         let mut choices = Vec::new();
         for index in indexes {
+            // A compound index holds only the documents that have every one of
+            // its fields, so its first field alone does not find them all.
+            if index.spec.paths().len() != 1 {
+                continue;
+            }
             let on = |c: &Condition| {
                 c.path
                     .iter()
