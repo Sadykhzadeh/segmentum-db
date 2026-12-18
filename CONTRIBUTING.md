@@ -44,16 +44,18 @@ cargo run --release -p segmentum --example bench -- --concurrent
 
 ### Fuzzing
 
-The file parser and the index snapshot loader read bytes that may be damaged, so they have two fuzz targets, in `fuzz/` (a crate of its own, outside the workspace, with its own lock file):
+The file parser, the index snapshot loader and the reader of the index definitions file read bytes that may be damaged, and the order of index keys has to hold for any values, so there are four fuzz targets, in `fuzz/` (a crate of its own, outside the workspace, with its own lock file):
 
 - `open_file` writes the input to a file and runs `Database::verify_file` and `Database::open` on it. Both must return `Ok` or `Err` and never panic, hang or grow without bound; a file that `verify_file` calls clean must open; a file that opened must verify clean afterwards (a torn tail having been cut) and open again with the same ids.
 - `snapshot_index` puts the input next to a valid log as its `.index` file. Open must succeed, and give the documents a full walk of the log gives.
+- `definitions` puts the input next to a valid log as its `.secondary` file (see FORMAT.md). Open must return `Ok` or `Err`; every index it lists must be one that `create_index` accepts, with as many entries as a scan of it returns, and a second open must list the same indexes.
+- `index_order` reads the input as BSON documents (or, if it is none, as a type byte, a length and a payload, over and over) and indexes every value in it. Ranges below and above any value must partition the index in order, `scan_index(..).rev()` must be the forward scan reversed, `ids_by`, `index_ids`, `count_index` and `scan_index_last` must agree with `scan_index`, and an index built over the documents must equal one that was there while they were written.
 
 The command parser of the CLI gets the same treatment in a smaller way: `cli/tests/command_noise.rs` runs 20,000 seeded lines made of quotes, braces, escapes and multi-byte characters through `execute_command`, none of which may panic. A parsing bug found elsewhere gets its line added to that test's pieces.
 
-The first byte of an input is a mode, the rest are the bytes of the file. Bit 0 of the mode recomputes the checksums that the bytes still allow before the file is used, so that a mutated file gets past them to the checks behind (a fuzzer cannot guess a CRC-32C; with it a snapshot may lie about its entries, which its checksum is not meant to catch, so only the absence of a panic is checked). Mode 3 also compacts the database.
+The first byte of an input is a mode, the rest are the bytes of the file. Bit 0 of the mode recomputes the checksums that the bytes still allow before the file is used (for `definitions`, the one at the end; `index_order` has no checksum and ignores the mode), so that a mutated file gets past them to the checks behind (a fuzzer cannot guess a CRC-32C; with it a snapshot may lie about its entries, which its checksum is not meant to catch, so only the absence of a panic is checked). Mode 3 also compacts the database.
 
-The same checks run as an ordinary test, `core/tests/fuzz`, on mutated copies of valid files made with a seeded generator: 1,500 inputs for the first target and 20,000 for the second, or the number in `SEGMENTUM_FUZZ_INPUTS`. To run longer, or under cargo-fuzz (nightly Rust and `cargo install cargo-fuzz`):
+The same checks run as an ordinary test, `core/tests/fuzz`, on mutated copies of valid files made with a seeded generator: 1,500 inputs for the first target, 20,000 for the second, 2,000 for `definitions` and 300 for `index_order`, or the number in `SEGMENTUM_FUZZ_INPUTS`. To run longer, or under cargo-fuzz (nightly Rust and `cargo install cargo-fuzz`):
 
 ```bash
 SEGMENTUM_FUZZ_INPUTS=200000 cargo test --release -p segmentum --test fuzz
@@ -63,6 +65,8 @@ SEGMENTUM_FUZZ_SEEDS=/tmp/seeds cargo test -p segmentum --test fuzz -- --ignored
 cd fuzz
 cargo +nightly fuzz run open_file /tmp/seeds/open_file -- -max_len=16384
 cargo +nightly fuzz run snapshot_index /tmp/seeds/snapshot_index -- -max_len=16384
+cargo +nightly fuzz run definitions /tmp/seeds/definitions -- -max_len=4096
+cargo +nightly fuzz run index_order /tmp/seeds/index_order -- -max_len=4096
 ```
 
 Whatever the fuzzer finds is a bug to fix: minimise the input with `cargo fuzz tmin`, add a regression test that fails without the fix, and fix it.

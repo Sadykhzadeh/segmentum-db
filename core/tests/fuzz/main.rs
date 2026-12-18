@@ -2,8 +2,8 @@
 //! fixed number of inputs made by mutating valid files with a seeded generator,
 //! so that a parser panic, a hang or a broken invariant shows up in `cargo
 //! test` without a fuzzer. `SEGMENTUM_FUZZ_INPUTS` sets the number per target
-//! (1,500 for files, which cost an fsync or three each, and 20,000 for
-//! snapshots). Under cargo-fuzz the same checks run on the fuzzer's inputs: see
+//! (1,500 for files, which cost an fsync or three each, 20,000 for
+//! snapshots, 2,000 for definition files and 300 for index orders). Under cargo-fuzz the same checks run on the fuzzer's inputs: see
 //! CONTRIBUTING.md.
 
 #[path = "../common/mod.rs"]
@@ -124,10 +124,39 @@ fn snapshot_target() {
     );
 }
 
-/// Writes the seeds of both targets (a valid log and a valid snapshot, each with
-/// the mode byte that recomputes checksums) to `$SEGMENTUM_FUZZ_SEEDS/open_file`
-/// and `$SEGMENTUM_FUZZ_SEEDS/snapshot_index`, as a starting corpus for
-/// cargo-fuzz. Run with `--ignored`.
+#[test]
+fn definitions_target() {
+    let seeds = [harness::definitions_seed().to_vec(), Vec::new()];
+    run(
+        "definitions",
+        0xDEF5,
+        inputs(2_000),
+        &seeds,
+        harness::check_definitions,
+    );
+}
+
+#[test]
+fn index_order_target() {
+    let mut rng = Rng::new(0x5EED5);
+    let mut seeds = vec![harness::values_seed()];
+    for _ in 0..4 {
+        let len = 20 + rng.below(160) as usize;
+        seeds.push((0..len).map(|_| rng.next() as u8).collect());
+    }
+    run(
+        "index_order",
+        0x0DE4,
+        inputs(300),
+        &seeds,
+        harness::check_index_order,
+    );
+}
+
+/// Writes the seeds of the targets (a valid log, a valid snapshot, a valid
+/// definitions file and a document of values of every type, each with the mode
+/// byte that recomputes checksums) to `$SEGMENTUM_FUZZ_SEEDS/<target>`, as a
+/// starting corpus for cargo-fuzz. Run with `--ignored`.
 #[test]
 #[ignore = "writes files; see CONTRIBUTING.md"]
 fn write_seed_corpus() {
@@ -136,14 +165,16 @@ fn write_seed_corpus() {
     );
     let fixture = harness::fixture();
     for (target, bytes) in [
-        ("open_file", &fixture.log),
-        ("snapshot_index", &fixture.snapshot),
+        ("open_file", fixture.log.clone()),
+        ("snapshot_index", fixture.snapshot.clone()),
+        ("definitions", harness::definitions_seed().to_vec()),
+        ("index_order", harness::values_seed()),
     ] {
         let dir = root.join(target);
         std::fs::create_dir_all(&dir).unwrap();
         for mode in [0u8, 1, 3] {
             let mut seed = vec![mode];
-            seed.extend_from_slice(bytes);
+            seed.extend_from_slice(&bytes);
             std::fs::write(dir.join(format!("valid-mode-{mode}")), seed).unwrap();
         }
     }
@@ -180,5 +211,11 @@ fn seeds_pass() {
         let mut input = vec![mode];
         input.extend_from_slice(&fixture.snapshot);
         harness::check_snapshot(&input);
+        let mut input = vec![mode];
+        input.extend_from_slice(harness::definitions_seed());
+        harness::check_definitions(&input);
+        let mut input = vec![mode];
+        input.extend_from_slice(&harness::values_seed());
+        harness::check_index_order(&input);
     }
 }

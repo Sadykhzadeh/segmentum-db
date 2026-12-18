@@ -31,3 +31,17 @@ path = "fuzz_targets/snapshot_index.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "definitions"
+path = "fuzz_targets/definitions.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "index_order"
+path = "fuzz_targets/index_order.rs"
+test = false
+doc = false
+bench = false

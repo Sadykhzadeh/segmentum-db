@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 
 use crc32c::crc32c;
 use segmentum::bson::{Document, doc};
-use segmentum::{Database, HEADER_SIZE, Options, WriteBatch};
+use segmentum::{Database, HEADER_SIZE, IndexSpec, Options, WriteBatch};
 use tempfile::TempDir;
 
 /// The database id of the file the second target starts from, so that a snapshot
@@ -274,4 +274,285 @@ pub fn check_snapshot(input: &[u8]) {
         }
         let _ = db.verify();
     }
+}
+
+fn definitions_path(db: &Path) -> std::path::PathBuf {
+    let mut name = db.file_name().unwrap().to_os_string();
+    name.push(".secondary");
+    db.with_file_name(name)
+}
+
+/// A valid definitions file (a unique, a compound and a multikey index over the
+/// fields of the fixture's documents): the seed of the third target.
+pub fn definitions_seed() -> &'static [u8] {
+    static SEED: OnceLock<Vec<u8>> = OnceLock::new();
+    SEED.get_or_init(|| {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("seed.sdb");
+        fs::write(&path, &fixture().log).unwrap();
+        let db = Database::open(&path).unwrap();
+        db.create_index("by_n", IndexSpec::field("n").unique())
+            .unwrap();
+        db.create_index("by_n_pad", IndexSpec::fields(["n", "pad"]))
+            .unwrap();
+        db.create_index("by_pad", IndexSpec::field("pad").multikey())
+            .unwrap();
+        drop(db);
+        fs::read(definitions_path(&path)).unwrap()
+    })
+}
+
+/// Arbitrary bytes as the definitions file of a valid log: open ends in `Ok` or
+/// `Err` and never panics. Where it says `Ok`, each index it lists is one that
+/// `create_index` accepts, holds as many entries as a scan of it returns, and a
+/// second open lists the same indexes.
+pub fn check_definitions(input: &[u8]) {
+    let (mode, bytes) = split_mode(input);
+    let mut bytes = bytes.to_vec();
+    if mode & 1 == 1 && bytes.len() >= 4 {
+        let end = bytes.len() - 4;
+        let crc = crc32c(&bytes[..end]);
+        bytes[end..].copy_from_slice(&crc.to_le_bytes());
+    }
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("fuzz.sdb");
+    fs::write(&path, &fixture().log).unwrap();
+    fs::write(definitions_path(&path), &bytes).unwrap();
+    let Ok(db) = Database::open(&path) else {
+        return;
+    };
+    let listed = db.indexes();
+    let other = dir.path().join("other.sdb");
+    let fresh = Database::open(&other).unwrap();
+    for info in &listed {
+        assert!(
+            fresh.create_index(&info.name, info.spec.clone()).is_ok(),
+            "open accepts an index that create_index refuses: {info:?}"
+        );
+        let scanned = db.scan_index(&info.name, ..).unwrap().count();
+        assert_eq!(scanned, info.entries, "{info:?}");
+        assert_eq!(db.count_index(&info.name, ..).unwrap(), info.entries);
+    }
+    drop(db);
+    let again = Database::open(&path).expect("a database that opened once opens again");
+    assert_eq!(
+        again.indexes(),
+        listed,
+        "the second open lists other indexes"
+    );
+}
+
+/// One value of every BSON type, as the fields of a document: the seed of the
+/// fourth target.
+pub fn values_seed() -> Vec<u8> {
+    use segmentum::bson::oid::ObjectId;
+    use segmentum::bson::spec::BinarySubtype;
+    use segmentum::bson::{Binary, Bson, DateTime, JavaScriptCodeWithScope, Regex, Timestamp};
+    let mut d = Document::new();
+    let values = vec![
+        Bson::MinKey,
+        Bson::Null,
+        Bson::Double(f64::NAN),
+        Bson::Double(-0.0),
+        Bson::Double(2.5),
+        Bson::Int32(2),
+        Bson::Int32(-7),
+        Bson::Int64((1 << 53) + 1),
+        Bson::Int64(i64::MIN),
+        Bson::String(String::new()),
+        Bson::String("a".into()),
+        Bson::String("a\0b".into()),
+        Bson::Symbol("a".into()),
+        Bson::Document(doc! {}),
+        Bson::Document(doc! { "a": 1, "b": "x" }),
+        Bson::Array(vec![]),
+        Bson::Array(vec![Bson::Int32(1), Bson::String("z".into())]),
+        Bson::Binary(Binary {
+            subtype: BinarySubtype::Generic,
+            bytes: vec![1, 2, 3],
+        }),
+        Bson::Binary(Binary {
+            subtype: BinarySubtype::Uuid,
+            bytes: vec![0; 16],
+        }),
+        Bson::ObjectId(ObjectId::from_bytes([7; 12])),
+        Bson::Boolean(false),
+        Bson::Boolean(true),
+        Bson::DateTime(DateTime::from_millis(-5)),
+        Bson::Timestamp(Timestamp {
+            time: 9,
+            increment: 1,
+        }),
+        Bson::RegularExpression(Regex {
+            pattern: "^a".try_into().unwrap(),
+            options: "i".try_into().unwrap(),
+        }),
+        Bson::Decimal128("1.5".parse().unwrap()),
+        Bson::JavaScriptCode("f()".into()),
+        Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope {
+            code: "g()".into(),
+            scope: doc! { "x": 1 },
+        }),
+        Bson::Undefined,
+        Bson::MaxKey,
+    ];
+    for (i, v) in values.into_iter().enumerate() {
+        d.insert(format!("f{i}"), v);
+    }
+    d.to_vec().unwrap()
+}
+
+/// The ids of a range of an index, in order.
+fn range_ids<R: std::ops::RangeBounds<segmentum::bson::Bson>>(
+    db: &Database,
+    range: R,
+) -> Vec<String> {
+    let ids = db.index_ids("by_v", range_clone(&range)).unwrap();
+    let scanned: Vec<String> = db
+        .scan_index("by_v", range_clone(&range))
+        .unwrap()
+        .map(|item| item.unwrap().0)
+        .collect();
+    assert_eq!(ids, scanned, "index_ids and scan_index disagree");
+    assert_eq!(
+        db.count_index("by_v", range_clone(&range)).unwrap(),
+        ids.len()
+    );
+    ids
+}
+
+fn range_clone<R: std::ops::RangeBounds<segmentum::bson::Bson>>(
+    range: &R,
+) -> (
+    std::ops::Bound<segmentum::bson::Bson>,
+    std::ops::Bound<segmentum::bson::Bson>,
+) {
+    (range.start_bound().cloned(), range.end_bound().cloned())
+}
+
+/// The input is read as BSON documents, and every field of them is a value to
+/// index. The order the index gives them must hold together: the ranges below
+/// and above any value partition the index in order, a value's own range is
+/// the run between them, the index read backwards is the index read forwards
+/// reversed, and an index built over the documents is the same as one that was
+/// there while they were written.
+pub fn check_index_order(input: &[u8]) {
+    use segmentum::bson::Bson;
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    let (_, bytes) = split_mode(input);
+    let mut values: Vec<Bson> = Vec::new();
+    let mut rest = bytes;
+    while values.len() < 40 && !rest.is_empty() {
+        let Ok(document) = Document::from_reader(&mut rest) else {
+            break;
+        };
+        values.extend(document.into_iter().map(|(_, v)| v));
+    }
+    if values.is_empty() {
+        values = values_from_bytes(bytes);
+    }
+    values.truncate(40);
+
+    let dir = TempDir::new().unwrap();
+    let built = Database::open(dir.path().join("built.sdb")).unwrap();
+    let live = Database::open(dir.path().join("live.sdb")).unwrap();
+    built.set_sync_on_write(false);
+    live.set_sync_on_write(false);
+    live.create_index("by_v", IndexSpec::field("v")).unwrap();
+    let mut stored = Vec::new();
+    for (i, v) in values.iter().enumerate() {
+        let document = doc! { "_id": format!("d{i:02}"), "v": v.clone() };
+        if built.insert(document.clone()).is_ok() {
+            live.insert(document).unwrap();
+            stored.push((format!("d{i:02}"), v.clone()));
+        }
+    }
+    built.create_index("by_v", IndexSpec::field("v")).unwrap();
+
+    let all = range_ids(&built, ..);
+    assert_eq!(all.len(), stored.len());
+    assert_eq!(range_ids(&live, ..), all, "built and live indexes differ");
+    let mut backwards: Vec<String> = built
+        .scan_index("by_v", ..)
+        .unwrap()
+        .rev()
+        .map(|item| item.unwrap().0)
+        .collect();
+    backwards.reverse();
+    assert_eq!(backwards, all, "the index read backwards");
+
+    for (id, x) in &stored {
+        let below = range_ids(&built, (Unbounded, Excluded(x.clone())));
+        let from = range_ids(&built, (Included(x.clone()), Unbounded));
+        let upto = range_ids(&built, (Unbounded, Included(x.clone())));
+        let above = range_ids(&built, (Excluded(x.clone()), Unbounded));
+        let equal = range_ids(&built, (Included(x.clone()), Included(x.clone())));
+        assert_eq!([&below[..], &from[..]].concat(), all, "split below {x:?}");
+        assert_eq!([&upto[..], &above[..]].concat(), all, "split above {x:?}");
+        assert_eq!([&below[..], &equal[..], &above[..]].concat(), all, "{x:?}");
+        assert_eq!(built.ids_by("by_v", x).unwrap(), equal);
+        assert!(equal.contains(id), "{x:?} is not found by its own value");
+        let last = built.scan_index_last("by_v", .., 3).unwrap();
+        let tail: Vec<String> = last.map(|item| item.unwrap().0).collect();
+        assert_eq!(tail, all[all.len().saturating_sub(3)..]);
+    }
+}
+
+/// Values read straight from bytes, so that an input that is no BSON still
+/// gives the fourth target something to order: a type byte, a length and that
+/// many bytes of payload, over and over.
+fn values_from_bytes(bytes: &[u8]) -> Vec<segmentum::bson::Bson> {
+    use segmentum::bson::oid::ObjectId;
+    use segmentum::bson::spec::BinarySubtype;
+    use segmentum::bson::{Binary, Bson, DateTime, Decimal128, Timestamp};
+    let mut values = Vec::new();
+    let mut rest = bytes;
+    while let [kind, len, tail @ ..] = rest {
+        let n = (*len as usize % 12).min(tail.len());
+        let (payload, next) = tail.split_at(n);
+        rest = next;
+        let mut eight = [0u8; 8];
+        for (to, from) in eight.iter_mut().zip(payload) {
+            *to = *from;
+        }
+        let value = match kind % 17 {
+            0 => Bson::Null,
+            1 => Bson::MinKey,
+            2 => Bson::MaxKey,
+            3 => Bson::Int32(i32::from_le_bytes(eight[..4].try_into().unwrap())),
+            4 => Bson::Int64(i64::from_le_bytes(eight)),
+            5 => Bson::Double(f64::from_bits(u64::from_le_bytes(eight))),
+            6 => Bson::String(String::from_utf8_lossy(payload).into_owned()),
+            7 => Bson::Boolean(eight[0] & 1 == 1),
+            8 => Bson::Binary(Binary {
+                subtype: BinarySubtype::from(eight[0] % 3),
+                bytes: payload.get(1..).unwrap_or_default().to_vec(),
+            }),
+            9 => {
+                let mut id = [0u8; 12];
+                for (to, from) in id.iter_mut().zip(payload) {
+                    *to = *from;
+                }
+                Bson::ObjectId(ObjectId::from_bytes(id))
+            }
+            10 => Bson::DateTime(DateTime::from_millis(i64::from_le_bytes(eight))),
+            11 => Bson::Array(payload.iter().map(|b| Bson::Int32(*b as i32)).collect()),
+            12 => Bson::Document(doc! { "a": eight[0] as i32, "b": eight[1] as i32 }),
+            13 => Bson::Timestamp(Timestamp {
+                time: u32::from_le_bytes(eight[..4].try_into().unwrap()),
+                increment: u32::from_le_bytes(eight[4..].try_into().unwrap()),
+            }),
+            14 => Bson::Symbol(String::from_utf8_lossy(payload).into_owned()),
+            15 => {
+                let mut sixteen = [0u8; 16];
+                for (to, from) in sixteen.iter_mut().zip(payload) {
+                    *to = *from;
+                }
+                Bson::Decimal128(Decimal128::from_bytes(sixteen))
+            }
+            _ => Bson::Undefined,
+        };
+        values.push(value);
+    }
+    values
 }
