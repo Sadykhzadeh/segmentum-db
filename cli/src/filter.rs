@@ -530,7 +530,7 @@ impl Query {
         match lookup(doc, &order.path) {
             None => SortKey::Missing,
             Some(RawBsonRef::Null) => SortKey::Null,
-            Some(RawBsonRef::String(s)) => SortKey::Str(s.to_string()),
+            Some(RawBsonRef::String(s) | RawBsonRef::Symbol(s)) => SortKey::Str(s.to_string()),
             Some(RawBsonRef::Document(_)) => SortKey::Doc,
             Some(RawBsonRef::Array(_)) => SortKey::Arr,
             Some(RawBsonRef::ObjectId(id)) => SortKey::Oid(id.bytes()),
