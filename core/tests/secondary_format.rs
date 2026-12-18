@@ -229,3 +229,58 @@ fn a_file_that_breaks_a_rule_of_the_document_is_refused() {
         }
     }
 }
+
+#[test]
+fn a_backup_has_the_same_definitions_and_an_old_copy_loses_its_own() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("src.sdb");
+    let copy = dir.path().join("copy.sdb");
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a", "x": 1 }).unwrap();
+    db.create_index("by_x", IndexSpec::field("x").unique())
+        .unwrap();
+    // Definitions left at the copy's name by an older backup.
+    fs::write(definitions_path(&copy), b"left over").unwrap();
+    db.backup(&copy).unwrap();
+    assert_eq!(
+        fs::read(definitions_path(&copy)).unwrap(),
+        fs::read(definitions_path(&path)).unwrap()
+    );
+    drop(db);
+    assert_eq!(Database::open(&copy).unwrap().indexes().len(), 1);
+
+    // A source without indexes leaves none at the copy's name.
+    let plain = dir.path().join("plain.sdb");
+    drop(Database::open(&plain).unwrap());
+    fs::write(definitions_path(&copy), b"left over").unwrap();
+    Database::open(&plain).unwrap().backup(&copy).unwrap();
+    assert!(!definitions_path(&copy).exists());
+}
+
+#[test]
+fn definitions_and_a_torn_log_are_both_applied_at_open() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("torn.sdb");
+    {
+        let db = Database::open(&path).unwrap();
+        db.create_index("by_x", IndexSpec::field("x")).unwrap();
+        db.insert(doc! { "_id": "a", "x": 1 }).unwrap();
+        db.insert(doc! { "_id": "b", "x": 2 }).unwrap();
+    }
+    let definitions = fs::read(definitions_path(&path)).unwrap();
+    // The last frame is cut in half: a torn write.
+    let len = fs::metadata(&path).unwrap().len();
+    let log = fs::read(&path).unwrap();
+    fs::write(&path, &log[..(len - 10) as usize]).unwrap();
+
+    let db = Database::open(&path).unwrap();
+    assert_eq!(db.count(), 1);
+    assert!(db.recovery().is_some());
+    let infos = db.indexes();
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].entries, 1);
+    assert_eq!(db.ids_by("by_x", &1.into()).unwrap(), ["a"]);
+    assert!(db.ids_by("by_x", &2.into()).unwrap().is_empty());
+    drop(db);
+    assert_eq!(fs::read(definitions_path(&path)).unwrap(), definitions);
+}
