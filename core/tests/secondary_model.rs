@@ -747,6 +747,32 @@ impl Harness {
                 }
             }
 
+            // Every value of the tuple fixed leaves no field to range over: all
+            // of them with nothing to range is the exact match, and a range or one
+            // value more is refused.
+            let whole: Vec<Bson> = (0..paths.len())
+                .map(|_| random_value(&mut self.rng))
+                .collect();
+            let found: Vec<String> = db
+                .scan_index_prefixed(name, &whole, ..)
+                .unwrap()
+                .map(|item| item.unwrap().0)
+                .collect();
+            let want = self.expected_ids(paths, multikey, |v| {
+                whole.iter().zip(v).all(|(p, x)| compare(x, p).is_eq())
+            });
+            assert_eq!(found, want, "{name}: all values fixed {whole:?}");
+            assert!(matches!(
+                db.scan_index_prefixed(name, &whole, Bson::Null..),
+                Err(DbError::InvalidIndex { .. })
+            ));
+            let mut too_many = whole.clone();
+            too_many.push(Bson::Null);
+            assert!(matches!(
+                db.scan_index_prefixed(name, &too_many, ..),
+                Err(DbError::InvalidIndex { .. })
+            ));
+
             // Leading values fixed, the next one in a range.
             for _ in 0..4 {
                 let fixed = self.rng.below(paths.len() as u64) as usize;
