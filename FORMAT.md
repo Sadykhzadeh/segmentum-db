@@ -9,13 +9,20 @@ Format 1 is not compatible with the files of version 0.1, which had no
 signature, no version and no checksums. There is no converter: version 0.1
 files are refused with an explicit message.
 
-A database that is open has up to five other files next to it, named after the
-database file with a suffix appended. None of them holds data that the database
-file does not: `.lock` (empty; the single-process lock, see "Writing"), `.index`
-(the index snapshot, specified at the end of this document), `.index.tmp` (a
-snapshot being written), `.compact` (a compaction being written) and `.torn`
-(bytes cut off the end of a file, see "The sidecar"). Deleting any of them loses
-no data.
+A database that is open has up to seven other files next to it, named after the
+database file with a suffix appended. `.lock` (empty; the single-process lock,
+see "Writing"), `.index` (the index snapshot, specified in "The index snapshot
+file"), `.index.tmp` (a snapshot being written), `.compact` (a compaction being
+written) and `.torn` (bytes cut off the end of a file, see "The sidecar") hold
+nothing that the database file does not, and deleting any of them loses no
+data. `.secondary` (the definitions of the secondary indexes, specified in "The
+index definitions file") and `.secondary.tmp` (the definitions being written)
+are different: the definitions exist nowhere else, so deleting `.secondary`
+loses the list of indexes (never a document), and the database then opens
+without indexes.
+
+A reader of the documents needs only this file, and may ignore all of the
+others.
 
 ## Conventions
 
@@ -479,3 +486,106 @@ with the log is a bad snapshot, not damage to the data: delete it.
 - A new snapshot is written after every compaction (the old one belongs to the
   old id), when asked, when the log has grown by a configured amount since the
   last one, and when the database is closed.
+
+# The index definitions file
+
+The secondary indexes of a database (the library's `create_index`) are not in
+the log: their definitions are in a third file, named after the database file
+with `.secondary` appended (`shop.sdb` gives `shop.sdb.secondary`). It holds only
+what each index is made of (a name, the fields it reads, whether it is unique
+or multikey), never any entries. The entries are built again from the documents
+at every open, so an implementation that does not offer secondary indexes can
+ignore this file and read the log as specified above; the log has no trace of
+the indexes.
+
+Unlike the snapshot, this file is not a cache: the definitions exist nowhere
+else. A file that is there and cannot be used is therefore an error and not a
+reason to start without indexes (see "When the definitions are used"). The
+absence of the file means that there are no indexes.
+
+## Layout
+
+```
++-------------------------------+--------------+
+| BSON document (length bytes)  | file CRC (4) |
++-------------------------------+--------------+
+```
+
+The file is one BSON document, as in the log, followed by the CRC-32C of every
+byte of the document, little-endian. Nothing else is in the file. It is never
+larger than 16 MiB (16,777,216 bytes); a larger file is refused before it is
+read.
+
+The document has these fields, in this order as written (a reader takes them in
+any order, and if a name is repeated the last value counts, as in any BSON
+document read into a map; a writer never repeats one):
+
+| Field         | BSON type | Value                                                    |
+|---------------|-----------|----------------------------------------------------------|
+| `segmentum`   | string    | `"secondary indexes"`                                    |
+| `version`     | int32     | `1`                                                      |
+| `indexes`     | array     | one document for each index, in no order a reader may rely on; empty if there are none |
+
+Each element of `indexes` is a document with exactly these fields (in this
+order as written):
+
+| Field      | BSON type | Value                                                     |
+|------------|-----------|-----------------------------------------------------------|
+| `name`     | string    | 1 to 128 bytes of UTF-8, with no control character (a code point below U+0020, U+007F, or U+0080 to U+009F); no two indexes have the same name (compared bytewise) |
+| `fields`   | array     | one or more strings: the dotted paths of the fields the index reads, in order. A path has no empty part (`a..b`, `.a`, `a.` are refused), no NUL byte, and no path is named twice in one index |
+| `unique`   | boolean   | `true` if two documents may not have the same key         |
+| `multikey` | boolean   | `true` if an array in the field is indexed element by element; only for an index of one field |
+
+A document written by the reference implementation for an index named `by_email`
+on `email`, unique:
+
+```
+{ "segmentum": "secondary indexes", "version": 1,
+  "indexes": [ { "name": "by_email", "fields": ["email"], "unique": true, "multikey": false } ] }
+```
+
+followed by its 4-byte checksum. What the keys of an index are and how they sort
+is the library's business (see the README, "Secondary indexes") and is not part
+of the file: the definitions say what to build, and a different order or key
+encoding would not make a different file.
+
+## When the definitions are used
+
+A reader that builds indexes refuses to open the database, as corrupted data
+(and does not modify any file), if any of these holds for the file:
+
+1. it is longer than 16 MiB or shorter than 4 bytes;
+2. the CRC-32C of all but its last 4 bytes is not the stored one;
+3. the bytes before the checksum are not exactly one well-formed BSON document
+   (bytes after the document are refused too);
+4. the document has a field other than `segmentum`, `version` and `indexes`,
+   or an element of `indexes` has a field other than the four above (a field it
+   does not know could change what the indexes are, so it is not skipped);
+5. `segmentum` is not the string above, or `version` is not an int32 equal to 1
+   (another number is a format this reader does not know);
+6. `indexes` is not an array of documents, or an element lacks one of the four
+   fields or has one of the wrong type (`unique` and `multikey` are booleans, not
+   numbers);
+7. a name breaks the rule above, or is used twice;
+8. an index has no field, a path breaks the rules above, or `multikey` is true
+   with other than one field.
+
+Otherwise the definitions are the elements in order, and the indexes are built
+from the documents of the database after the log is open. If the documents break
+a unique index (two have the same value), the database does not open, and the
+message names the file to delete to open it without indexes. The other files of
+the database are not touched.
+
+## Writing
+
+- The definitions are written whenever an index is created or dropped, in full:
+  to `shop.sdb.secondary.tmp`, which is synced and then renamed over the
+  definitions file, and the directory is synced where the platform supports it.
+  A crash or an error at any point leaves the old file or the new one; a
+  leftover temporary file is never read and is overwritten by the next write.
+- Dropping the last index writes a file with an empty `indexes` array and does
+  not delete the file.
+- Compaction does not change the definitions: they do not mention offsets or
+  the database id, so they stay valid for the new file.
+- A backup writes the definitions of the copy beside it, and first removes the
+  definitions of an older copy at that name.
