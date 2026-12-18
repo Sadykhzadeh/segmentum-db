@@ -72,6 +72,12 @@ fn compare(wild: bool, seed: u64, docs: u64) -> usize {
         without.put(d).unwrap();
     }
     with.create_index("ia", IndexSpec::field("a")).unwrap();
+    if !wild {
+        // Without arrays, documents and binary data the index gives the order,
+        // so the comparison below is of the index path and not of two sorts.
+        let said = run(&with, "explain select * order by a limit 5");
+        assert!(said.starts_with("index ia, order by a"), "{said}");
+    }
     let mut from_index = 0;
     for limit in [1, 2, 3, 5, 9, 20, 60, 1000] {
         for dir in ["", " desc", " asc"] {
@@ -111,6 +117,9 @@ fn a_database_with_tied_values_keeps_the_ids_in_order() {
         "select * order by a limit 75",
         "select * order by a desc limit 76",
         "select order by a desc",
+        // A limit equal to the number of entries.
+        "select * order by a limit 300",
+        "select * order by a desc limit 300",
     ] {
         assert_eq!(run(&with, line), run(&without, line), "{line}");
     }
