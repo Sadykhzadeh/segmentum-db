@@ -9,6 +9,15 @@ use bson::doc;
 use segmentum::Database;
 use tempfile::tempdir;
 
+/// The tests run one at a time: a child process started while another test holds
+/// the database's lock inherits the lock until it executes, which makes its release
+/// late and a test that checks the file right after the release flaky.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn cli(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_segmentum"))
         .args(args)
@@ -47,6 +56,7 @@ fn names_in(dir: &Path) -> Vec<String> {
 
 #[test]
 fn a_clean_file_verifies() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
     database(&path);
@@ -65,6 +75,7 @@ fn a_clean_file_verifies() {
 
 #[test]
 fn a_file_that_open_refuses_can_still_be_verified() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
     database(&path);
@@ -92,6 +103,7 @@ fn a_file_that_open_refuses_can_still_be_verified() {
 
 #[test]
 fn a_torn_tail_is_reported_and_not_cut() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
     database(&path);
@@ -118,6 +130,7 @@ fn a_torn_tail_is_reported_and_not_cut() {
 
 #[test]
 fn a_file_that_is_not_a_database_is_reported() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = dir.path().join("notes.txt");
     fs::write(
@@ -140,6 +153,7 @@ fn a_file_that_is_not_a_database_is_reported() {
 
 #[test]
 fn a_missing_file_is_an_error_and_is_not_created() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = dir.path().join("absent.sdb");
 
@@ -150,6 +164,7 @@ fn a_missing_file_is_an_error_and_is_not_created() {
 
 #[test]
 fn verify_cannot_be_combined_with_a_script() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
     database(&path);
@@ -170,6 +185,7 @@ fn verify_cannot_be_combined_with_a_script() {
 /// damage that `open` refuses.
 #[test]
 fn an_unfinished_header_is_not_said_to_be_refused() {
+    let _serial = serial();
     let dir = tempdir().unwrap();
     for bytes in [vec![], vec![0u8; 20], vec![0u8; 32]] {
         let path = dir.path().join("short.sdb");
