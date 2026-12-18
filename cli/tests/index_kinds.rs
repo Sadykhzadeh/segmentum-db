@@ -244,3 +244,75 @@ fn random_expressions_give_the_same_rows_with_and_without_indexes() {
     }
     assert!(used > 100, "the index was used only {used} times");
 }
+
+#[test]
+fn numbers_at_the_limits_are_found_through_an_index_as_by_a_scan() {
+    let dir = tempdir().unwrap();
+    let (with, without) = pair(dir.path());
+    let extremes = [
+        Bson::Int32(i32::MIN),
+        Bson::Int32(i32::MAX),
+        Bson::Int64(i64::MIN),
+        Bson::Int64(i64::MAX),
+        Bson::Int64(i64::MAX - 1),
+        Bson::Int64(1 << 53),
+        Bson::Int64((1 << 53) + 1),
+        Bson::Double(9_007_199_254_740_992.0),
+        Bson::Double(9_223_372_036_854_775_808.0),
+        Bson::Double(-9_223_372_036_854_775_808.0),
+        Bson::Double(f64::MAX),
+        Bson::Double(f64::MIN),
+        Bson::Double(f64::INFINITY),
+        Bson::Double(f64::NEG_INFINITY),
+        Bson::Double(f64::NAN),
+        Bson::Double(0.0),
+        Bson::Double(-0.0),
+        Bson::Int32(0),
+        Bson::Double(f64::MIN_POSITIVE),
+        Bson::Double(5e-324),
+    ];
+    for n in 0..300 {
+        let mut d = doc! { "_id": format!("x{n:03}"), "n": format!("s{n}") };
+        if let Some(v) = extremes.get(n) {
+            d.insert("n", v.clone());
+        }
+        with.put(d.clone()).unwrap();
+        without.put(d).unwrap();
+    }
+    with.create_index("i", IndexSpec::field("n")).unwrap();
+    let literals = [
+        "-9223372036854775808",
+        "9223372036854775807",
+        "9223372036854775806",
+        "9007199254740992",
+        "9007199254740993",
+        "9223372036854775808.0",
+        "-9223372036854775808.0",
+        "1e308",
+        "-1.7976931348623157e308",
+        "0",
+        "0.0",
+        "-0.0",
+        "5e-324",
+        "2.2250738585072014e-308",
+        "{\"$numberDouble\":\"NaN\"}",
+        "{\"$numberDouble\":\"Infinity\"}",
+        "{\"$numberDouble\":\"-Infinity\"}",
+        "{\"$numberLong\":\"9223372036854775807\"}",
+        "{\"$numberDecimal\":\"9007199254740993\"}",
+    ];
+    let mut used = 0;
+    for lit in literals {
+        for op in ["=", "<", "<=", ">", ">="] {
+            let line = format!("select * where n {op} {lit}");
+            assert_eq!(run(&with, &line), run(&without, &line), "{line}");
+            let line = format!("count where n {op} {lit} and n {op} {lit}");
+            assert_eq!(run(&with, &line), run(&without, &line), "{line}");
+            let explain = run(&with, &format!("explain select * where n {op} {lit}"));
+            if explain.starts_with("index") {
+                used += 1;
+            }
+        }
+    }
+    assert!(used > 30, "the index was used only {used} times");
+}
