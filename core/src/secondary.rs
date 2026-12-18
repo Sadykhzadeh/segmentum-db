@@ -543,6 +543,21 @@ impl Secondary {
         })
     }
 
+    /// The first `n` ids of [`range`](Self::range), in the same order, found
+    /// from the start without walking the rest of the range.
+    pub(crate) fn range_first<R: RangeBounds<Bson>>(
+        &self,
+        name: &str,
+        prefix: &[Bson],
+        bounds: &R,
+        n: usize,
+    ) -> Result<Vec<&str>> {
+        Ok(match self.locate(name, prefix, bounds)? {
+            Some((index, lower, upper)) => index.ids(&lower, &upper).take(n).collect(),
+            None => Vec::new(),
+        })
+    }
+
     /// The last `n` ids of [`range`](Self::range), in the same order, found
     /// from the end without walking the rest of the range.
     pub(crate) fn range_last<R: RangeBounds<Bson>>(

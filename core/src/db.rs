@@ -2993,6 +2993,54 @@ impl Database {
         Ok(Scan::new(Arc::clone(&state.files), entries))
     }
 
+    /// The first `n` documents of [`Database::scan_index`] for the same
+    /// `bounds`, in the same order (`.rev()` reads them the other way). The
+    /// mirror of [`Database::scan_index_last`]: it walks the index from the
+    /// start of the range and copies `n` entries, where
+    /// `scan_index(..).take(n)` first copies every entry of the range, so the
+    /// first few of a large index cost the same as of a small one. The scan is
+    /// a snapshot like that of [`Database::scan_index`], and `.raw()` works.
+    ///
+    /// ```
+    /// use bson::{Bson, doc};
+    /// use segmentum::{Database, IndexSpec, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// let db = Database::open(dir.path().join("scores.sdb"))?;
+    /// db.create_index("by_score", IndexSpec::field("score"))?;
+    /// for (id, score) in [("a", 30), ("b", 10), ("c", 20), ("d", 10)] {
+    ///     db.insert(doc! { "_id": id, "score": score })?;
+    /// }
+    /// // The two lowest scores, ties in order of id.
+    /// let lowest: Vec<String> = db
+    ///     .scan_index_first("by_score", .., 2)?
+    ///     .map(|item| item.map(|(id, _)| id))
+    ///     .collect::<Result<_>>()?;
+    /// assert_eq!(lowest, ["b", "d"]);
+    /// assert!(db.scan_index_first("missing", .., 2).is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::NoSuchIndex`].
+    pub fn scan_index_first<R: RangeBounds<Bson>>(
+        &self,
+        name: &str,
+        bounds: R,
+        n: usize,
+    ) -> Result<Scan> {
+        let state = self.read_state();
+        let ids = state.secondary.range_first(name, &[], &bounds, n)?;
+        let entries = Taken::from_entries(
+            ids.into_iter()
+                .filter_map(|id| state.index.get_key_value(id)),
+        );
+        Ok(Scan::new(Arc::clone(&state.files), entries))
+    }
+
     /// The last `n` documents of [`Database::scan_index`] for the same
     /// `bounds`, still in the order of the value and then of the id (`.rev()`
     /// gives the newest first). `scan_index(..).rev().take(n)` copies every

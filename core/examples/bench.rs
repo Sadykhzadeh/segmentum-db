@@ -1238,6 +1238,22 @@ impl Bench {
             t.elapsed().as_secs_f64() / 20.0
         });
         time_line("scan_index_last(.., 10)", &secs);
+        let secs = measure(self.runs, || {
+            let t = Instant::now();
+            for _ in 0..20 {
+                assert_eq!(db.scan_index("by_age", ..).unwrap().take(5).count(), 5);
+            }
+            t.elapsed().as_secs_f64() / 20.0
+        });
+        time_line("scan_index(..).take(5)", &secs);
+        let secs = measure(self.runs, || {
+            let t = Instant::now();
+            for _ in 0..20 {
+                assert_eq!(db.scan_index_first("by_age", .., 5).unwrap().count(), 5);
+            }
+            t.elapsed().as_secs_f64() / 20.0
+        });
+        time_line("scan_index_first(.., 5)", &secs);
 
         let rounds = 20_000.min(total);
         let secs = measure(self.runs, || {

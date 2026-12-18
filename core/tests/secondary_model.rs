@@ -814,8 +814,20 @@ impl Harness {
                     assert_eq!(db.count_index(name, bounds.clone()).unwrap(), want.len());
                     assert_eq!(db.index_ids(name, bounds.clone()).unwrap(), want);
                     let n = self.rng.below(4) as usize;
+                    let first_scan = db.scan_index_first(name, bounds.clone(), n).unwrap();
+                    assert_eq!(first_scan.len(), want.len().min(n));
+                    let first: Vec<String> = first_scan.map(|item| item.unwrap().0).collect();
+                    assert_eq!(first, want[..want.len().min(n)], "{name}: first {n}");
+                    let mut back: Vec<String> = db
+                        .scan_index_first(name, bounds.clone(), n)
+                        .unwrap()
+                        .rev()
+                        .map(|item| item.unwrap().0)
+                        .collect();
+                    back.reverse();
+                    assert_eq!(back, first, "{name}: first {n} reversed");
                     let last: Vec<String> = db
-                        .scan_index_last(name, bounds, n)
+                        .scan_index_last(name, bounds.clone(), n)
                         .unwrap()
                         .map(|item| item.unwrap().0)
                         .collect();
