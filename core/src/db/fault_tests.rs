@@ -627,6 +627,48 @@ fn every_point_of_a_backup() {
     }
 }
 
+/// A backup of a database with an index that fails at any one point leaves at
+/// most one state with the new data and no definitions beside it, the one in
+/// which the rename of the definitions itself fails: the definitions are
+/// written before the data replaces the old copy, not after.
+#[test]
+fn a_failed_backup_leaves_the_new_data_with_its_definitions() {
+    let base = base(true);
+    let prepare = || {
+        let (dir, _path, db) = base.fresh(true);
+        db.create_index("by_v", IndexSpec::field("v")).unwrap();
+        let dest = dir.path().join("copy.sdb");
+        (dir, db, dest)
+    };
+    let (dir, db, dest) = prepare();
+    db.io.reset();
+    db.backup(&dest).unwrap();
+    let n = db.io.seen();
+    let new_bytes = fs::read(&dest).unwrap();
+    assert!(secondary::path_of(&dest).exists());
+    drop((dir, db));
+
+    let mut bare = Vec::new();
+    for point in 0..n {
+        let (_dir, db, dest) = prepare();
+        db.io.reset();
+        db.io.fail_at(&[point], false);
+        let result = db.backup(&dest);
+        db.io.stop_failing();
+        assert!(result.is_err(), "point {point}: the failure was swallowed");
+        if dest.exists()
+            && fs::read(&dest).unwrap() == new_bytes
+            && !secondary::path_of(&dest).exists()
+        {
+            bare.push(point);
+        }
+    }
+    assert!(
+        bare.len() <= 1,
+        "new data without its definitions after a failure at points {bare:?} of {n}"
+    );
+}
+
 /// A database that stopped accepting writes can still be backed up, and the
 /// copy holds everything that was committed.
 #[test]

@@ -1472,6 +1472,11 @@ impl Database {
             }
             self.io.sync_all(&file)?;
             drop(file);
+            // The definitions are written before anything of the old copy is
+            // replaced, so that a write that fails leaves it as it was.
+            if !definitions.is_empty() {
+                write_definitions_temp(&self.io, dest, &definitions)?;
+            }
             // The copy keeps the secondary indexes of the original, and only
             // theirs: the definitions of an older backup go first, so that no
             // point leaves the new data beside them (a copy without indexes
@@ -1481,6 +1486,10 @@ impl Database {
                 _ => {}
             }
             self.io.rename(&partial, dest)?;
+            if !definitions.is_empty() {
+                let target = secondary::path_of(dest);
+                self.io.rename(&secondary::temp_path_of(dest), &target)?;
+            }
 
             let file = self.io.open(
                 OpenOptions::new().create(true).write(true).truncate(true),
@@ -1491,14 +1500,12 @@ impl Database {
             drop(file);
             self.io.rename(&snapshot_temp, &snapshot::path_of(dest))?;
             self.io.sync_dir(dest)?;
-            if !definitions.is_empty() {
-                write_definitions(&self.io, dest, &definitions)?;
-            }
             Ok(len)
         })();
         if result.is_err() {
             let _ = remove_file(&partial);
             let _ = remove_file(&snapshot_temp);
+            let _ = remove_file(secondary::temp_path_of(dest));
         }
         result
     }
@@ -3202,11 +3209,10 @@ fn dead_bytes(state: &State) -> u64 {
 }
 
 /// Writes the definitions of the secondary indexes of the database at
-/// `db_path`: to a temporary file, flushed, then renamed over the old file.
-fn write_definitions(io: &Io, db_path: &Path, defs: &[(String, IndexSpec)]) -> Result<()> {
+/// `db_path` to a temporary file, flushed.
+fn write_definitions_temp(io: &Io, db_path: &Path, defs: &[(String, IndexSpec)]) -> Result<()> {
     let bytes = secondary::encode_definitions(defs);
     let temp = secondary::temp_path_of(db_path);
-    let target = secondary::path_of(db_path);
     let result = (|| -> Result<()> {
         let file = io.open(
             OpenOptions::new().create(true).write(true).truncate(true),
@@ -3214,7 +3220,21 @@ fn write_definitions(io: &Io, db_path: &Path, defs: &[(String, IndexSpec)]) -> R
         )?;
         io.write_definitions(&file, &bytes)?;
         io.sync_all(&file)?;
-        drop(file);
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = remove_file(&temp);
+    }
+    result
+}
+
+/// Replaces the file of definitions of the database at `db_path`: written to a
+/// temporary file, flushed, then renamed over the old file.
+fn write_definitions(io: &Io, db_path: &Path, defs: &[(String, IndexSpec)]) -> Result<()> {
+    let temp = secondary::temp_path_of(db_path);
+    let target = secondary::path_of(db_path);
+    write_definitions_temp(io, db_path, defs)?;
+    let result = (|| -> Result<()> {
         io.rename(&temp, &target)?;
         io.sync_dir(&target)?;
         Ok(())

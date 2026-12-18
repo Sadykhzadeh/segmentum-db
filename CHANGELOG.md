@@ -24,6 +24,7 @@ The library's changes are additions, one of them a new `DbError` variant (the en
 - `Database::open` keeps a relative path as an absolute one. After the process changed its working directory, the index snapshot, the file a compaction writes and the files of a checkpoint were written in the new directory instead of beside the database.
 
 ### Command-line tool
+- A `backup` of a database with indexes writes the copy's definitions before it replaces the old copy, not after: when that write failed (a full disk), the destination already held the new documents with no indexes while `backup` returned an error.
 - The planner counts the range of an index with `count_index` instead of copying it with `scan_index` to take its length, so a `where` whose range is too wide for the index no longer pays for the copy: 20 `explain count where n > 20000` over 100,000 documents took about 140 to 190 ms more than the open alone, and now under 20 ms (release, medians of 9 sessions, noisy machine); a selective range is unchanged.
 - `explain` refuses what the command it explains refuses, with the same message (`explain scan where ...` without a prefix, `explain select <id> where ...`, `explain count ... order by ...`), where it printed a plan for a line that then failed.
 
