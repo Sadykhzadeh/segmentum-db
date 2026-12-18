@@ -485,7 +485,9 @@ with the log is a bad snapshot, not damage to the data: delete it.
   by the next write.
 - A new snapshot is written after every compaction (the old one belongs to the
   old id), when asked, when the log has grown by a configured amount since the
-  last one, and when the database is closed.
+  last one, when the database is closed with `close`, and (best effort) when it
+  is dropped, but only if the log has grown by 64 KiB or more since the last
+  snapshot: a file that was just opened and written a little has no snapshot.
 
 # The index definitions file
 
