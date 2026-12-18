@@ -2079,7 +2079,10 @@ impl Database {
     /// mutex (a write, `compact`, `delete_prefix`, `delete_range` or
     /// `subscribe`), which would wait for itself. Reads from inside it are
     /// fine. The document's `_id` is kept, first, whatever `f` does with it.
-    /// If `f` panics, nothing is written.
+    /// If `f` panics, nothing is written. If `f` leaves the document as it was,
+    /// the document is written again all the same: the log grows by a record,
+    /// and a subscriber gets a [`Changed::Put`]. There is no way to give up
+    /// from inside `f`; to skip a write, read with [`Database::find`] first.
     ///
     /// ```
     /// use bson::doc;
