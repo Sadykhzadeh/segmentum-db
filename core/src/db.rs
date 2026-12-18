@@ -3005,10 +3005,7 @@ impl Database {
     ) -> Result<Scan> {
         let state = self.read_state();
         let ids = state.secondary.range(name, prefix, &bounds)?;
-        let entries = Taken::from_entries(
-            ids.into_iter()
-                .filter_map(|id| state.index.get_key_value(id)),
-        );
+        let entries = Taken::from_ids(&state.index, &ids);
         Ok(Scan::new(Arc::clone(&state.files), entries))
     }
 
@@ -3348,6 +3345,15 @@ pub struct Scan {
 /// The most a scan reads ahead in one call.
 const READ_AHEAD: usize = 64 * 1024;
 
+/// The fewest ids in a run for `Taken::from_ids` to walk the primary index
+/// along it instead of looking each id up.
+const DENSE_RUN_MIN: usize = 64;
+
+/// A run is walked when it is at least one in this many of the documents: the
+/// walk then passes at most this many entries for each one it takes, at a
+/// fraction of the cost of a lookup each.
+const DENSE_RUN_SHARE: usize = 32;
+
 /// The entries a scan took from the index, in key order, with all their ids
 /// in one buffer. Taking them under the read lock is then a copy of the bytes
 /// of the ids, with no allocation per id, and a scan that is dropped early, as
@@ -3361,6 +3367,45 @@ struct Taken {
 }
 
 impl Taken {
+    /// The entries of `ids`, in their order, for those that are in `index`.
+    ///
+    /// Looking up an id costs a descent of the tree with a cache miss for each
+    /// key it compares. The ids an index gives are in order of id within one
+    /// value, so when such a run is a good part of the database its entries are
+    /// read by walking the primary index once along the run, which costs a few
+    /// nanoseconds for each entry it passes instead.
+    fn from_ids(index: &Index, ids: &[&str]) -> Self {
+        let mut taken = Taken::default();
+        let mut start = 0;
+        while start < ids.len() {
+            let mut end = start + 1;
+            while end < ids.len() && ids[end - 1] < ids[end] {
+                end += 1;
+            }
+            let run = &ids[start..end];
+            if run.len() >= DENSE_RUN_MIN && run.len() * DENSE_RUN_SHARE >= index.len() {
+                let bounds = (Bound::Included(run[0]), Bound::Included(run[run.len() - 1]));
+                let mut walk = index.range::<str, _>(bounds).peekable();
+                for id in run {
+                    while walk.next_if(|(key, _)| key.as_str() < *id).is_some() {}
+                    if let Some((key, entry)) = walk.next_if(|(key, _)| key.as_str() == *id) {
+                        taken.ids.push_str(key);
+                        taken.items.push((taken.ids.len(), *entry));
+                    }
+                }
+            } else {
+                for id in run {
+                    if let Some((key, entry)) = index.get_key_value(*id) {
+                        taken.ids.push_str(key);
+                        taken.items.push((taken.ids.len(), *entry));
+                    }
+                }
+            }
+            start = end;
+        }
+        taken
+    }
+
     fn from_entries<'a>(entries: impl Iterator<Item = (&'a String, &'a IndexEntry)>) -> Self {
         let mut taken = Taken::default();
         for (id, entry) in entries {
