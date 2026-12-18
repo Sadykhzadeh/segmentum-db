@@ -1008,20 +1008,18 @@ const INDEX_SHARE: usize = 5;
 
 /// The index a `where` can start from, if there is one and its range is small
 /// enough to pay: an equality is preferred to a range. Gives the index and its
-/// documents.
-fn pick_index(
-    db: &Database,
-    query: &Query,
-) -> Result<Option<(IndexChoice, segmentum::Scan)>, DbError> {
+/// number of documents in its range, which is counted in the index and not
+/// copied out of it.
+fn pick_index(db: &Database, query: &Query) -> Result<Option<(IndexChoice, usize)>, DbError> {
     let choices = query.index_choices(&db.indexes());
     let first = choices.iter().position(|c| c.what.starts_with('='));
     let order = first.into_iter().chain(0..choices.len());
     let total = db.count();
     for at in order {
         let choice = &choices[at];
-        let scan = db.scan_index(&choice.name, choice.bounds.clone())?;
-        if scan.len() * INDEX_SHARE <= total {
-            return Ok(Some((choice.clone(), scan)));
+        let count = db.count_index(&choice.name, choice.bounds.clone())?;
+        if count * INDEX_SHARE <= total {
+            return Ok(Some((choice.clone(), count)));
         }
     }
     Ok(None)
@@ -1032,8 +1030,9 @@ fn pick_index(
 /// the result is the one a full scan gives.
 fn candidates(db: &Database, prefix: Option<&str>, query: &Query) -> Result<Source, CommandError> {
     let prefix = prefix.unwrap_or("");
-    if let Some((_, scan)) = pick_index(db, query)? {
-        let mut docs = scan
+    if let Some((choice, _)) = pick_index(db, query)? {
+        let mut docs = db
+            .scan_index(&choice.name, choice.bounds.clone())?
             .raw()
             .filter(|item| item.as_ref().map_or(true, |(id, _)| id.starts_with(prefix)))
             .collect::<Result<Vec<_>, DbError>>()?;
@@ -1091,12 +1090,12 @@ fn handle_explain(db: &Database, args: &str) -> Result<String, CommandError> {
         }
     }
     Ok(match pick_index(db, &query)? {
-        Some((choice, scan)) => format!(
+        Some((choice, count)) => format!(
             "index {}, {} (on {}): {} of {} documents are read, and the other conditions are tested on each",
             one_line(&choice.name),
             one_line(&choice.what),
             one_line(&choice.field),
-            scan.len(),
+            count,
             db.count()
         ),
         None => "full scan".to_string(),
