@@ -505,6 +505,18 @@ impl Query {
         self.expr.is_some()
     }
 
+    /// The field of the `order by` and whether it is `desc`, if it is the
+    /// name of one top-level field (the only kind an index can order).
+    pub fn order_field(&self) -> Option<(&str, bool)> {
+        let order = self.order.as_ref()?;
+        match order.path.as_slice() {
+            [name] if !name.contains('.') && name.parse::<usize>().is_err() => {
+                Some((name.as_str(), order.desc))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether the matches have to be ordered, and so all kept.
     pub fn is_ordered(&self) -> bool {
         self.order.is_some()
