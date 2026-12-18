@@ -2931,7 +2931,9 @@ impl Database {
     /// The documents whose field in the index `name` is `value`, in order of
     /// id, as a [`Scan`] of the snapshot at the time of the call. Numbers are
     /// equal when their values are, whatever their types: `Int32(5)` finds a
-    /// `Double(5.0)`.
+    /// `Double(5.0)`. On a compound index the one value is the first field of
+    /// the tuple, so this finds every document that has it, whatever its other
+    /// fields are (see [`Database::find_by_values`]).
     ///
     /// # Errors
     ///
