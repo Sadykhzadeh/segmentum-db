@@ -64,3 +64,37 @@ fn documented_bytes_open_and_verify() {
     assert_eq!((report.frames, report.puts, report.deletes), (2, 1, 1));
     assert_eq!(Database::open(&path).unwrap().count(), 0);
 }
+
+/// The snapshot of the example in FORMAT.md: no entries, the log covered to its
+/// end (100), the second frame starting at 76 and its trailer CRC as the anchor.
+#[test]
+fn the_documented_snapshot_of_the_example() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("example.sdb");
+    fs::write(&path, EXAMPLE).unwrap();
+    let db = Database::open(&path).unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+
+    let snapshot = fs::read(dir.path().join("example.sdb.index")).unwrap();
+    assert_eq!(snapshot.len(), 60);
+    assert_eq!(
+        &snapshot[..8],
+        &[0x89, b'S', b'E', b'X', 0x0d, 0x0a, 0x1a, 0]
+    );
+    assert_eq!(&snapshot[8..12], &1u32.to_le_bytes());
+    assert_eq!(&snapshot[12..16], &0u32.to_le_bytes());
+    assert_eq!(&snapshot[16..24], &EXAMPLE_ID.to_le_bytes());
+    assert_eq!(&snapshot[24..32], &100u64.to_le_bytes());
+    assert_eq!(&snapshot[32..40], &76u64.to_le_bytes());
+    assert_eq!(&snapshot[40..44], &[0x14, 0x2d, 0xf4, 0xa6]);
+    assert_eq!(&snapshot[44..52], &0u64.to_le_bytes());
+    assert_eq!(
+        &snapshot[52..56],
+        &crc32c::crc32c(&snapshot[..52]).to_le_bytes()
+    );
+    assert_eq!(
+        &snapshot[56..],
+        &crc32c::crc32c(&snapshot[..56]).to_le_bytes()
+    );
+}
