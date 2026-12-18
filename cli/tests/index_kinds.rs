@@ -316,3 +316,38 @@ fn numbers_at_the_limits_are_found_through_an_index_as_by_a_scan() {
     }
     assert!(used > 30, "the index was used only {used} times");
 }
+
+#[test]
+fn explain_names_the_index_for_scan_and_count_and_says_full_scan_for_a_wide_range() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("x.sdb")).unwrap();
+    for n in 0..100 {
+        db.put(doc! { "_id": format!("p{n:03}"), "n": n, "a.b": n, "x": { "y.z": 1, "w": { "v": n } } })
+            .unwrap();
+    }
+    db.create_index("i", IndexSpec::field("n")).unwrap();
+    let tail = ": 10 of 100 documents are read, and the other conditions are tested on each";
+    assert_eq!(
+        run(&db, "explain scan p0 where n >= 90"),
+        format!("index i, range >= 90 (on n){tail}")
+    );
+    assert_eq!(
+        run(&db, "explain count where n >= 90 limit 3"),
+        format!("index i, range >= 90 (on n){tail}")
+    );
+    // Half of the documents: a full scan reads them faster.
+    assert_eq!(run(&db, "explain select * where n >= 50"), "full scan");
+    assert_eq!(run(&db, "explain scan p where n >= 21"), "full scan");
+    assert_eq!(
+        run(&db, "explain count where n >= 80"),
+        "index i, range >= 80 (on n): 20 of 100 documents are read, and the other conditions are tested on each"
+    );
+
+    // Names with dots are shown as written and read as one name.
+    assert_eq!(
+        run(&db, "select p007 fields \"a.b\", x.w.v"),
+        "{\"_id\":\"p007\",\"a.b\":7,\"x.w.v\":7}"
+    );
+    let table = run(&db, "select * where n = 7 fields \"a.b\", x.w.v");
+    assert!(table.contains("a.b: 7, x.w.v: 7"), "{table}");
+}
