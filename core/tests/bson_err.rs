@@ -9,8 +9,9 @@ fn crc(b: &[u8]) -> [u8; 4] {
     crc32c::crc32c(b).to_le_bytes()
 }
 
-#[test]
-fn a_record_with_good_checksums_and_bad_bson_is_a_bson_error_on_decode() {
+/// A file whose one record, "a", has good checksums and a document that is not
+/// valid BSON.
+fn file_with_a_bad_document() -> Vec<u8> {
     // header
     let mut f = Vec::new();
     f.extend_from_slice(&[0x89, 0x53, 0x45, 0x47, 0x0d, 0x0a, 0x1a, 0x00]);
@@ -37,6 +38,12 @@ fn a_record_with_good_checksums_and_bad_bson_is_a_bson_error_on_decode() {
     f.extend_from_slice(&fh);
     f.extend_from_slice(&op);
     f.extend_from_slice(&crc(&chain));
+    f
+}
+
+#[test]
+fn a_record_with_good_checksums_and_bad_bson_is_a_bson_error_on_decode() {
+    let f = file_with_a_bad_document();
     let dir = tempdir().unwrap();
     let path = dir.path().join("b.sdb");
     std::fs::write(&path, &f).unwrap();
@@ -50,4 +57,17 @@ fn a_record_with_good_checksums_and_bad_bson_is_a_bson_error_on_decode() {
     assert!(matches!(scanned, Err(DbError::Bson(_))));
     db.compact().unwrap();
     assert!(db.find_raw("a").unwrap().is_some());
+}
+
+#[test]
+fn an_index_that_cannot_read_a_document_names_it() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("b.sdb");
+    std::fs::write(&path, file_with_a_bad_document()).unwrap();
+    let db = Database::open(&path).unwrap();
+    let e = db
+        .create_index("by_z", segmentum::IndexSpec::field("z"))
+        .unwrap_err();
+    assert!(matches!(e, DbError::InvalidDocument(_)), "{e:?}");
+    assert!(e.to_string().contains("the document 'a'"), "{e}");
 }

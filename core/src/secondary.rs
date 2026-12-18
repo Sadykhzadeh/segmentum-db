@@ -692,6 +692,12 @@ impl Building {
             let keys = match index_keys(doc, &self.index.spec) {
                 Ok(keys) => keys,
                 Err(e) => {
+                    let e = match e {
+                        DbError::InvalidDocument(reason) => DbError::InvalidDocument(format!(
+                            "the document '{id}' cannot be indexed: {reason}"
+                        )),
+                        other => other,
+                    };
                     self.failed = Some((base + offset as u64, e));
                     return;
                 }
