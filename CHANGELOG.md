@@ -24,6 +24,7 @@ The library's changes are additions, one of them a new `DbError` variant (the en
 - `Database::open` keeps a relative path as an absolute one. After the process changed its working directory, the index snapshot, the file a compaction writes and the files of a checkpoint were written in the new directory instead of beside the database.
 
 ### Command-line tool
+- `explain` refuses what the command it explains refuses, with the same message (`explain scan where ...` without a prefix, `explain select <id> where ...`, `explain count ... order by ...`), where it printed a plan for a line that then failed.
 
 - `index create <name> on <field> [unique]`, `index drop <name>` and `indexes` manage the library's secondary indexes. A unique index that cannot be created names the two documents that have the same value; both commands that change an index are refused under `--read-only`.
 - `where` takes `<field> any (<conditions>)`, true when an item of the array in the field is a document that the conditions match, all on the same item (`items any (sku = "a" and qty >= 5)`); it nests, and items that are not documents never match.

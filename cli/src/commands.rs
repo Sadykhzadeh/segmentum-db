@@ -827,6 +827,10 @@ fn relaxed_json(value: bson::Bson) -> serde_json::Value {
     }
 }
 
+const SELECT_CLAUSES_USAGE: &str = "select [*] [where <conditions>] [order by <field> [desc]] [fields <fields>] [limit N]; only fields goes with an id (quote an id that contains the words)";
+const COUNT_CLAUSES_USAGE: &str =
+    "count [<prefix>] [where <conditions>] [limit N] (order by and fields are for select and scan)";
+
 fn handle_select(db: &Database, args: &str) -> Result<String, CommandError> {
     const DEFAULT_LIMIT: usize = 50;
 
@@ -848,9 +852,7 @@ fn handle_select(db: &Database, args: &str) -> Result<String, CommandError> {
                 return Ok(relaxed_json(bson::Bson::Document(query.render(&doc)?)).to_string());
             }
             _ => {
-                return Err(CommandError::Usage(
-                    "select [*] [where <conditions>] [order by <field> [desc]] [fields <fields>] [limit N]; only fields goes with an id (quote an id that contains the words)",
-                ));
+                return Err(CommandError::Usage(SELECT_CLAUSES_USAGE));
             }
         };
         return list_matching(db, None, show_all, &query);
@@ -896,13 +898,9 @@ fn handle_select(db: &Database, args: &str) -> Result<String, CommandError> {
     Ok(output)
 }
 
-/// `scan <prefix>`: the documents whose id starts with the prefix, in key
-/// order, as a table of the first 50. A trailing ` *` shows all of them. Only
-/// the documents that are shown are read.
-fn handle_scan(db: &Database, args: &str) -> Result<String, CommandError> {
-    const DEFAULT_LIMIT: usize = 50;
-
-    let (args, clauses) = split_clauses(args);
+/// The prefix of `scan` and whether it ends in a star; an empty prefix is a
+/// usage error.
+fn scan_prefix_argument(args: &str) -> Result<(std::borrow::Cow<'_, str>, bool), CommandError> {
     let usage = CommandError::Usage("scan <prefix> [*]");
     let (prefix, show_all) = if args.starts_with('"') {
         // A quoted prefix keeps the spaces at its ends, or is `*` itself.
@@ -919,10 +917,21 @@ fn handle_scan(db: &Database, args: &str) -> Result<String, CommandError> {
             _ => (std::borrow::Cow::Borrowed(args), false),
         }
     };
-    let prefix: &str = &prefix;
     if prefix.is_empty() {
         return Err(CommandError::Usage("scan <prefix> [*]"));
     }
+    Ok((prefix, show_all))
+}
+
+/// `scan <prefix>`: the documents whose id starts with the prefix, in key
+/// order, as a table of the first 50. A trailing ` *` shows all of them. Only
+/// the documents that are shown are read.
+fn handle_scan(db: &Database, args: &str) -> Result<String, CommandError> {
+    const DEFAULT_LIMIT: usize = 50;
+
+    let (args, clauses) = split_clauses(args);
+    let (prefix, show_all) = scan_prefix_argument(args)?;
+    let prefix: &str = &prefix;
     if !clauses.is_empty() {
         return list_matching(db, Some(prefix), show_all, &Query::parse(clauses)?);
     }
@@ -1046,7 +1055,23 @@ fn handle_explain(db: &Database, args: &str) -> Result<String, CommandError> {
         return Err(CommandError::Usage(USAGE));
     }
     let (head, clauses) = split_clauses(rest);
+    // Each command's own checks, in its own order, so that `explain` refuses
+    // what the command refuses.
+    if cmd == "scan" {
+        scan_prefix_argument(head)?;
+    }
     let query = Query::parse(clauses)?;
+    if cmd == "select" && !matches!(head, "" | "*") && query.restricts() {
+        return Err(CommandError::Usage(SELECT_CLAUSES_USAGE));
+    }
+    if cmd == "count" {
+        if !clauses.is_empty() && query.shapes_output() {
+            return Err(CommandError::Usage(COUNT_CLAUSES_USAGE));
+        }
+        if !head.is_empty() {
+            unquote_id(head)?;
+        }
+    }
     if clauses.is_empty() || (cmd == "select" && !matches!(head, "" | "*")) {
         return Ok("full scan".to_string());
     }
@@ -1303,9 +1328,7 @@ fn list_matching(
 /// match, reading every document of the range (or until the limit).
 fn count_matching(db: &Database, prefix: &str, query: &Query) -> Result<String, CommandError> {
     if query.shapes_output() {
-        return Err(CommandError::Usage(
-            "count [<prefix>] [where <conditions>] [limit N] (order by and fields are for select and scan)",
-        ));
+        return Err(CommandError::Usage(COUNT_CLAUSES_USAGE));
     }
     let prefix = if prefix.is_empty() {
         None
