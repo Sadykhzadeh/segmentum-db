@@ -13,10 +13,17 @@ use std::path::PathBuf;
 
 use bson::{Bson, Document, doc};
 use common::Rng;
-use segmentum::{Database, DbError, IndexSpec, Result, WriteBatch};
+use segmentum::{CompactionPolicy, Database, DbError, IndexSpec, Options, Result, WriteBatch};
 use tempfile::{TempDir, tempdir};
 
 const ID_POOL: u64 = 20;
+
+/// A database that compacts itself after most commits, so the indexes meet
+/// compactions that nobody asked for in the middle of a run.
+fn open_writer(path: &std::path::Path) -> Database {
+    let policy = CompactionPolicy::new(0.11, 1);
+    Database::open_with(path, Options::new().auto_compaction(Some(policy))).unwrap()
+}
 
 /// The values whose order is a list, from the smallest, as the module docs
 /// have it.
@@ -441,7 +448,7 @@ impl Harness {
     fn new(seed: u64) -> Self {
         let dir = tempdir().unwrap();
         let path = dir.path().join("secondary.sdb");
-        let db = Database::open(&path).unwrap();
+        let db = open_writer(&path);
         db.set_sync_on_write(false);
         for (name, paths, unique, multikey) in INDEXES {
             db.create_index(name, spec_of(paths, unique, multikey))
@@ -510,7 +517,7 @@ impl Harness {
         let reader = Database::open_read_only(&self.path).unwrap();
         self.check_with(&reader);
         drop(reader);
-        let db = Database::open(&self.path).unwrap();
+        let db = open_writer(&self.path);
         db.set_sync_on_write(false);
         self.db = Some(db);
     }
@@ -626,7 +633,7 @@ impl Harness {
 
     fn reopen(&mut self) {
         self.db.take().unwrap().close().unwrap();
-        let db = Database::open(&self.path).unwrap();
+        let db = open_writer(&self.path);
         db.set_sync_on_write(false);
         self.db = Some(db);
     }
@@ -800,10 +807,14 @@ impl Harness {
 
 fn run(seed: u64, steps: usize) {
     let mut h = Harness::new(seed);
+    // Every compaction gives the file a new id.
+    let mut files = std::collections::BTreeSet::new();
     for _ in 0..steps {
         h.step();
         h.check();
+        files.insert(h.db().database_id());
     }
+    assert!(files.len() > 40, "only {} compactions", files.len());
 }
 
 #[test]
