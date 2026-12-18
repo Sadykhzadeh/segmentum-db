@@ -2851,7 +2851,9 @@ impl Database {
     /// - [`DbError::IndexExists`] if there is an index with this name,
     ///   [`DbError::InvalidIndex`] for a name that is empty, over
     ///   [`MAX_INDEX_NAME_LENGTH`](crate::MAX_INDEX_NAME_LENGTH) bytes or has a
-    ///   control character, and for a field path with an empty part.
+    ///   control character, for a field path with an empty part, and for
+    ///   definitions that together would take over 16 MiB (`open` refuses a
+    ///   larger definitions file).
     /// - [`DbError::UniqueViolation`] if the index is unique and two documents
     ///   have the same value; no index is created.
     /// - [`DbError::WriteStopped`] on a database that stopped writing, and
@@ -2879,6 +2881,11 @@ impl Database {
         if let Some(index) = built {
             let mut defs = self.read_state().secondary.specs();
             defs.push((name.to_string(), spec));
+            if !secondary::definitions_fit(&defs) {
+                return Err(invalid(
+                    "the definitions of the indexes would be too large for open to read".into(),
+                ));
+            }
             self.save_definitions(&defs)?;
             self.write_state().secondary.insert(name.to_string(), index);
         }

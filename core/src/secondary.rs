@@ -938,6 +938,12 @@ pub(crate) fn encode_definitions(defs: &[(String, IndexSpec)]) -> Vec<u8> {
     out
 }
 
+/// Whether `open` would read the file that [`encode_definitions`] writes for
+/// `defs`: a longer one is refused.
+pub(crate) fn definitions_fit(defs: &[(String, IndexSpec)]) -> bool {
+    encode_definitions(defs).len() <= MAX_DEFINITIONS_SIZE
+}
+
 /// Decodes what [`encode_definitions`] wrote. The `Err` says what is wrong.
 pub(crate) fn decode_definitions(
     bytes: &[u8],
