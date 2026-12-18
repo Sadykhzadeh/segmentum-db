@@ -535,7 +535,11 @@ What is guaranteed:
   it and writes it, all under the writer mutex, so no other write gets in
   between (two threads incrementing a counter never lose an increment). The
   closure holds up other writers while it runs, and must not write to the
-  database itself.
+  database itself. `core/examples/job_queue.rs` (`cargo run -p segmentum
+  --example job_queue`) uses it for a work queue: four threads take jobs from a
+  status index with `scan_index_first` and `update_with`, a unique index keeps a
+  job submitted twice to one, and the result of a job is written with its new
+  status in one batch.
 - **Compaction does not stop readers.** It runs under the writer mutex (writes
   wait), builds the new file while readers go on reading the old one, and then
   swaps the file and the index under the write lock, which is a pointer swap. A
