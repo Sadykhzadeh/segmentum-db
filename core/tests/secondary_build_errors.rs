@@ -74,3 +74,65 @@ fn the_build_and_the_writes_one_at_a_time_name_the_same_document() {
     }
     assert!(checked > 20, "only {checked} clashes");
 }
+
+/// At open, with enough documents for the indexes to be built on several
+/// threads, the error is the one a build on one thread gives: the first index
+/// (by name) that has a clash, and in it the holder of the clash that the
+/// second document completes first.
+#[test]
+fn a_build_at_open_over_many_documents_names_the_same_document_whatever_the_threads() {
+    for clash_in_first in [true, false] {
+        let dir = tempdir().unwrap();
+        // The definitions of three indexes, made over an empty database.
+        let small = dir.path().join("small.sdb");
+        {
+            let db = Database::open(&small).unwrap();
+            db.create_index("ia", IndexSpec::field("a").unique())
+                .unwrap();
+            db.create_index("ib", IndexSpec::field("b").unique())
+                .unwrap();
+            db.create_index("ic", IndexSpec::field("c")).unwrap();
+        }
+        let big = dir.path().join("big.sdb");
+        {
+            let db = Database::open(&big).unwrap();
+            db.set_sync_on_write(false);
+            let mut batch = segmentum::WriteBatch::new();
+            for n in 0..25_000i32 {
+                let a = match n {
+                    20_000 if clash_in_first => 5,
+                    22_000 if clash_in_first => 7,
+                    _ => n,
+                };
+                let b = match n {
+                    24_000 => 100,
+                    12_000 => 3,
+                    _ => n,
+                };
+                batch
+                    .insert(doc! { "_id": format!("d{n:06}"), "a": a, "b": b, "c": n % 10 })
+                    .unwrap();
+                if batch.len() == 1000 {
+                    db.commit(std::mem::take(&mut batch)).unwrap();
+                }
+            }
+            db.commit(batch).unwrap();
+        }
+        std::fs::copy(
+            dir.path().join("small.sdb.secondary"),
+            dir.path().join("big.sdb.secondary"),
+        )
+        .unwrap();
+        let error = Database::open(&big).expect_err("the documents break a unique index");
+        let DbError::InvalidIndex { name, reason } = error else {
+            panic!("{error:?}");
+        };
+        let (want_name, want_id) = if clash_in_first {
+            ("ia", "d000005")
+        } else {
+            ("ib", "d000003")
+        };
+        assert_eq!(name, want_name);
+        assert!(reason.contains(&format!("'{want_id}'")), "{reason}");
+    }
+}

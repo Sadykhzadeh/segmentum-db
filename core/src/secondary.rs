@@ -671,33 +671,31 @@ fn successor(mut key: Vec<u8>) -> Option<Vec<u8>> {
 /// An index that has been filled and is not part of the database yet.
 pub(crate) struct Built(Index);
 
-/// Builds the indexes `defs` from every document, `(id, document)` in any
-/// order, in one pass. Fails with [`DbError::UniqueViolation`] if a unique
-/// index finds a value twice; it names the document that came first.
-///
-/// The entries of an index are collected, sorted once and put into the map in
-/// order, which makes the map in a fraction of the time that one insert at a
-/// time takes and leaves its nodes full.
-pub(crate) fn build(
-    defs: &[(String, IndexSpec)],
-    documents: impl Iterator<Item = Result<(String, RawDocumentBuf)>>,
-) -> Result<Vec<(String, Built)>> {
-    /// An entry, the length of its value and the position of its document.
-    type Row = (Box<[u8]>, u32, u64);
-    let capacity = documents.size_hint().0;
-    let mut rows: Vec<Vec<Row>> = defs.iter().map(|_| Vec::with_capacity(capacity)).collect();
-    let mut indexes: Vec<Index> = defs
-        .iter()
-        .map(|(_, spec)| {
-            let mut index = Index::new(spec.clone());
-            index.values.reserve(capacity);
-            index
-        })
-        .collect();
-    for (position, item) in documents.enumerate() {
-        let (id, doc) = item?;
-        for (index, rows) in indexes.iter_mut().zip(&mut rows) {
-            let keys = index_keys(&doc, &index.spec)?;
+/// An entry, the length of its value and the position of its document.
+type Row = (Box<[u8]>, u32, u64);
+
+/// One index while it is built: its entries so far, and the first document
+/// whose keys could not be made.
+struct Building {
+    index: Index,
+    rows: Vec<Row>,
+    failed: Option<(u64, DbError)>,
+}
+
+impl Building {
+    /// Adds the documents of `chunk`, the first of which is the `base`th.
+    fn feed(&mut self, chunk: &[(String, RawDocumentBuf)], base: u64) {
+        if self.failed.is_some() {
+            return;
+        }
+        for (offset, (id, doc)) in chunk.iter().enumerate() {
+            let keys = match index_keys(doc, &self.index.spec) {
+                Ok(keys) => keys,
+                Err(e) => {
+                    self.failed = Some((base + offset as u64, e));
+                    return;
+                }
+            };
             if keys.is_empty() {
                 continue;
             }
@@ -705,15 +703,24 @@ pub(crate) fn build(
                 let mut entry = Vec::with_capacity(key.len() + id.len());
                 entry.extend_from_slice(key);
                 entry.extend_from_slice(id.as_bytes());
-                rows.push((entry.into_boxed_slice(), key.len() as u32, position as u64));
+                self.rows.push((
+                    entry.into_boxed_slice(),
+                    key.len() as u32,
+                    base + offset as u64,
+                ));
             }
-            index.values.insert(id.clone(), Stored::from_keys(keys));
+            self.index
+                .values
+                .insert(id.clone(), Stored::from_keys(keys));
         }
     }
-    let mut built = Vec::with_capacity(defs.len());
-    for (((name, _), mut index), mut rows) in defs.iter().zip(indexes).zip(rows) {
+
+    /// Sorts the entries, checks them if the index is unique and puts them in
+    /// the map.
+    fn finish(mut self, name: &str) -> Result<(String, Built)> {
+        let mut rows = std::mem::take(&mut self.rows);
         rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        if index.spec.unique {
+        if self.index.spec.unique {
             let mut worst: Option<(u64, &str)> = None;
             for pair in rows.windows(2) {
                 let (a, b) = (&pair[0], &pair[1]);
@@ -730,18 +737,162 @@ pub(crate) fn build(
             }
             if let Some((_, id)) = worst {
                 return Err(DbError::UniqueViolation {
-                    index: name.clone(),
+                    index: name.to_string(),
                     id: id.to_string(),
                 });
             }
         }
-        index.entries = rows
+        self.index.entries = rows
             .into_iter()
             .map(|(entry, len, _)| (entry, len))
             .collect();
-        built.push((name.clone(), Built(index)));
+        Ok((name.to_string(), Built(self.index)))
     }
-    Ok(built)
+}
+
+/// The documents handed to the indexes at a time.
+const BUILD_CHUNK: usize = 4096;
+
+/// ... and at most about this many bytes of them, so that large documents are
+/// not all in memory at once.
+const BUILD_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Below this many documents the indexes are built on one thread: starting
+/// threads costs more than it saves.
+const PARALLEL_BUILD_FROM: usize = 20_000;
+
+/// Builds the indexes `defs` from every document, `(id, document)` in any
+/// order, in one pass. Fails with [`DbError::UniqueViolation`] if a unique
+/// index finds a value twice; it names the document that came first.
+///
+/// The entries of an index are collected, sorted once and put into the map in
+/// order, which makes the map in a fraction of the time that one insert at a
+/// time takes and leaves its nodes full. With many documents and more than one
+/// index, the indexes are built on several threads, each taking whole indexes:
+/// every index sees the documents in the same order as on one thread, so the
+/// contents and the errors do not depend on the number of threads.
+pub(crate) fn build(
+    defs: &[(String, IndexSpec)],
+    documents: impl Iterator<Item = Result<(String, RawDocumentBuf)>>,
+) -> Result<Vec<(String, Built)>> {
+    let capacity = documents.size_hint().0;
+    let mut building: Vec<Building> = defs
+        .iter()
+        .map(|(_, spec)| {
+            let mut index = Index::new(spec.clone());
+            index.values.reserve(capacity);
+            Building {
+                index,
+                rows: Vec::with_capacity(capacity),
+                failed: None,
+            }
+        })
+        .collect();
+    let threads = if capacity >= PARALLEL_BUILD_FROM {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(building.len())
+    } else {
+        1
+    };
+    let mut documents = documents;
+    let mut base = 0u64;
+    let mut read_error = None;
+    let mut exhausted = false;
+    loop {
+        let mut chunk = Vec::with_capacity(BUILD_CHUNK);
+        let mut bytes = 0usize;
+        while chunk.len() < BUILD_CHUNK && bytes < BUILD_CHUNK_BYTES {
+            match documents.next() {
+                Some(Ok(item)) => {
+                    bytes += item.1.as_bytes().len();
+                    chunk.push(item);
+                }
+                Some(Err(e)) => {
+                    read_error = Some(e);
+                    break;
+                }
+                None => {
+                    exhausted = true;
+                    break;
+                }
+            }
+        }
+        if chunk.is_empty() {
+            break;
+        }
+        if threads > 1 {
+            let per_thread = building.len().div_ceil(threads);
+            std::thread::scope(|scope| {
+                for group in building.chunks_mut(per_thread) {
+                    let chunk = &chunk;
+                    scope.spawn(move || {
+                        for one in group {
+                            one.feed(chunk, base);
+                        }
+                    });
+                }
+            });
+        } else {
+            for one in &mut building {
+                one.feed(&chunk, base);
+            }
+        }
+        base += chunk.len() as u64;
+        if read_error.is_some() || exhausted {
+            break;
+        }
+    }
+    // The documents before a read error were all fed, so a key that could not
+    // be made in one of them comes first; of those, the earliest document and
+    // then the first index.
+    let failure = building
+        .iter_mut()
+        .filter_map(|b| b.failed.take())
+        .min_by_key(|(position, _)| *position);
+    if let Some((_, e)) = failure {
+        return Err(e);
+    }
+    if let Some(e) = read_error {
+        return Err(e);
+    }
+    let finished: Vec<Result<(String, Built)>> = if threads > 1 {
+        let per_thread = building.len().div_ceil(threads);
+        let mut names = defs.iter().map(|(name, _)| name.as_str());
+        let mut groups: Vec<Vec<(&str, Building)>> = Vec::new();
+        let mut rest = building.into_iter();
+        loop {
+            let group: Vec<(&str, Building)> =
+                names.by_ref().zip(rest.by_ref()).take(per_thread).collect();
+            if group.is_empty() {
+                break;
+            }
+            groups.push(group);
+        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = groups
+                .into_iter()
+                .map(|group| {
+                    scope.spawn(move || {
+                        group
+                            .into_iter()
+                            .map(|(name, one)| one.finish(name))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("an index build thread panicked"))
+                .collect()
+        })
+    } else {
+        defs.iter()
+            .zip(building)
+            .map(|((name, _), one)| one.finish(name))
+            .collect()
+    };
+    finished.into_iter().collect()
 }
 
 /// The file that holds the definitions of the indexes of a database: its name
