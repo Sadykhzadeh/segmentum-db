@@ -98,3 +98,149 @@ fn a_multikey_index_gives_what_a_scan_gives() {
         ],
     );
 }
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+fn scalar(rng: &mut Rng) -> Bson {
+    match rng.below(6) {
+        0 => Bson::Null,
+        1 | 2 => Bson::Int32(rng.below(6) as i32),
+        3 => Bson::Double(rng.below(6) as f64 + 0.5),
+        4 => Bson::String(format!("s{}", rng.below(4))),
+        _ => Bson::Boolean(rng.below(2) == 0),
+    }
+}
+
+fn json(v: &Bson) -> String {
+    v.clone().into_relaxed_extjson().to_string()
+}
+
+fn atom(rng: &mut Rng, depth: u32) -> String {
+    let ops = ["=", "!=", "<", "<=", ">", ">="];
+    match rng.below(9) {
+        0..=2 => {
+            let f = ["a", "b", "tags.0", "n.x"][rng.below(4) as usize];
+            format!("{f} {} {}", ops[rng.below(6) as usize], json(&scalar(rng)))
+        }
+        3 => format!("tags contains {}", json(&scalar(rng))),
+        4 => format!("tags = {}", json(&scalar(rng))),
+        5 => format!(
+            "{} exists",
+            ["a", "b", "tags", "items"][rng.below(4) as usize]
+        ),
+        6 if depth < 2 => format!("items any ({})", expr(rng, depth + 1, true)),
+        7 => format!("s prefix \"s{}\"", rng.below(3)),
+        _ => format!("a {} {}", ops[rng.below(6) as usize], json(&scalar(rng))),
+    }
+}
+
+fn expr(rng: &mut Rng, depth: u32, inner: bool) -> String {
+    if inner {
+        // Inside `any` the paths are those of the item.
+        let f = ["sku", "qty"][rng.below(2) as usize];
+        let one = |rng: &mut Rng| {
+            format!(
+                "{f} {} {}",
+                ["=", ">", "<="][rng.below(3) as usize],
+                json(&scalar(rng))
+            )
+        };
+        return match rng.below(3) {
+            0 => one(rng),
+            1 => format!("{} and {}", one(rng), one(rng)),
+            _ => format!("not {}", one(rng)),
+        };
+    }
+    match rng.below(6) {
+        0 => format!("{} and {}", atom(rng, depth), atom(rng, depth)),
+        1 => format!("{} or {}", atom(rng, depth), atom(rng, depth)),
+        2 => format!("not {}", atom(rng, depth)),
+        3 => format!(
+            "{} and ({} or not {})",
+            atom(rng, depth),
+            atom(rng, depth),
+            atom(rng, depth)
+        ),
+        4 => format!("not ({} and {})", atom(rng, depth), atom(rng, depth)),
+        _ => atom(rng, depth),
+    }
+}
+
+#[test]
+fn random_expressions_give_the_same_rows_with_and_without_indexes() {
+    let dir = tempdir().unwrap();
+    let (with, without) = pair(dir.path());
+    let mut rng = Rng(0x2545f4914f6cdd1d);
+    for n in 0..400 {
+        let mut d = doc! { "_id": format!("r{n:04}") };
+        if rng.below(8) != 0 {
+            d.insert("a", scalar(&mut rng));
+        }
+        if rng.below(3) != 0 {
+            d.insert("b", scalar(&mut rng));
+        }
+        match rng.below(4) {
+            0 => {}
+            1 => {
+                d.insert("tags", scalar(&mut rng));
+            }
+            _ => {
+                let items: Vec<Bson> = (0..rng.below(4)).map(|_| scalar(&mut rng)).collect();
+                d.insert("tags", items);
+            }
+        }
+        if rng.below(2) == 0 {
+            let items: Vec<Bson> = (0..rng.below(3))
+                .map(|_| {
+                    if rng.below(5) == 0 {
+                        scalar(&mut rng)
+                    } else {
+                        Bson::Document(doc! { "sku": scalar(&mut rng), "qty": scalar(&mut rng) })
+                    }
+                })
+                .collect();
+            d.insert("items", items);
+        }
+        d.insert("s", format!("s{}", rng.below(4)));
+        d.insert("n", doc! { "x": scalar(&mut rng) });
+        with.put(d.clone()).unwrap();
+        without.put(d).unwrap();
+    }
+    with.create_index("ia", IndexSpec::field("a")).unwrap();
+    with.create_index("ib", IndexSpec::field("b")).unwrap();
+    with.create_index("inx", IndexSpec::field("n.x")).unwrap();
+    with.create_index("it", IndexSpec::field("tags").multikey())
+        .unwrap();
+    with.create_index("iab", IndexSpec::fields(["a", "b"]))
+        .unwrap();
+    let mut used = 0;
+    for _ in 0..1500 {
+        let cond = expr(&mut rng, 0, false);
+        let tail = [
+            "",
+            " limit 5",
+            " order by a desc limit 7",
+            " fields a, tags",
+        ][rng.below(4) as usize];
+        for cmd in ["select *", "count"] {
+            if cmd == "count" && !tail.is_empty() && tail != " limit 5" {
+                continue;
+            }
+            let line = format!("{cmd} where {cond}{tail}");
+            assert_eq!(run(&with, &line), run(&without, &line), "{line}");
+        }
+        if run(&with, &format!("explain select * where {cond}")).starts_with("index") {
+            used += 1;
+        }
+    }
+    assert!(used > 100, "the index was used only {used} times");
+}
