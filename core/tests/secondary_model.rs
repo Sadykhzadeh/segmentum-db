@@ -18,33 +18,123 @@ use tempfile::{TempDir, tempdir};
 
 const ID_POOL: u64 = 20;
 
-fn rank(v: &Bson) -> u8 {
+/// The values whose order is a list, from the smallest, as the module docs
+/// have it.
+fn others() -> Vec<Bson> {
+    use bson::spec::BinarySubtype;
+    let binary = |subtype, bytes: &[u8]| {
+        Bson::Binary(bson::Binary {
+            subtype,
+            bytes: bytes.to_vec(),
+        })
+    };
+    let regex = |pattern: &str, options: &str| {
+        Bson::RegularExpression(bson::Regex {
+            pattern: pattern.try_into().unwrap(),
+            options: options.try_into().unwrap(),
+        })
+    };
+    vec![
+        binary(BinarySubtype::Generic, &[]),
+        binary(BinarySubtype::Generic, &[0]),
+        binary(BinarySubtype::UserDefined(0x90), &[]),
+        Bson::ObjectId(bson::oid::ObjectId::from_bytes([0; 12])),
+        Bson::ObjectId(bson::oid::ObjectId::from_bytes([1; 12])),
+        Bson::Boolean(false),
+        Bson::Boolean(true),
+        Bson::DateTime(bson::DateTime::from_millis(-1)),
+        Bson::DateTime(bson::DateTime::from_millis(1)),
+        Bson::Timestamp(bson::Timestamp {
+            time: 1,
+            increment: 9,
+        }),
+        Bson::Timestamp(bson::Timestamp {
+            time: 2,
+            increment: 0,
+        }),
+        regex("a", ""),
+        regex("a", "i"),
+        regex("b", ""),
+        Bson::Decimal128(bson::Decimal128::from_bytes([0; 16])),
+        Bson::Decimal128(bson::Decimal128::from_bytes([1; 16])),
+        Bson::JavaScriptCode("a".into()),
+        Bson::Undefined,
+        Bson::MaxKey,
+    ]
+}
+
+fn rank(v: &Bson) -> usize {
     match v {
-        Bson::Null => 0,
-        Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) => 1,
-        Bson::String(_) => 2,
-        Bson::Document(_) => 3,
-        Bson::Array(_) => 4,
-        Bson::Boolean(_) => 5,
-        other => panic!("the model does not make {other:?}"),
+        Bson::MinKey => 0,
+        Bson::Null => 1,
+        Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) => 2,
+        Bson::String(_) | Bson::Symbol(_) => 3,
+        Bson::Document(_) => 4,
+        Bson::Array(_) => 5,
+        other => {
+            6 + others()
+                .iter()
+                .position(|o| o == other)
+                .unwrap_or_else(|| panic!("the model does not make {other:?}"))
+        }
     }
 }
 
-fn number(v: &Bson) -> f64 {
-    match v {
-        Bson::Int32(n) => f64::from(*n),
-        Bson::Int64(n) => *n as f64,
-        Bson::Double(f) => *f,
+/// The order of two numbers by exact value: every NaN is one key below every
+/// other number, and an integer is not rounded to a double.
+fn compare_numbers(a: &Bson, b: &Bson) -> Ordering {
+    fn int(v: &Bson) -> Option<i64> {
+        match v {
+            Bson::Int32(n) => Some(i64::from(*n)),
+            Bson::Int64(n) => Some(*n),
+            _ => None,
+        }
+    }
+    fn against_double(n: i64, d: f64) -> Ordering {
+        if d.is_nan() {
+            return Ordering::Greater;
+        }
+        if d.is_infinite() {
+            return if d > 0.0 {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+        let whole = d.trunc();
+        if whole >= 9_223_372_036_854_775_808.0 {
+            return Ordering::Less;
+        }
+        if whole < -9_223_372_036_854_775_808.0 {
+            return Ordering::Greater;
+        }
+        n.cmp(&(whole as i64))
+            .then_with(|| 0.0f64.partial_cmp(&(d - whole)).unwrap())
+    }
+    match (int(a), int(b), a, b) {
+        (Some(x), Some(y), ..) => x.cmp(&y),
+        (Some(x), None, _, Bson::Double(d)) => against_double(x, *d),
+        (None, Some(y), Bson::Double(d), _) => against_double(y, *d).reverse(),
+        (None, None, Bson::Double(x), Bson::Double(y)) => match (x.is_nan(), y.is_nan()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            _ => x.partial_cmp(y).unwrap(),
+        },
         _ => unreachable!(),
     }
 }
 
-/// The order of the module docs, for the few types the test makes. The numbers
-/// are small, so comparing them as doubles is exact.
+/// The order of the module docs, for the types the test makes.
 fn compare(a: &Bson, b: &Bson) -> Ordering {
+    fn text(v: &Bson) -> &str {
+        match v {
+            Bson::String(s) | Bson::Symbol(s) => s,
+            _ => unreachable!(),
+        }
+    }
     rank(a).cmp(&rank(b)).then_with(|| match (a, b) {
-        (Bson::String(x), Bson::String(y)) => x.as_bytes().cmp(y.as_bytes()),
-        (Bson::Boolean(x), Bson::Boolean(y)) => x.cmp(y),
+        (Bson::String(_) | Bson::Symbol(_), _) => text(a).as_bytes().cmp(text(b).as_bytes()),
         (Bson::Array(x), Bson::Array(y)) => {
             for (p, q) in x.iter().zip(y) {
                 let order = compare(p, q);
@@ -55,11 +145,18 @@ fn compare(a: &Bson, b: &Bson) -> Ordering {
             x.len().cmp(&y.len())
         }
         (Bson::Document(x), Bson::Document(y)) => {
-            // Every document the test makes has the one field `x`.
-            compare(&x["x"], &y["x"])
+            // Field by field in stored order, each by name and then by value.
+            for ((n, p), (m, q)) in x.iter().zip(y) {
+                let order = n.as_bytes().cmp(m.as_bytes()).then_with(|| compare(p, q));
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+            x.len().cmp(&y.len())
         }
-        (Bson::Null, Bson::Null) => Ordering::Equal,
-        _ => number(a).partial_cmp(&number(b)).unwrap(),
+        _ if rank(a) == 2 => compare_numbers(a, b),
+        // Null, MinKey and the values of the list: one rank, one value.
+        _ => Ordering::Equal,
     })
 }
 
@@ -76,6 +173,24 @@ fn field<'a>(doc: &'a Document, path: &str) -> Option<&'a Bson> {
 }
 
 fn small_number(rng: &mut Rng) -> Bson {
+    if rng.below(8) == 0 {
+        return match rng.below(14) {
+            0 => Bson::Double(f64::NAN),
+            1 => Bson::Double(-0.0),
+            2 => Bson::Double(f64::INFINITY),
+            3 => Bson::Double(f64::NEG_INFINITY),
+            4 => Bson::Int64((1 << 53) + 1),
+            5 => Bson::Int64(1 << 53),
+            6 => Bson::Double(9_007_199_254_740_992.0),
+            7 => Bson::Double(9_007_199_254_740_994.0),
+            8 => Bson::Int64(i64::MAX),
+            9 => Bson::Double(9_223_372_036_854_775_808.0),
+            10 => Bson::Int64(i64::MIN),
+            11 => Bson::Double(-9_223_372_036_854_775_808.0),
+            12 => Bson::Double(5e-324),
+            _ => Bson::Double(-1e300),
+        };
+    }
     let n = rng.below(6) as i32;
     match rng.below(4) {
         0 => Bson::Int32(n),
@@ -86,11 +201,23 @@ fn small_number(rng: &mut Rng) -> Bson {
 }
 
 fn random_value(rng: &mut Rng) -> Bson {
-    match rng.below(9) {
+    match rng.below(11) {
         0 => Bson::Null,
         1..=3 => small_number(rng),
-        4 | 5 => Bson::String(["", "a", "b", "ab", "a\0"][rng.below(5) as usize].to_string()),
-        6 => Bson::Boolean(rng.below(2) == 0),
+        4 | 5 => {
+            let text = ["", "a", "b", "ab", "a\0"][rng.below(5) as usize].to_string();
+            // A symbol is the same key as a string of the same text.
+            if rng.below(4) == 0 {
+                Bson::Symbol(text)
+            } else {
+                Bson::String(text)
+            }
+        }
+        6 => {
+            let others = others();
+            others[rng.below(others.len() as u64) as usize].clone()
+        }
+        9 => Bson::MinKey,
         7 => {
             let len = rng.below(3);
             Bson::Array(
@@ -105,7 +232,12 @@ fn random_value(rng: &mut Rng) -> Bson {
                     .collect(),
             )
         }
-        _ => Bson::Document(doc! { "x": small_number(rng) }),
+        _ => match rng.below(4) {
+            0 => Bson::Document(doc! {}),
+            1 => Bson::Document(doc! { "x": small_number(rng) }),
+            2 => Bson::Document(doc! { "y": small_number(rng) }),
+            _ => Bson::Document(doc! { "x": small_number(rng), "y": small_number(rng) }),
+        },
     }
 }
 
@@ -189,8 +321,10 @@ fn random_doc(rng: &mut Rng, id: &str) -> Document {
     if rng.below(4) != 0 {
         // A small pool, so that two documents often want the same value.
         let n = rng.below(7) as i32;
-        let u = match rng.below(4) {
+        let u = match rng.below(5) {
             0 => Bson::Int64(i64::from(n)),
+            1 if n == 0 => Bson::Double(-0.0),
+            1 if n == 1 => Bson::Double(f64::NAN),
             1 => Bson::Double(f64::from(n)),
             _ => Bson::Int32(n),
         };
@@ -353,10 +487,45 @@ impl Harness {
                 self.model.retain(|id, _| !id.starts_with("id-1"));
                 assert_eq!(count, removed_before - self.model.len());
             }
-            82..=85 => self.db().compact().unwrap(),
-            86..=89 => self.reopen(),
+            82..=84 => self.db().compact().unwrap(),
+            85..=86 => self.reopen(),
+            87..=88 => self.reopen_read_only(),
+            89..=90 => self.backup_and_open(),
+            91..=92 => {
+                let low = format!("id-{}", self.rng.below(ID_POOL));
+                let high = format!("id-{}", self.rng.below(ID_POOL));
+                let count = self.db().delete_range(low.as_str()..high.as_str()).unwrap();
+                let before = self.model.len();
+                self.model
+                    .retain(|id, _| !(low.as_str()..high.as_str()).contains(&id.as_str()));
+                assert_eq!(count, before - self.model.len());
+            }
             _ => self.drop_and_recreate(),
         }
+    }
+
+    /// A reader opened on its own sees the same indexes.
+    fn reopen_read_only(&mut self) {
+        self.db.take().unwrap().close().unwrap();
+        let reader = Database::open_read_only(&self.path).unwrap();
+        self.check_with(&reader);
+        drop(reader);
+        let db = Database::open(&self.path).unwrap();
+        db.set_sync_on_write(false);
+        self.db = Some(db);
+    }
+
+    /// A copy made by a backup has the definitions and answers the same.
+    fn backup_and_open(&mut self) {
+        let copy = self.path.with_file_name("copy.sdb");
+        for suffix in ["", ".index", ".secondary", ".lock"] {
+            let mut name = copy.clone().into_os_string();
+            name.push(suffix);
+            let _ = std::fs::remove_file(name);
+        }
+        self.db().backup(&copy).unwrap();
+        let reader = Database::open_read_only(&copy).unwrap();
+        self.check_with(&reader);
     }
 
     fn single(&mut self) {
@@ -499,7 +668,13 @@ impl Harness {
     }
 
     fn check(&mut self) {
-        let info = self.db().indexes();
+        let db = self.db.take().unwrap();
+        self.check_with(&db);
+        self.db = Some(db);
+    }
+
+    fn check_with(&mut self, db: &Database) {
+        let info = db.indexes();
         let mut names: Vec<&str> = INDEXES.iter().map(|(name, ..)| *name).collect();
         names.sort_unstable();
         assert_eq!(
@@ -514,8 +689,7 @@ impl Harness {
             let all = self.expected_ids(paths, multikey, |_| true);
             assert_eq!(entry.entries, all.len(), "{name}");
 
-            let scanned: Vec<(String, Document)> = self
-                .db()
+            let scanned: Vec<(String, Document)> = db
                 .find_by_values(name, &[])
                 .unwrap()
                 .collect::<Result<_>>()
@@ -526,10 +700,13 @@ impl Harness {
                 "{name}: full scan"
             );
             for (id, doc) in &scanned {
-                assert_eq!(doc, &self.model[id], "{name}: document of {id}");
+                assert_eq!(
+                    doc.to_vec().unwrap(),
+                    self.model[id].to_vec().unwrap(),
+                    "{name}: document of {id}"
+                );
             }
-            let mut reversed: Vec<String> = self
-                .db()
+            let mut reversed: Vec<String> = db
                 .scan_index(name, ..)
                 .unwrap()
                 .rev()
@@ -542,8 +719,7 @@ impl Harness {
             for _ in 0..3 {
                 let len = 1 + self.rng.below(paths.len() as u64) as usize;
                 let probe: Vec<Bson> = (0..len).map(|_| random_value(&mut self.rng)).collect();
-                let found: Vec<String> = self
-                    .db()
+                let found: Vec<String> = db
                     .find_by_values(name, &probe)
                     .unwrap()
                     .map(|item| item.unwrap().0)
@@ -553,10 +729,9 @@ impl Harness {
                 });
                 assert_eq!(found, want, "{name}: find_by_values {probe:?}");
                 if len == 1 {
-                    assert_eq!(self.db().count_by(name, &probe[0]).unwrap(), want.len());
-                    assert_eq!(self.db().ids_by(name, &probe[0]).unwrap(), want);
-                    let single: Vec<String> = self
-                        .db()
+                    assert_eq!(db.count_by(name, &probe[0]).unwrap(), want.len());
+                    assert_eq!(db.ids_by(name, &probe[0]).unwrap(), want);
+                    let single: Vec<String> = db
                         .find_by(name, &probe[0])
                         .unwrap()
                         .map(|item| item.unwrap().0)
@@ -577,8 +752,7 @@ impl Harness {
                 };
                 let lower = bound(&mut self.rng, a);
                 let upper = bound(&mut self.rng, b);
-                let found: Vec<String> = self
-                    .db()
+                let found: Vec<String> = db
                     .scan_index_prefixed(name, &prefix, (lower.clone(), upper.clone()))
                     .unwrap()
                     .map(|item| item.unwrap().0)
@@ -604,14 +778,10 @@ impl Harness {
                 );
                 if fixed == 0 {
                     let bounds = (lower.clone(), upper.clone());
-                    assert_eq!(
-                        self.db().count_index(name, bounds.clone()).unwrap(),
-                        want.len()
-                    );
-                    assert_eq!(self.db().index_ids(name, bounds.clone()).unwrap(), want);
+                    assert_eq!(db.count_index(name, bounds.clone()).unwrap(), want.len());
+                    assert_eq!(db.index_ids(name, bounds.clone()).unwrap(), want);
                     let n = self.rng.below(4) as usize;
-                    let last: Vec<String> = self
-                        .db()
+                    let last: Vec<String> = db
                         .scan_index_last(name, bounds, n)
                         .unwrap()
                         .map(|item| item.unwrap().0)
@@ -624,7 +794,7 @@ impl Harness {
                 }
             }
         }
-        assert_eq!(self.db().count(), self.model.len());
+        assert_eq!(db.count(), self.model.len());
     }
 }
 
