@@ -465,6 +465,7 @@ impl Secondary {
         overlay: &mut Overlay,
         id: &str,
         doc: Option<&[u8]>,
+        track: bool,
     ) -> Result<Keys> {
         let doc = match doc {
             Some(bytes) => Some(
@@ -495,6 +496,12 @@ impl Secondary {
                         });
                     }
                 }
+            }
+            if !track {
+                // A commit of one operation has no later operation to check
+                // against what this one did.
+                all.push(keys);
+                continue;
             }
             let previous: Vec<Vec<u8>> = match overlay.pending[i].get(id) {
                 Some(previous) => previous.clone(),

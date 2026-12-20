@@ -1739,7 +1739,7 @@ impl Database {
                 }
                 let data = serialize(&doc)?;
                 self.validate_document_size(&data)?;
-                let keys = state.secondary.stage(overlay, &id, Some(&data))?;
+                let keys = state.secondary.stage(overlay, &id, Some(&data), track)?;
                 let offset = frame.push_put(&id, &data)?;
                 if track {
                     seen.insert(id.clone(), true);
@@ -1758,7 +1758,7 @@ impl Database {
                 }
                 let data = serialize(&doc)?;
                 self.validate_document_size(&data)?;
-                let keys = state.secondary.stage(overlay, &id, Some(&data))?;
+                let keys = state.secondary.stage(overlay, &id, Some(&data), track)?;
                 let offset = frame.push_put(&id, &data)?;
                 changes.push(Change {
                     key: id,
@@ -1770,7 +1770,7 @@ impl Database {
                 self.validate_id(&id)?;
                 let data = serialize(&doc)?;
                 self.validate_document_size(&data)?;
-                let keys = state.secondary.stage(overlay, &id, Some(&data))?;
+                let keys = state.secondary.stage(overlay, &id, Some(&data), track)?;
                 let offset = frame.push_put(&id, &data)?;
                 if track {
                     seen.insert(id.clone(), true);
@@ -1785,7 +1785,7 @@ impl Database {
                 if !exists(&id, seen) {
                     return Err(DbError::NotFound(id));
                 }
-                let keys = state.secondary.stage(overlay, &id, None)?;
+                let keys = state.secondary.stage(overlay, &id, None, track)?;
                 frame.push_delete(&id)?;
                 if track {
                     seen.insert(id.clone(), false);
@@ -1798,7 +1798,7 @@ impl Database {
             }
             BatchOp::Remove(id) => {
                 if exists(&id, seen) {
-                    let keys = state.secondary.stage(overlay, &id, None)?;
+                    let keys = state.secondary.stage(overlay, &id, None, track)?;
                     frame.push_delete(&id)?;
                     if track {
                         seen.insert(id.clone(), false);
