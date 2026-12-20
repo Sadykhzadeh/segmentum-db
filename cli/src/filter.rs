@@ -241,7 +241,12 @@ impl<'a> Parser<'a> {
     /// A condition, or `<field> any (<conditions>)`, which holds when an item
     /// of the array in the field is a document that the conditions match.
     fn condition_or_any(&mut self) -> Parsed<Expr> {
+        self.skip();
+        let start = self.at;
         let path = self.path("a field name after 'where', 'and', 'or' or 'not'")?;
+        let src = self.src;
+        let word = &src[start..self.at];
+        let misplaced = path.len() == 1 && is_keyword(word, &["and", "or", "not"]);
         self.skip();
         if self.keyword("any") {
             self.skip();
@@ -261,7 +266,17 @@ impl<'a> Parser<'a> {
             self.at += 1;
             return Ok(Expr::Any(path, Box::new(inner)));
         }
-        let (op, after) = self.operator()?;
+        let (op, after) = match self.operator() {
+            Err(_) if misplaced => {
+                // `or or`, `and and`: the word where a field was wanted is the
+                // mistake, not the one after it.
+                let message = format!(
+                    "'{word}' is not a field name here; a field with that name is written in quotes"
+                );
+                return self.fail(start, message);
+            }
+            found => found?,
+        };
         self.at = after;
         if op == Op::Exists {
             return Ok(Expr::Cond(Condition {
