@@ -1270,6 +1270,20 @@ impl Bench {
             t.elapsed().as_secs_f64()
         });
         rate_line("put with two indexes, no fsync", rounds, &secs);
+        let secs = measure(self.runs, || {
+            let t = Instant::now();
+            for i in 0..rounds {
+                db.put(doc! {
+                    "_id": format!("user/{:08}", i % total),
+                    "email": format!("user{}-{}@example.com", i % total, i),
+                    "age": (i * 7 % 1000) as i32,
+                    "name": "n",
+                })
+                .unwrap();
+            }
+            t.elapsed().as_secs_f64()
+        });
+        rate_line("put changing both indexed values, no fsync", rounds, &secs);
         db.drop_index("by_email").unwrap();
         db.drop_index("by_age").unwrap();
         let secs = measure(self.runs, || {
