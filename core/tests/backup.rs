@@ -223,3 +223,61 @@ fn a_backup_to_a_link_to_an_open_database_is_refused() {
             .is_symlink()
     );
 }
+
+#[test]
+fn a_backup_with_indexes_opens_with_the_same_indexes_from_its_snapshot_or_a_full_walk() {
+    use bson::Bson;
+    use segmentum::IndexSpec;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let copy = dir.path().join("copy.sdb");
+    let db = Database::open(&path).unwrap();
+    db.create_index("by_a", IndexSpec::field("a")).unwrap();
+    db.create_index("by_ab", IndexSpec::fields(["a", "b"]).unique())
+        .unwrap();
+    for i in 0..400 {
+        db.insert(doc! { "_id": format!("k{i:04}"), "a": i % 7, "b": i, "t": [i % 3, i % 5] })
+            .unwrap();
+    }
+    db.create_index("by_t", IndexSpec::field("t").multikey())
+        .unwrap();
+    db.delete_prefix("k01").unwrap();
+    db.put(doc! { "_id": "k0005", "a": 99, "b": 5, "t": [1] })
+        .unwrap();
+    db.checkpoint().unwrap();
+    db.put(doc! { "_id": "k0006", "a": 98, "b": 6, "t": [2, 2] })
+        .unwrap();
+    db.backup(&copy).unwrap();
+
+    let snapshot = Database::open(&copy).unwrap();
+    assert_eq!(snapshot.open_report().frames_replayed, 0);
+    drop(snapshot);
+    for full_walk in [false, true] {
+        let opened = Database::open_with(&copy, Options::new().full_walk(full_walk)).unwrap();
+        assert_eq!(opened.indexes(), db.indexes(), "full_walk {full_walk}");
+        for (name, value) in [
+            ("by_a", Bson::Int32(3)),
+            ("by_a", Bson::Int32(99)),
+            ("by_t", Bson::Int32(2)),
+            ("by_t", Bson::Int32(1)),
+            ("by_ab", Bson::Int32(98)),
+        ] {
+            let ours: Vec<_> = opened
+                .find_by(name, &value)
+                .unwrap()
+                .map(|item| item.unwrap())
+                .collect();
+            let theirs: Vec<_> = db
+                .find_by(name, &value)
+                .unwrap()
+                .map(|item| item.unwrap())
+                .collect();
+            assert_eq!(ours, theirs, "{name} {value:?} full_walk {full_walk}");
+        }
+        assert!(matches!(
+            opened.insert(doc! { "_id": "dup", "a": 98, "b": 6 }),
+            Err(segmentum::DbError::UniqueViolation { .. })
+        ));
+    }
+}
