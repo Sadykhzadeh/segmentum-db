@@ -22,7 +22,10 @@ const ID_POOL: u64 = 20;
 /// compactions that nobody asked for in the middle of a run.
 fn open_writer(path: &std::path::Path) -> Database {
     let policy = CompactionPolicy::new(0.11, 1);
-    Database::open_with(path, Options::new().auto_compaction(Some(policy))).unwrap()
+    let options = Options::new()
+        .auto_compaction(Some(policy))
+        .checkpoint_every_bytes(Some(300));
+    Database::open_with(path, options).unwrap()
 }
 
 /// The values whose order is a list, from the smallest, as the module docs
@@ -868,4 +871,100 @@ fn indexes_match_a_filter_of_all_documents_seed_2() {
 #[test]
 fn indexes_match_a_filter_of_all_documents_seed_3() {
     run(0xDEC18, 400);
+}
+
+/// Indexes made on the documents that are there: the build must refuse
+/// exactly when two documents would share a key of a unique index, leave
+/// nothing behind when it does, and otherwise hold what the documents say.
+fn build_on_populated(seed: u64) {
+    let fields = ["k", "u", "n.b", "t", "n.other", "_id", "missing"];
+    let mut h = Harness::new(seed);
+    let mut built = 0;
+    let mut refused = 0;
+    for round in 0..120 {
+        for _ in 0..4 {
+            h.step();
+        }
+        let multikey = h.rng.below(4) == 0;
+        let width = if multikey {
+            1
+        } else {
+            1 + h.rng.below(3) as usize
+        };
+        let mut paths: Vec<&str> = Vec::new();
+        while paths.len() < width {
+            let p = fields[h.rng.below(fields.len() as u64) as usize];
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+        let unique = h.rng.below(2) == 0;
+        let name = format!("extra{round}");
+        let clash = unique && {
+            let all: Vec<(&String, Vec<Vec<&Bson>>)> = h
+                .model
+                .iter()
+                .map(|(id, d)| (id, tuples(d, &paths, multikey)))
+                .collect();
+            all.iter().enumerate().any(|(i, (_, mine))| {
+                all[i + 1..].iter().any(|(_, theirs)| {
+                    mine.iter()
+                        .any(|m| theirs.iter().any(|t| compare_tuples(m, t).is_eq()))
+                })
+            })
+        };
+        let result = h
+            .db()
+            .create_index(&name, spec_of(&paths, unique, multikey));
+        match result {
+            Ok(()) if !clash => {
+                built += 1;
+                let want = h.expected_ids(&paths, multikey, |_| true);
+                let entry = h
+                    .db()
+                    .indexes()
+                    .into_iter()
+                    .find(|i| i.name == name)
+                    .unwrap();
+                assert_eq!(entry.entries, want.len(), "{name} {paths:?}");
+                let got: Vec<String> = h
+                    .db()
+                    .find_by_values(&name, &[])
+                    .unwrap()
+                    .map(|item| item.unwrap().0)
+                    .collect();
+                assert_eq!(
+                    got, want,
+                    "{name} {paths:?} unique {unique} multikey {multikey}"
+                );
+                if round % 3 == 0 {
+                    h.reopen();
+                    assert!(h.db().indexes().iter().any(|i| i.name == name));
+                }
+                assert!(h.db().drop_index(&name).unwrap());
+            }
+            Err(DbError::UniqueViolation { .. }) if clash => {
+                refused += 1;
+                assert!(h.db().indexes().iter().all(|i| i.name != name));
+            }
+            other => panic!(
+                "{name} {paths:?} unique {unique} multikey {multikey}: {other:?}, clash {clash}"
+            ),
+        }
+        h.check();
+    }
+    assert!(
+        built > 20 && refused > 5,
+        "built {built}, refused {refused}"
+    );
+}
+
+#[test]
+fn an_index_built_on_documents_agrees_with_the_model_seed_1() {
+    build_on_populated(1);
+}
+
+#[test]
+fn an_index_built_on_documents_agrees_with_the_model_seed_2() {
+    build_on_populated(0xB017);
 }
