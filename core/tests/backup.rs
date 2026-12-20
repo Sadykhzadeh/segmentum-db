@@ -281,3 +281,104 @@ fn a_backup_with_indexes_opens_with_the_same_indexes_from_its_snapshot_or_a_full
         ));
     }
 }
+
+/// Backups while writers commit and another thread creates and drops indexes:
+/// every copy has indexes that hold exactly its own documents, opened from
+/// its snapshot or by a full walk.
+#[test]
+fn backups_while_indexes_are_created_and_dropped_have_indexes_that_match_their_documents() {
+    use segmentum::IndexSpec;
+
+    let dir = tempdir().unwrap();
+    let db = Arc::new(Database::open(dir.path().join("db.sdb")).unwrap());
+    db.set_sync_on_write(false);
+    let specs = [
+        ("by_v", IndexSpec::field("v")),
+        ("by_u", IndexSpec::field("u").unique()),
+        ("by_vu", IndexSpec::fields(["v", "u"]).unique()),
+        ("by_tags", IndexSpec::field("tags").multikey()),
+    ];
+    let done = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let db = Arc::clone(&db);
+        let done = Arc::clone(&done);
+        thread::spawn(move || {
+            let mut i = 0u32;
+            while !done.load(Ordering::Relaxed) || i < 200 {
+                let id = format!("w{}", i % 40);
+                let doc = doc! {
+                    "_id": id.as_str(),
+                    "v": (i % 5) as i32,
+                    "u": format!("{id}/{i}"),
+                    "tags": [(i % 4) as i32, (i % 3) as i32],
+                };
+                if i % 7 == 6 {
+                    db.delete(&id).unwrap();
+                } else {
+                    db.put(doc).unwrap();
+                }
+                if i % 150 == 149 {
+                    db.compact().unwrap();
+                }
+                i += 1;
+            }
+        })
+    };
+    let indexer = {
+        let db = Arc::clone(&db);
+        let done = Arc::clone(&done);
+        thread::spawn(move || {
+            let mut n = 0usize;
+            while !done.load(Ordering::Relaxed) {
+                let (name, spec) = &specs[n % specs.len()];
+                if n % 3 == 2 {
+                    db.drop_index(name).unwrap();
+                } else {
+                    let _ = db.create_index(name, spec.clone());
+                }
+                n += 1;
+            }
+        })
+    };
+
+    let mut with_indexes = 0;
+    for round in 0..40 {
+        let copy = dir.path().join(format!("copy-{}.sdb", round % 3));
+        db.backup(&copy).unwrap();
+        for full_walk in [false, true] {
+            let opened = Database::open_with(&copy, Options::new().full_walk(full_walk)).unwrap();
+            let docs = opened.get_all_documents().unwrap();
+            for info in opened.indexes() {
+                with_indexes += 1;
+                let want = match info.name.as_str() {
+                    "by_tags" => docs
+                        .iter()
+                        .map(|d| {
+                            let mut t: Vec<i32> = d
+                                .get_array("tags")
+                                .unwrap()
+                                .iter()
+                                .map(|x| x.as_i32().unwrap())
+                                .collect();
+                            t.sort();
+                            t.dedup();
+                            t.len()
+                        })
+                        .sum(),
+                    _ => docs.len(),
+                };
+                assert_eq!(info.entries, want, "round {round} {}", info.name);
+                let found = opened.find_by_values(&info.name, &[]).unwrap().count();
+                assert_eq!(found, want, "round {round} {}", info.name);
+            }
+        }
+        assert!(Database::verify_file(&copy).unwrap().is_clean());
+    }
+    done.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+    indexer.join().unwrap();
+    assert!(
+        with_indexes > 20,
+        "only {with_indexes} indexes in the copies"
+    );
+}
