@@ -180,7 +180,8 @@ pub fn execute_command(db: &Database, line: &str) -> Result<String, CommandError
 /// `index create <name> on <field> [unique]` and `index drop <name>`.
 fn handle_index(db: &Database, args: &str) -> Result<String, CommandError> {
     const USAGE: &str = "index create <name> on <field> [unique] | index drop <name>";
-    let words: Vec<&str> = args.split_whitespace().collect();
+    let words = index_words(args)?;
+    let words: Vec<&str> = words.iter().map(|w| &**w).collect();
     match words.as_slice() {
         [sub, name, on, field, rest @ ..]
             if sub.eq_ignore_ascii_case("create")
@@ -222,6 +223,28 @@ fn handle_index(db: &Database, args: &str) -> Result<String, CommandError> {
         }
         _ => Err(CommandError::Usage(USAGE)),
     }
+}
+
+/// The words of an `index` command: split at spaces, except that a word that
+/// starts with a quote is a JSON string and ends at its closing quote, for a
+/// name or a field that has a space in it.
+fn index_words(args: &str) -> Result<Vec<std::borrow::Cow<'_, str>>, CommandError> {
+    let mut words = Vec::new();
+    let mut rest = args.trim_start();
+    while !rest.is_empty() {
+        if rest.starts_with('"') {
+            let mut strings = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+            let Some(word) = strings.next() else { break };
+            words.push(word.map_err(CommandError::Quoted)?.into());
+            rest = &rest[strings.byte_offset()..];
+        } else {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            words.push(rest[..end].into());
+            rest = &rest[end..];
+        }
+        rest = rest.trim_start();
+    }
+    Ok(words)
 }
 
 /// The message for a unique index that cannot be built because two documents
@@ -1716,7 +1739,8 @@ fn handle_help() -> Result<String, CommandError> {
                          Keep the documents ordered by a field (a dotted path), so that
                          where and order by can use it (order by with a limit reads the first rows from it, without sorting); unique refuses two documents with
                          the same value. index drop <name> removes it; it never changes
-                         a document. Example: index create by_age on age
+                         a document. A name or a field with a space is in quotes.
+                         Example: index create by_age on age
 
   explain <select|scan|count ...>
                          Say which index a line with where would read, or full scan
