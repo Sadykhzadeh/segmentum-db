@@ -1,0 +1,116 @@
+//! `scan <prefix> where` and `count <prefix> where` through single, compound
+//! and multikey indexes give what the same lines give with no index.
+
+use bson::{Bson, doc};
+use segmentum::{Database, IndexSpec};
+use segmentum_cli::commands::execute_command;
+use tempfile::tempdir;
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+fn scalar(rng: &mut Rng) -> Bson {
+    match rng.below(6) {
+        0 => Bson::Null,
+        1 | 2 => Bson::Int32(rng.below(8) as i32),
+        3 => Bson::Double(rng.below(8) as f64 + 0.5),
+        4 => Bson::String(format!("s{}", rng.below(4))),
+        _ => Bson::Boolean(rng.below(2) == 0),
+    }
+}
+
+fn json(v: &Bson) -> String {
+    v.clone().into_relaxed_extjson().to_string()
+}
+
+fn run(db: &Database, line: &str) -> String {
+    match execute_command(db, line) {
+        Ok(out) => out,
+        Err(e) => format!("error: {e}"),
+    }
+}
+
+fn atom(rng: &mut Rng) -> String {
+    let ops = ["=", "<", "<=", ">", ">=", "!="];
+    match rng.below(6) {
+        0 | 1 => format!(
+            "{} {} {}",
+            ["a", "b"][rng.below(2) as usize],
+            ops[rng.below(6) as usize],
+            json(&scalar(rng))
+        ),
+        2 => format!("tags = {}", json(&scalar(rng))),
+        3 => format!("tags contains {}", json(&scalar(rng))),
+        4 => format!("a > {} and a < {}", rng.below(4), 4 + rng.below(4)),
+        _ => format!("{} exists", ["a", "b", "tags"][rng.below(3) as usize]),
+    }
+}
+
+#[test]
+fn a_prefix_with_where_gives_the_same_rows_with_and_without_indexes() {
+    let dir = tempdir().unwrap();
+    let with = Database::open(dir.path().join("with.sdb")).unwrap();
+    let without = Database::open(dir.path().join("without.sdb")).unwrap();
+    let mut rng = Rng(0x9e3779b97f4a7c15);
+    for n in 0..600 {
+        let id = format!("{}{:03}", ["r", "ra", "rb", "s"][n % 4], (n * 7) % 600);
+        let mut d = doc! { "_id": id };
+        if rng.below(8) != 0 {
+            d.insert("a", scalar(&mut rng));
+        }
+        if rng.below(3) != 0 {
+            d.insert("b", scalar(&mut rng));
+        }
+        match rng.below(4) {
+            0 => {}
+            1 => {
+                d.insert("tags", scalar(&mut rng));
+            }
+            _ => {
+                let items: Vec<Bson> = (0..rng.below(4)).map(|_| scalar(&mut rng)).collect();
+                d.insert("tags", items);
+            }
+        }
+        with.put(d.clone()).unwrap();
+        without.put(d).unwrap();
+    }
+    with.create_index("ia", IndexSpec::field("a")).unwrap();
+    with.create_index("ib", IndexSpec::field("b")).unwrap();
+    with.create_index("it", IndexSpec::field("tags").multikey())
+        .unwrap();
+    with.create_index("iab", IndexSpec::fields(["a", "b"]))
+        .unwrap();
+    let prefixes = ["r", "ra", "rb0", "r1", "s", "s5", "zz", "\"r a\""];
+    let mut used = 0;
+    for _ in 0..1200 {
+        let mut cond = atom(&mut rng);
+        if rng.below(2) == 0 {
+            cond = format!("{cond} and {}", atom(&mut rng));
+        }
+        let prefix = prefixes[rng.below(prefixes.len() as u64) as usize];
+        let tail = ["", " limit 5", " order by a desc limit 7"][rng.below(3) as usize];
+        let lines = [
+            format!("scan {prefix} where {cond}{tail}"),
+            format!("scan {prefix} * where {cond}{tail}"),
+            format!("count {prefix} where {cond}"),
+        ];
+        for line in lines {
+            if line.starts_with("count") && !tail.is_empty() {
+                continue;
+            }
+            assert_eq!(run(&with, &line), run(&without, &line), "{line}");
+        }
+        if run(&with, &format!("explain scan {prefix} where {cond}")).starts_with("index") {
+            used += 1;
+        }
+    }
+    assert!(used > 100, "the index was used only {used} times");
+}
