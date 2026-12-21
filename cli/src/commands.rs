@@ -746,15 +746,23 @@ fn handle_export(db: &Database, args: &str) -> Result<String, CommandError> {
     let written = (|| -> Result<usize, CommandError> {
         let mut out = std::io::BufWriter::new(file);
         let mut count = 0usize;
+        let mut line = Vec::new();
         for item in db.scan_prefix("").raw() {
             let (_, doc) = item?;
             if !query.matches(&doc) {
                 continue;
             }
-            let doc = bson::Document::try_from(&doc).map_err(DbError::from)?;
-            let json = bson::Bson::Document(doc).into_canonical_extjson();
-            serde_json::to_writer(&mut out, &json).map_err(|e| io(e.into()))?;
-            out.write_all(b"\n").map_err(io)?;
+            line.clear();
+            if canonical_document(&doc, &mut line).is_none() {
+                // Whatever the direct writer does not take is written, or
+                // refused, as the document tree does.
+                line.clear();
+                let doc = bson::Document::try_from(&doc).map_err(DbError::from)?;
+                let json = bson::Bson::Document(doc).into_canonical_extjson();
+                serde_json::to_writer(&mut line, &json).map_err(|e| io(e.into()))?;
+            }
+            line.push(b'\n');
+            out.write_all(&line).map_err(io)?;
             count += 1;
             if query.limit == Some(count) {
                 break;
@@ -776,6 +784,74 @@ fn handle_export(db: &Database, args: &str) -> Result<String, CommandError> {
         documents(count),
         one_line(path)
     ))
+}
+
+/// The canonical extended JSON of a stored document, written without
+/// decoding it into a tree, byte for byte as `Bson::into_canonical_extjson`
+/// and `serde_json` write it. `None` if the bytes cannot be read; a value of a
+/// kind that is not written here (binary, regular expressions, ...) is
+/// converted one at a time.
+fn canonical_document(doc: &bson::raw::RawDocument, out: &mut Vec<u8>) -> Option<()> {
+    out.push(b'{');
+    for (i, item) in doc.iter().enumerate() {
+        let (key, value) = item.ok()?;
+        if i > 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut *out, key.as_str()).ok()?;
+        out.push(b':');
+        canonical_value(value, out)?;
+    }
+    out.push(b'}');
+    Some(())
+}
+
+fn canonical_value(value: bson::raw::RawBsonRef<'_>, out: &mut Vec<u8>) -> Option<()> {
+    use bson::raw::RawBsonRef;
+    match value {
+        RawBsonRef::Document(doc) => canonical_document(doc, out),
+        RawBsonRef::Array(items) => {
+            out.push(b'[');
+            for (i, item) in items.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                canonical_value(item.ok()?, out)?;
+            }
+            out.push(b']');
+            Some(())
+        }
+        RawBsonRef::String(s) => serde_json::to_writer(&mut *out, s).ok(),
+        RawBsonRef::Int32(n) => write!(out, "{{\"$numberInt\":\"{n}\"}}").ok(),
+        RawBsonRef::Int64(n) => write!(out, "{{\"$numberLong\":\"{n}\"}}").ok(),
+        RawBsonRef::Double(f) if f.is_normal() => {
+            let fraction = if f.fract() == 0.0 { ".0" } else { "" };
+            write!(out, "{{\"$numberDouble\":\"{f}{fraction}\"}}").ok()
+        }
+        RawBsonRef::Double(f) if f == 0.0 => {
+            let zero = if f.is_sign_negative() { "-0.0" } else { "0.0" };
+            write!(out, "{{\"$numberDouble\":\"{zero}\"}}").ok()
+        }
+        RawBsonRef::Boolean(b) => {
+            out.extend_from_slice(if b { &b"true"[..] } else { &b"false"[..] });
+            Some(())
+        }
+        RawBsonRef::Null => {
+            out.extend_from_slice(b"null");
+            Some(())
+        }
+        RawBsonRef::DateTime(d) => write!(
+            out,
+            "{{\"$date\":{{\"$numberLong\":\"{}\"}}}}",
+            d.timestamp_millis()
+        )
+        .ok(),
+        RawBsonRef::ObjectId(id) => write!(out, "{{\"$oid\":\"{}\"}}", id.to_hex()).ok(),
+        other => {
+            let json = bson::Bson::try_from(other).ok()?.into_canonical_extjson();
+            serde_json::to_writer(&mut *out, &json).ok()
+        }
+    }
 }
 
 /// Documents an import commits together, at most; a batch is also kept under

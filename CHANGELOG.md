@@ -27,6 +27,7 @@ The library's changes are additions, one of them a new `DbError` variant (the en
 - `Database::open` keeps a relative path as an absolute one. After the process changed its working directory, the index snapshot, the file a compaction writes and the files of a checkpoint were written in the new directory instead of beside the database.
 
 ### Command-line tool
+- `export` writes each document's canonical extended JSON from its stored bytes, without decoding it into a tree first, and the file is the same byte for byte (a test compares every value type, escapes, non-ASCII, extreme numbers and empty nesting): 300,000 documents of about 170 bytes (a 69 MB file), release build, 9 alternating runs, median 1.10 s before and 0.32 s after (1.07 to 1.14 and 0.30 to 0.33).
 - `csv select`, `csv scan`, `csv group by` and `csv distinct by` print what the command lists as CSV with a header line and every row (not the first 50), with the clauses of the command they name.
 - A command word that is one or two edits from a command, and nearer to it than to any other (`selct`, `delet`) is answered with `did you mean 'select'?`; other unknown words get the message they had.
 - `update merge <JSON> where <conditions> [limit N]` sets the fields of a document in the documents that `select * where` shows and keeps their other fields, in one batch, and says how many; it is refused under `--read-only`, with an `_id` in the document, and without a condition that parses.
