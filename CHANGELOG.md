@@ -25,6 +25,7 @@ The library's changes are additions, one of them a new `DbError` variant (the en
 - `Database::open` keeps a relative path as an absolute one. After the process changed its working directory, the index snapshot, the file a compaction writes and the files of a checkpoint were written in the new directory instead of beside the database.
 
 ### Command-line tool
+- A command word that is one or two edits from a command, and nearer to it than to any other (`selct`, `delet`) is answered with `did you mean 'select'?`; other unknown words get the message they had.
 - `update merge <JSON> where <conditions> [limit N]` sets the fields of a document in the documents that `select * where` shows and keeps their other fields, in one batch, and says how many; it is refused under `--read-only`, with an `_id` in the document, and without a condition that parses.
 - `delete where <conditions> [limit N]` deletes the documents that `select * where` shows, in one batch, and says how many; it is refused under `--read-only` and without a condition that parses.
 - `group by <field> [where ...] [limit N]` counts the documents per value of a field, in the order of `order by` (a missing field last), and `distinct by <field> [where ...] [limit N]` lists the values alone.
