@@ -735,18 +735,37 @@ impl Building {
         rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         if self.index.spec.unique {
             let mut worst: Option<(u64, &str)> = None;
-            for pair in rows.windows(2) {
-                let (a, b) = (&pair[0], &pair[1]);
-                if a.0[..a.1 as usize] == b.0[..b.1 as usize] {
-                    // The earlier of the two is the holder; of all the
-                    // clashes, the one that the second document completes
-                    // first is the one that a document-at-a-time build meets.
-                    let (first, second) = if a.2 < b.2 { (a, b) } else { (b, a) };
-                    if worst.is_none_or(|(at, _)| second.2 < at) {
-                        let id = std::str::from_utf8(&first.0[first.1 as usize..]).unwrap_or("");
-                        worst = Some((second.2, id));
+            let mut start = 0;
+            while start < rows.len() {
+                let value = &rows[start].0[..rows[start].1 as usize];
+                let mut end = start + 1;
+                while end < rows.len() && &rows[end].0[..rows[end].1 as usize] == value {
+                    end += 1;
+                }
+                if end - start > 1 {
+                    // The document that comes first in the file holds the
+                    // value, and the one after it is where a build one
+                    // document at a time meets the clash.
+                    let mut first: Option<&Row> = None;
+                    let mut second_at = u64::MAX;
+                    for row in &rows[start..end] {
+                        match first {
+                            Some(f) if f.2 < row.2 => second_at = second_at.min(row.2),
+                            Some(f) => {
+                                second_at = second_at.min(f.2);
+                                first = Some(row);
+                            }
+                            None => first = Some(row),
+                        }
+                    }
+                    if let Some(f) = first
+                        && worst.is_none_or(|(at, _)| second_at < at)
+                    {
+                        let id = std::str::from_utf8(&f.0[f.1 as usize..]).unwrap_or("");
+                        worst = Some((second_at, id));
                     }
                 }
+                start = end;
             }
             if let Some((_, id)) = worst {
                 return Err(DbError::UniqueViolation {
