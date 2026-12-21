@@ -126,7 +126,7 @@ Documents: 1
 
 The commands:
 
-- `insert <JSON>`, `update <id> <JSON>` (an id with spaces in quotes: `update "my doc" {...}`; `select` and `delete` take a quoted id too, which is how to name an id that is `*`), `delete <id>`, and `put <JSON>`, which stores a document under its `_id` whether or not it exists
+- `insert <JSON>`, `update <id> <JSON>` (an id with spaces in quotes: `update "my doc" {...}`; `select` and `delete` take a quoted id too, which is how to name an id that is `*`), `delete <id>`, `delete where <conditions> [limit N]` (deletes exactly the documents that `select * where <conditions> [limit N]` shows, in one batch, all or none, and says how many; a line without a condition that parses is refused, and a lone `where` is still an id), and `put <JSON>`, which stores a document under its `_id` whether or not it exists
 - `select` shows up to 50 documents in a table, `select *` shows all of them, `select <id>` shows one as JSON (relaxed extended JSON, which `put` takes back; there an Int64 that fits in 32 bits is a plain number and comes back as an Int32, while `export` keeps every type)
 - `scan <prefix>` shows the documents whose id starts with `<prefix>`, in key order (the first 50; `scan <prefix> *` shows all), and `count <prefix>` counts them (`count` alone counts every document); a prefix with spaces at an end is written in quotes, `count "user "`
 - `select`, `scan` and `count` take clauses, in this order: `where <conditions>`, `order by <field> [desc]`, `fields <field>, <field>` and `limit N` (`count` takes `where` and `limit` only): `select where age >= 30 and (address.city = "Baku" or vip exists) order by age desc fields name, age limit 10`, `scan user- where name prefix "A"`, `count where tags contains "red"`.

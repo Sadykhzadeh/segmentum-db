@@ -480,9 +480,17 @@ fn path_argument<'a>(
     Ok(path)
 }
 
+const DELETE_WHERE_USAGE: &str = "delete where <conditions> [limit N]";
+
 fn handle_delete(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
         return Err(CommandError::Usage("delete <id>"));
+    }
+    // As for `select`, a lone `where` is an id, and a clause that starts the
+    // line is a clause.
+    let (head, clauses) = split_clauses(args);
+    if head.is_empty() && !clauses.is_empty() {
+        return delete_matching(db, &Query::parse(clauses)?);
     }
     let id = unquote_id(args)?;
 
@@ -491,6 +499,31 @@ fn handle_delete(db: &Database, args: &str) -> Result<String, CommandError> {
     } else {
         Err(DbError::NotFound(id.into_owned()).into())
     }
+}
+
+/// `delete where <conditions> [limit N]`: the documents that `select * where`
+/// shows, deleted in one batch (all or none), and how many there were. A line
+/// without a `where` that parses is refused, never read as "every document".
+fn delete_matching(db: &Database, query: &Query) -> Result<String, CommandError> {
+    if !query.is_filtering() || query.shapes_output() {
+        return Err(CommandError::Usage(DELETE_WHERE_USAGE));
+    }
+    let mut batch = WriteBatch::new();
+    for item in candidates(db, None, query)? {
+        let (id, doc) = item?;
+        if query.matches(&doc) {
+            batch.remove(id);
+            if query.limit == Some(batch.len()) {
+                break;
+            }
+        }
+    }
+    let count = batch.len();
+    if count == 0 {
+        return Ok("No matching documents.".to_string());
+    }
+    db.commit(batch)?;
+    Ok(format!("Deleted {}", documents(count)))
 }
 
 fn handle_backup(db: &Database, args: &str) -> Result<String, CommandError> {
@@ -1736,6 +1769,9 @@ fn handle_help() -> Result<String, CommandError> {
 
   delete <id>            Delete document by ID
                          Example: delete user-123
+                         delete where <conditions> [limit N] - delete the documents that
+                         select * where <conditions> shows, all or none, and say how many;
+                         a lone word where is still an id
 
   select [<id>|*]        Query and display documents
                          select          - show first 50 documents (or all if ≤50)
