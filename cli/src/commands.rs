@@ -914,20 +914,26 @@ fn check_document(doc: &bson::Document, number: usize) -> Result<usize, CommandE
     };
     // A document without an `_id` gets an ObjectId: 17 more bytes, and an id
     // of 24 characters.
-    let (id_len, extra) = if doc.contains_key("_id") {
-        let id = WriteBatch::new()
-            .put(doc.clone())
-            .map_err(|e| fail(e.to_string()))?;
-        if id.is_empty() {
+    let (id_len, extra) = if let Some(id) = doc.get("_id") {
+        // A string or an ObjectId is measured where it is; any other type is
+        // refused by the batch, which words the error.
+        let id_len = match id {
+            bson::Bson::String(s) => s.len(),
+            bson::Bson::ObjectId(_) => 24,
+            _ => {
+                let error = WriteBatch::new().put(doc.clone()).map(|id| id.len());
+                error.map_err(|e| fail(e.to_string()))?
+            }
+        };
+        if id_len == 0 {
             return Err(fail(DbError::EmptyId.to_string()));
         }
-        if id.len() > MAX_ID_LENGTH {
+        if id_len > MAX_ID_LENGTH {
             return Err(fail(format!(
-                "the _id is {} bytes long, more than the {MAX_ID_LENGTH} allowed",
-                id.len()
+                "the _id is {id_len} bytes long, more than the {MAX_ID_LENGTH} allowed"
             )));
         }
-        (id.len(), 0)
+        (id_len, 0)
     } else {
         (24, 17)
     };
