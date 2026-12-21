@@ -3336,14 +3336,51 @@ pub struct Scan {
     /// The entries not yet returned are `entries.items[front..back]`.
     front: usize,
     back: usize,
-    /// Bytes of the file read ahead, starting at `window_start`: documents
-    /// that lie close together in the file are read with one call.
-    window: Vec<u8>,
-    window_start: u64,
+    /// What was read ahead from the front (index 1) and from the back
+    /// (index 0): see [`Gathered`].
+    ahead: [Gathered; 2],
+    /// How many entries the next read ahead takes from each end. It starts at
+    /// one and doubles, so a scan that is dropped after a few items has read
+    /// about as many documents as it returned.
+    batch: [usize; 2],
+    /// Where a window that holds several documents is read to.
+    scratch: Vec<u8>,
 }
 
-/// The most a scan reads ahead in one call.
+/// The most a scan reads ahead in one call when documents lie together.
 const READ_AHEAD: usize = 64 * 1024;
+
+/// Two documents of a read ahead are read with one call when the bytes between
+/// them are no more than this: the extra bytes cost less than another call,
+/// and on a cold file they are in the pages that are read anyway.
+const GATHER_GAP: u64 = 4096;
+
+/// The most bytes of the file one call of a read ahead reads.
+const GATHER_WINDOW: u64 = 1 << 20;
+
+/// The most bytes of documents a read ahead holds, and the most entries it
+/// takes (a document larger than the first is read on its own).
+const GATHER_BYTES: u64 = 2 << 20;
+const GATHER_ENTRIES: usize = 16 * 1024;
+
+/// The put operations of a run of entries of a scan, read ahead: the entries
+/// are sorted by their place in the file and the ones that lie close together
+/// are read with one call, however far apart they are in key order, and the
+/// bytes are kept in key order for the scan to take from.
+#[derive(Default)]
+struct Gathered {
+    /// The entries `lo..hi` of the scan are held.
+    lo: usize,
+    hi: usize,
+    /// The operations, one after the other in key order.
+    buf: Vec<u8>,
+    /// Where in `buf` the operation of entry `lo + k` starts, or `NOT_READ`
+    /// if its read failed (it is then read again on its own, which reports
+    /// the error for that document alone).
+    at: Vec<usize>,
+}
+
+const NOT_READ: usize = usize::MAX;
 
 /// The fewest ids in a run for `Taken::from_ids` to walk the primary index
 /// along it instead of looking each id up.
@@ -3439,8 +3476,9 @@ impl Scan {
             front: 0,
             back: entries.items.len(),
             entries,
-            window: Vec::new(),
-            window_start: 0,
+            ahead: Default::default(),
+            batch: [1, 1],
+            scratch: Vec::new(),
         }
     }
 
@@ -3449,7 +3487,7 @@ impl Scan {
     fn item<T: Decode>(&mut self, i: usize, forward: bool) -> Result<(String, T)> {
         let id = self.entries.id(i).to_string();
         let entry = self.entries.items[i].1;
-        self.read(&id, entry, forward).map(|doc| (id, doc))
+        self.read(i, &id, entry, forward).map(|doc| (id, doc))
     }
 
     /// The same scan, giving each document as the BSON bytes stored in the
@@ -3458,60 +3496,137 @@ impl Scan {
         RawScan(self)
     }
 
-    /// Reads the document of `entry`, from the read-ahead window when it is
-    /// there. Otherwise the window is refilled with the span of this entry and
-    /// of the entries that come next in the direction of reading, for as long
-    /// as they are near enough that the span is mostly documents: at most
-    /// [`READ_AHEAD`] bytes, and no more than twice the bytes of the
-    /// documents in it plus 4 KiB. Documents in key order that were written in
-    /// key order are then read many to a call, and documents spread over the
-    /// file cost one read each, as before.
-    fn read<T: Decode>(&mut self, id: &str, entry: IndexEntry, forward: bool) -> Result<T> {
-        let len = put_op_len(id.len(), entry.size as usize) as u64;
-        let in_window = entry.offset >= self.window_start
-            && entry.offset + len <= self.window_start + self.window.len() as u64;
-        if !in_window && !self.fill(entry.offset, len, forward) {
-            return read_checked(self.files.reader(), id, entry);
+    /// Reads the document of entry `i`, from what was read ahead when it is
+    /// there. Otherwise the next entries in the direction of reading are read
+    /// ahead (see [`Scan::gather`]).
+    fn read<T: Decode>(
+        &mut self,
+        i: usize,
+        id: &str,
+        entry: IndexEntry,
+        forward: bool,
+    ) -> Result<T> {
+        let side = usize::from(forward);
+        if !(self.ahead[side].lo..self.ahead[side].hi).contains(&i) {
+            self.gather(i, forward);
         }
-        let at = (entry.offset - self.window_start) as usize;
-        T::decode(checked_document(
-            &self.window[at..at + len as usize],
-            id,
-            entry,
-        )?)
+        let held = &self.ahead[side];
+        if (held.lo..held.hi).contains(&i) {
+            let at = held.at[i - held.lo];
+            if at != NOT_READ {
+                let len = self.entries.op_len(i) as usize;
+                return T::decode(checked_document(&held.buf[at..at + len], id, entry)?);
+            }
+        }
+        read_checked(self.files.reader(), id, entry)
     }
 
-    /// Plans and reads a new window that holds `[offset, offset + len)`.
-    /// False when the window would hold that document only, or the read
-    /// failed: the document is then read on its own.
-    fn fill(&mut self, offset: u64, len: u64, forward: bool) -> bool {
-        let (mut lo, mut hi, mut useful) = (offset, offset + len, len);
-        let rest = self.front..self.back;
-        let next: Box<dyn Iterator<Item = usize>> = if forward {
-            Box::new(rest)
+    /// Reads ahead the entries from `i` on in the direction of reading, as many
+    /// as `batch` says (at most [`GATHER_ENTRIES`] and [`GATHER_BYTES`] of
+    /// documents). They are read in the order of their place in the file, and
+    /// documents that lie within [`GATHER_GAP`] of each other, up to
+    /// [`GATHER_WINDOW`] bytes, are read with one call: documents written in
+    /// key order come many to a call, and so do the documents of a prefix
+    /// whose ids were written in random order, which a file of modest size
+    /// holds in every few pages. A read that fails leaves its documents to be
+    /// read on their own.
+    fn gather(&mut self, i: usize, forward: bool) {
+        let side = usize::from(forward);
+        let want = self.batch[side];
+        self.batch[side] = (want * 2).min(GATHER_ENTRIES);
+        let (lo, hi) = if forward {
+            (i, (i + want).min(self.back))
         } else {
-            Box::new(rest.rev())
+            ((i + 1).saturating_sub(want).max(self.front), i + 1)
         };
-        let mut more = false;
-        for i in next {
-            let (len, entry) = (self.entries.op_len(i), self.entries.items[i].1);
-            let (new_lo, new_hi) = (lo.min(entry.offset), hi.max(entry.offset + len));
-            let span = new_hi - new_lo;
-            if span > READ_AHEAD as u64 || span > 2 * (useful + len) + 4096 {
+        // Cut where the bytes reach the limit, in the direction of reading
+        // (the first entry always stays).
+        let mut total = 0u64;
+        let mut taken = 0;
+        for k in 0..hi - lo {
+            let j = if forward { lo + k } else { hi - 1 - k };
+            let len = self.entries.op_len(j);
+            if taken > 0 && total + len > GATHER_BYTES {
                 break;
             }
-            (lo, hi, useful, more) = (new_lo, new_hi, useful + len, true);
+            total += len;
+            taken += 1;
         }
-        if !more {
-            return false;
+        let (lo, hi) = if forward {
+            (lo, lo + taken)
+        } else {
+            (hi - taken, hi)
+        };
+
+        let held = &mut self.ahead[side];
+        held.lo = lo;
+        held.hi = hi;
+        held.buf.clear();
+        held.buf.resize(total as usize, 0);
+        held.at.clear();
+        // Each operation: its place in the file, its length and its slot
+        // (where it goes in `buf`, which is in key order).
+        let mut places: Vec<(u64, usize, usize)> = Vec::with_capacity(hi - lo);
+        let mut starts: Vec<usize> = Vec::with_capacity(hi - lo);
+        let mut start = 0usize;
+        for j in lo..hi {
+            let len = self.entries.op_len(j) as usize;
+            held.at.push(NOT_READ);
+            places.push((self.entries.items[j].1.offset, len, j - lo));
+            starts.push(start);
+            start += len;
         }
-        self.window.resize((hi - lo) as usize, 0);
-        if read_exact_at(self.files.reader(), &mut self.window, lo).is_err() {
-            self.window.clear();
-            return false;
+        places.sort_unstable_by_key(|&(offset, _, _)| offset);
+
+        let reader = self.files.reader();
+        let mut k = 0;
+        while k < places.len() {
+            let window_lo = places[k].0;
+            let mut window_hi = window_lo + places[k].1 as u64;
+            let mut e = k + 1;
+            while e < places.len() {
+                let (offset, len, _) = places[e];
+                let new_hi = window_hi.max(offset + len as u64);
+                if offset > window_hi + GATHER_GAP || new_hi - window_lo > GATHER_WINDOW {
+                    break;
+                }
+                window_hi = new_hi;
+                e += 1;
+            }
+            if e == k + 1 {
+                let (_, len, slot) = places[k];
+                let to = starts[slot];
+                if read_exact_at(reader, &mut held.buf[to..to + len], window_lo).is_ok() {
+                    held.at[slot] = to;
+                }
+            } else if places[k..e]
+                .windows(2)
+                .all(|w| w[1].0 == w[0].0 + w[0].1 as u64 && w[1].2 == w[0].2 + 1)
+            {
+                // The documents are next to each other in the file, in key
+                // order (a compacted file): they land in `buf` as they are
+                // read, with no copy.
+                let first = places[k].2;
+                let to = starts[first];
+                let span = (window_hi - window_lo) as usize;
+                if read_exact_at(reader, &mut held.buf[to..to + span], window_lo).is_ok() {
+                    for &(_, _, slot) in &places[k..e] {
+                        held.at[slot] = starts[slot];
+                    }
+                }
+            } else {
+                self.scratch.resize((window_hi - window_lo) as usize, 0);
+                if read_exact_at(reader, &mut self.scratch, window_lo).is_ok() {
+                    for &(offset, len, slot) in &places[k..e] {
+                        let from = (offset - window_lo) as usize;
+                        let to = starts[slot];
+                        held.buf[to..to + len].copy_from_slice(&self.scratch[from..from + len]);
+                        held.at[slot] = to;
+                    }
+                }
+            }
+            k = e;
         }
-        self.window_start = lo;
-        true
     }
 
     /// The ids of the documents not yet read, each with the size in bytes of

@@ -174,3 +174,108 @@ fn a_damaged_document_fails_alone_among_its_neighbours() {
     assert!(db.find_raw("op/10").is_err());
     assert!(db.find_raw("op/09").unwrap().is_some());
 }
+
+#[test]
+fn ids_written_in_random_order_come_back_exactly() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
+    let n = 1500;
+    // The ids in a scrambled order, with documents of another prefix between
+    // them, so that the documents of one scan lie a few hundred bytes to
+    // some kilobytes apart, in no order, and one of them is larger than the
+    // most a read ahead takes in one call.
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut state = 12345u64;
+    for i in (1..n).rev() {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        order.swap(i, (state >> 33) as usize % (i + 1));
+    }
+    for chunk in order.chunks(100) {
+        let mut batch = WriteBatch::new();
+        for &i in chunk {
+            let mut d = doc_of(i);
+            if i == 7 {
+                d.insert("pad", "y".repeat(1_300_000));
+            }
+            batch.insert(d).unwrap();
+            batch
+                .insert(doc! { "_id": format!("other/{i:05}"), "pad": "z".repeat((i * 37) % 900) })
+                .unwrap();
+        }
+        db.commit(batch).unwrap();
+    }
+    check_both_ways(&db, n);
+    db.compact().unwrap();
+    check_both_ways(&db, n);
+}
+
+#[test]
+fn a_scan_started_before_writes_and_a_compaction_returns_the_documents_as_they_were() {
+    for from_back in [false, true] {
+        let dir = tempdir().unwrap();
+        let db = Database::open(dir.path().join("db.sdb")).unwrap();
+        let n = 600;
+        let mut order: Vec<usize> = (0..n).collect();
+        let mut state = 99u64;
+        for i in (1..n).rev() {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            order.swap(i, (state >> 33) as usize % (i + 1));
+        }
+        for chunk in order.chunks(50) {
+            let mut batch = WriteBatch::new();
+            for &i in chunk {
+                batch.insert(doc_of(i)).unwrap();
+            }
+            db.commit(batch).unwrap();
+        }
+        let want: Vec<(String, Document)> = (0..n)
+            .map(|i| {
+                let id = format!("op/{i:05}");
+                let doc = db.find(&id).unwrap().unwrap();
+                (id, doc)
+            })
+            .collect();
+
+        let mut scan = db.scan_prefix("op/");
+        let mut seen = Vec::new();
+        // Enough to read a batch and have more of them still to come.
+        for _ in 0..20 {
+            let item = if from_back {
+                scan.next_back()
+            } else {
+                scan.next()
+            };
+            seen.push(item.unwrap().unwrap());
+        }
+
+        // Changes to the documents not yet returned, and to others, then a
+        // compaction that moves everything.
+        for i in (0..n).filter(|i| i % 4 == 1) {
+            db.update(doc! { "_id": format!("op/{i:05}"), "changed": true })
+                .unwrap();
+        }
+        for i in (0..n).filter(|i| i % 4 == 2) {
+            db.delete(&format!("op/{i:05}")).unwrap();
+        }
+        for i in n..n + 30 {
+            db.insert(doc_of(i)).unwrap();
+        }
+        db.compact().unwrap();
+
+        let rest: Vec<(String, Document)> = if from_back {
+            scan.rev().map(|item| item.unwrap()).collect()
+        } else {
+            scan.map(|item| item.unwrap()).collect()
+        };
+        let mut got = seen;
+        got.extend(rest);
+        if from_back {
+            got.reverse();
+        }
+        assert_eq!(got, want);
+    }
+}
