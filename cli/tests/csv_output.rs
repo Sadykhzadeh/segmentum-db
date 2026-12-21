@@ -1,0 +1,75 @@
+//! `csv select|scan|group|distinct ...`.
+
+use bson::doc;
+use segmentum::Database;
+use segmentum_cli::commands::execute_command;
+use tempfile::{TempDir, tempdir};
+
+fn open() -> (Database, TempDir) {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("c.sdb")).unwrap();
+    db.put(doc! { "_id": "a/1", "name": "Alice", "age": 30, "ok": true })
+        .unwrap();
+    db.put(doc! { "_id": "a/2", "name": "Bob, Jr.", "note": "say \"hi\"\nthere", "age": 25 })
+        .unwrap();
+    db.put(doc! { "_id": "b/1", "name": "Cy", "tags": ["x", "y"], "nothing": bson::Bson::Null, "age": 25 }).unwrap();
+    (db, dir)
+}
+
+fn run(db: &Database, line: &str) -> String {
+    execute_command(db, line).unwrap_or_else(|e| panic!("{line}: {e}"))
+}
+
+#[test]
+fn select_gives_a_header_and_every_document() {
+    let (db, _dir) = open();
+    let out = run(&db, "csv select");
+    assert_eq!(
+        out,
+        "_id,name,age,ok,note,tags,nothing\n\
+         a/1,Alice,30,true,,,\n\
+         a/2,\"Bob, Jr.\",25,,\"say \"\"hi\"\"\nthere\",,\n\
+         b/1,Cy,25,,,\"[\"\"x\"\",\"\"y\"\"]\",\n"
+            .trim_end()
+    );
+}
+
+#[test]
+fn clauses_and_scan_work_as_in_the_table_commands() {
+    let (db, _dir) = open();
+    assert_eq!(
+        run(
+            &db,
+            "csv select where age = 25 order by name desc fields name, age limit 5"
+        ),
+        "_id,name,age\nb/1,Cy,25\na/2,\"Bob, Jr.\",25"
+    );
+    assert_eq!(
+        run(&db, "csv scan a/ * fields age"),
+        "_id,age\na/1,30\na/2,25"
+    );
+    assert_eq!(run(&db, "csv select where age = 99"), "_id");
+    assert_eq!(
+        run(&db, "csv scan b/ limit 1 fields name"),
+        "_id,name\nb/1,Cy"
+    );
+}
+
+#[test]
+fn group_and_distinct_give_the_values() {
+    let (db, _dir) = open();
+    assert_eq!(run(&db, "csv group by age"), "value,documents\n25,2\n30,1");
+    assert_eq!(
+        run(&db, "csv group by note"),
+        "value,documents\n\"say \"\"hi\"\"\nthere\",1\n,2"
+    );
+    assert_eq!(run(&db, "csv distinct by age limit 1"), "value\n25");
+}
+
+#[test]
+fn it_refuses_what_it_cannot_list() {
+    let (db, _dir) = open();
+    for line in ["csv", "csv info", "csv select a/1", "csv group age"] {
+        assert!(execute_command(&db, line).is_err(), "{line}");
+    }
+}
