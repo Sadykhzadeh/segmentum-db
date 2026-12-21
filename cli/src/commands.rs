@@ -1056,13 +1056,96 @@ fn check_document(doc: &bson::Document, number: usize) -> Result<usize, CommandE
     Ok(11 + id_len + size)
 }
 
+/// A JSON value read into BSON as `Bson::try_from(serde_json::Value)` reads
+/// one that has no extended JSON in it: an integer is an Int32 if it fits,
+/// else an Int64, any other number a Double.
+struct PlainJson(bson::Bson);
+
+impl<'de> serde::Deserialize<'de> for PlainJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = PlainJson;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<PlainJson, E> {
+                Ok(PlainJson(bson::Bson::Boolean(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<PlainJson, E> {
+                Ok(PlainJson(match i32::try_from(v) {
+                    Ok(n) => bson::Bson::Int32(n),
+                    Err(_) => bson::Bson::Int64(v),
+                }))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<PlainJson, E> {
+                match i64::try_from(v) {
+                    Ok(n) => self.visit_i64(n),
+                    Err(_) => Ok(PlainJson(bson::Bson::Double(v as f64))),
+                }
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<PlainJson, E> {
+                Ok(PlainJson(bson::Bson::Double(v)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<PlainJson, E> {
+                Ok(PlainJson(bson::Bson::String(v.to_string())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<PlainJson, E> {
+                Ok(PlainJson(bson::Bson::String(v)))
+            }
+
+            fn visit_unit<E>(self) -> Result<PlainJson, E> {
+                Ok(PlainJson(bson::Bson::Null))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<PlainJson, A::Error> {
+                let mut items = Vec::new();
+                while let Some(PlainJson(item)) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(PlainJson(bson::Bson::Array(items)))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<PlainJson, A::Error> {
+                let mut doc = bson::Document::new();
+                while let Some((key, PlainJson(value))) = map.next_entry::<String, PlainJson>()? {
+                    doc.insert(key, value);
+                }
+                Ok(PlainJson(bson::Bson::Document(doc)))
+            }
+        }
+        deserializer.deserialize_any(Visit)
+    }
+}
+
 /// One line of an import file as a document.
 fn parse_line(line: &str, number: usize) -> Result<bson::Document, CommandError> {
     let fail = |reason: String| CommandError::Import {
         line: number,
         reason,
     };
-    let json: serde_json::Value = serde_json::from_str(line).map_err(|e| fail(e.to_string()))?;
+    // Extended JSON is an object with a key that starts with `$`. A line
+    // without one is read straight into BSON; any other, one with the sign
+    // written as an escape included, through the tree `Bson::try_from` takes.
+    let parsed = if line.contains('$') || line.contains("\\u0024") {
+        serde_json::from_str::<serde_json::Value>(line).map(Err)
+    } else {
+        serde_json::from_str::<PlainJson>(line).map(|PlainJson(value)| Ok(value))
+    }
+    .map_err(|e| fail(e.to_string()))?;
     // `Bson::try_from` would store an integer outside `i64` as a double,
     // rounded; `put` refuses it, and so does import.
     if let Some(n) = out_of_range_integer(line) {
@@ -1070,7 +1153,11 @@ fn parse_line(line: &str, number: usize) -> Result<bson::Document, CommandError>
             "the integer {n} does not fit in a 64-bit signed integer"
         )));
     }
-    match bson::Bson::try_from(json).map_err(|e| fail(e.to_string()))? {
+    let value = match parsed {
+        Ok(value) => value,
+        Err(json) => bson::Bson::try_from(json).map_err(|e| fail(e.to_string()))?,
+    };
+    match value {
         bson::Bson::Document(doc) => Ok(doc),
         other => Err(fail(format!(
             "a JSON object was expected, found {:?}",

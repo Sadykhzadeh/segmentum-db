@@ -498,6 +498,7 @@ dependencies = [
  "log",
  "rustyline",
  "segmentum",
+ "serde",
  "serde_json",
  "tabled",
  "tempfile",
