@@ -394,7 +394,67 @@ fn handle_put(db: &Database, args: &str) -> Result<String, CommandError> {
     Ok(format!("Stored with id: {}", one_line(&id.to_string())))
 }
 
+const UPDATE_MERGE_USAGE: &str = "update merge <JSON> where <conditions> [limit N]";
+
+/// `merge <JSON>` and the clauses that follow it, when the line is `update
+/// merge <JSON> where ...`. Without a `where` after the document the line is
+/// an `update` of the id `merge`, as it always was.
+fn merge_arguments(args: &str) -> Option<(&str, &str)> {
+    let args = args.trim();
+    let (word, rest) = args.split_once(char::is_whitespace)?;
+    if !word.eq_ignore_ascii_case("merge") {
+        return None;
+    }
+    let json = rest.trim_start();
+    if !json.starts_with('{') {
+        return None;
+    }
+    let mut values = serde_json::Deserializer::from_str(json).into_iter::<serde_json::Value>();
+    values.next()?.ok()?;
+    let end = values.byte_offset();
+    let (head, clauses) = split_clauses(&json[end..]);
+    (head.is_empty() && !clauses.is_empty()).then(|| (&json[..end], clauses))
+}
+
+/// `update merge <JSON> where <conditions> [limit N]`: the fields of the
+/// document are set in every document that `select * where` shows, the other
+/// fields stay, in one batch (all or none), and how many there were is said.
+fn update_matching(db: &Database, json: &str, clauses: &str) -> Result<String, CommandError> {
+    let merge = parse_document(json)?;
+    let query = Query::parse(clauses)?;
+    if merge.is_empty()
+        || merge.contains_key("_id")
+        || !query.is_filtering()
+        || query.shapes_output()
+    {
+        return Err(CommandError::Usage(UPDATE_MERGE_USAGE));
+    }
+    let mut batch = WriteBatch::new();
+    for item in candidates(db, None, &query)? {
+        let (_, raw) = item?;
+        if query.matches(&raw) {
+            let mut doc = bson::Document::try_from(&raw).map_err(DbError::from)?;
+            for (key, value) in &merge {
+                doc.insert(key.clone(), value.clone());
+            }
+            batch.update(doc);
+            if query.limit == Some(batch.len()) {
+                break;
+            }
+        }
+    }
+    let count = batch.len();
+    if count == 0 {
+        return Ok("No matching documents.".to_string());
+    }
+    db.commit(batch)?;
+    Ok(format!("Updated {}", documents(count)))
+}
+
 fn handle_update(db: &Database, args: &str) -> Result<String, CommandError> {
+    if let Some((json, clauses)) = merge_arguments(args) {
+        return update_matching(db, json, clauses);
+    }
     let (id, mut doc) = split_id_and_document(args)?;
     let id = id.as_str();
 
@@ -1766,6 +1826,9 @@ fn handle_help() -> Result<String, CommandError> {
                          with spaces is written in quotes: update "my doc" {...}
                          (select and delete take a quoted id too, as "*")
                          Example: update user-123 {"name": "Bob", "age": 31}
+                         update merge <JSON> where <conditions> [limit N] - set the
+                         fields of <JSON> in the documents that select * where shows,
+                         keeping their other fields, all or none, and say how many
 
   delete <id>            Delete document by ID
                          Example: delete user-123
