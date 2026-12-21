@@ -55,3 +55,27 @@ fn a_line_that_is_not_a_command_or_lacks_an_argument_says_so() {
         assert_eq!(message, format!("Usage: {usage}"), "{command}");
     }
 }
+
+#[test]
+fn a_mistyped_command_names_the_one_it_is_near() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("t.sdb")).unwrap();
+    for (typed, near) in [
+        ("selct", "select"),
+        ("delet", "delete"),
+        ("exprot", "export"),
+    ] {
+        let e = execute_command(&db, &format!("{typed} x"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            e,
+            format!("Unknown command '{typed}'; did you mean '{near}'? Type 'help' for the list")
+        );
+    }
+    // Too short, or near nothing, or near two: no guess.
+    for typed in ["sel", "frobnicate", "inde"] {
+        let e = execute_command(&db, typed).unwrap_err().to_string();
+        assert!(!e.contains("did you mean"), "{typed}: {e}");
+    }
+}

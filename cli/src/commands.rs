@@ -64,9 +64,13 @@ struct Plain<'a>(&'a CommandError);
 impl std::fmt::Display for Plain<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.0 {
-            CommandError::Unknown(command) => {
-                write!(f, "Unknown command '{command}'; type 'help' for the list")
-            }
+            CommandError::Unknown(command) => match closest_command(command) {
+                Some(near) => write!(
+                    f,
+                    "Unknown command '{command}'; did you mean '{near}'? Type 'help' for the list"
+                ),
+                None => write!(f, "Unknown command '{command}'; type 'help' for the list"),
+            },
             CommandError::Usage(usage) => write!(f, "Usage: {usage}"),
             CommandError::Json(e) => write!(f, "Invalid document: {e}"),
             CommandError::Quoted(e) => write!(f, "Invalid quoted argument: {e}"),
@@ -101,6 +105,57 @@ impl std::fmt::Display for Plain<'_> {
             CommandError::Index(reason) => f.write_str(reason),
         }
     }
+}
+
+const COMMAND_NAMES: [&str; 20] = [
+    "insert",
+    "put",
+    "update",
+    "delete",
+    "compact",
+    "checkpoint",
+    "backup",
+    "export",
+    "import",
+    "index",
+    "indexes",
+    "explain",
+    "select",
+    "scan",
+    "count",
+    "group",
+    "distinct",
+    "info",
+    "verify",
+    "help",
+];
+
+/// The command a mistyped word is one or two edits away from, if there is
+/// exactly one such command and the word is long enough to be a typo and not
+/// another word.
+fn closest_command(word: &str) -> Option<&'static str> {
+    fn distance(a: &str, b: &str) -> usize {
+        let b: Vec<char> = b.chars().collect();
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.chars().enumerate() {
+            let mut diagonal = row[0];
+            row[0] = i + 1;
+            for (j, cb) in b.iter().enumerate() {
+                let up = row[j + 1];
+                row[j + 1] = (diagonal + usize::from(ca != *cb))
+                    .min(row[j] + 1)
+                    .min(up + 1);
+                diagonal = up;
+            }
+        }
+        row[b.len()]
+    }
+    if word.chars().count() < 4 {
+        return None;
+    }
+    let mut near = COMMAND_NAMES.iter().filter(|c| distance(word, c) <= 2);
+    let first = near.next()?;
+    near.next().is_none().then_some(*first)
 }
 
 impl std::error::Error for CommandError {}
