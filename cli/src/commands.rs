@@ -49,6 +49,9 @@ pub enum CommandError {
     Condition(String),
     /// An index could not be created; this is why, in words.
     Index(String),
+    /// A `delete where` or `update merge` matches more documents than one
+    /// commit takes; nothing was changed.
+    TooMany(String),
 }
 
 /// What an error says, with control characters in it (an id, a path, a word of
@@ -103,6 +106,7 @@ impl std::fmt::Display for Plain<'_> {
             CommandError::File { path, error } => write!(f, "{path}: {error}"),
             CommandError::Condition(reason) => write!(f, "Invalid condition: {reason}"),
             CommandError::Index(reason) => f.write_str(reason),
+            CommandError::TooMany(reason) => f.write_str(reason),
         }
     }
 }
@@ -504,7 +508,7 @@ fn update_matching(db: &Database, json: &str, clauses: &str) -> Result<String, C
     if count == 0 {
         return Ok("No matching documents.".to_string());
     }
-    db.commit(batch)?;
+    commit_matching(db, batch, count)?;
     Ok(format!("Updated {}", documents(count)))
 }
 
@@ -618,6 +622,33 @@ fn handle_delete(db: &Database, args: &str) -> Result<String, CommandError> {
     }
 }
 
+/// Commits the batch of a line that changes every document that matches. A
+/// batch has a largest size, and the error says what to do about it.
+fn commit_matching(db: &Database, batch: WriteBatch, count: usize) -> Result<(), CommandError> {
+    db.commit(batch).map_err(|e| {
+        // The error of a batch names the operation that went over.
+        let cause = match &e {
+            DbError::BatchOperation { source, .. } => &**source,
+            other => other,
+        };
+        let over = match cause {
+            DbError::BatchTooManyOperations { max } => Some(format!(
+                "{count} documents match, more than the {max} that one commit takes"
+            )),
+            DbError::BatchTooLarge { max, .. } => Some(format!(
+                "the {count} matching documents take more than the {max} bytes that one commit takes"
+            )),
+            _ => None,
+        };
+        match over {
+            Some(what) => CommandError::TooMany(format!(
+                "{what}; nothing was changed. Add 'limit N' to take fewer of them"
+            )),
+            None => e.into(),
+        }
+    })
+}
+
 /// `delete where <conditions> [limit N]`: the documents that `select * where`
 /// shows, deleted in one batch (all or none), and how many there were. A line
 /// without a `where` that parses is refused, never read as "every document".
@@ -639,7 +670,7 @@ fn delete_matching(db: &Database, query: &Query) -> Result<String, CommandError>
     if count == 0 {
         return Ok("No matching documents.".to_string());
     }
-    db.commit(batch)?;
+    commit_matching(db, batch, count)?;
     Ok(format!("Deleted {}", documents(count)))
 }
 
