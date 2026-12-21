@@ -25,6 +25,7 @@ The library's changes are additions, one of them a new `DbError` variant (the en
 - `Database::open` keeps a relative path as an absolute one. After the process changed its working directory, the index snapshot, the file a compaction writes and the files of a checkpoint were written in the new directory instead of beside the database.
 
 ### Command-line tool
+- `group by <field> [where ...] [limit N]` counts the documents per value of a field, in the order of `order by` (a missing field last), and `distinct by <field> [where ...] [limit N]` lists the values alone.
 - `index create` and `index drop` take a name or a field in quotes (`index create by_city on "home city"`), where a field with a space could not be named and a quoted one made an index on a field with the quotes in its name, which no document has.
 - An index that cannot be built at `open` or `create_index` because a stored document is not valid BSON names the document (`the document 'x' cannot be indexed: ...`) in its `InvalidDocument` error.
 - A `backup` of a database with indexes writes the copy's definitions before it replaces the old copy, not after: when that write failed (a full disk), the destination already held the new documents with no indexes while `backup` returned an error.

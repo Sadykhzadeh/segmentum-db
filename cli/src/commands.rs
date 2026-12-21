@@ -6,7 +6,7 @@ use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use tabled::{Table, Tabled, settings::Style};
 
-use crate::filter::{IndexChoice, Query, SortKey, same_value, split_clauses};
+use crate::filter::{Groups, IndexChoice, Query, SortKey, parse_by, same_value, split_clauses};
 
 /// Why a command line was not carried out. New kinds of failure may be added
 /// in a minor release.
@@ -164,6 +164,8 @@ pub fn execute_command(db: &Database, line: &str) -> Result<String, CommandError
         "select" => handle_select(db, rest),
         "scan" => handle_scan(db, rest),
         "count" => handle_count(db, rest),
+        "group" => handle_group(db, rest, true),
+        "distinct" => handle_group(db, rest, false),
         "info" => {
             no_arguments(rest, "info")?;
             handle_info(db)
@@ -1021,6 +1023,68 @@ fn handle_count(db: &Database, args: &str) -> Result<String, CommandError> {
     ))
 }
 
+const GROUP_USAGE: &str = "group by <field> [where <conditions>] [limit N]";
+const DISTINCT_USAGE: &str = "distinct by <field> [where <conditions>] [limit N]";
+
+/// `group by <field> [where ...] [limit N]`: each value the field has among
+/// the documents, with how many have it, in the order of `order by`; `distinct
+/// by <field> ...` lists the values alone. `limit N` keeps the first N values.
+fn handle_group(db: &Database, args: &str, counts: bool) -> Result<String, CommandError> {
+    let (field, query) = parse_by(args, if counts { GROUP_USAGE } else { DISTINCT_USAGE })?;
+    let mut groups = Groups::new(field);
+    let mut total = 0usize;
+    for item in candidates(db, None, &query)? {
+        let (_, doc) = item?;
+        if query.matches(&doc) {
+            groups.add(&doc);
+            total += 1;
+        }
+    }
+    if total == 0 {
+        let matching = if query.is_filtering() {
+            "matching "
+        } else {
+            ""
+        };
+        return Ok(format!("No {matching}documents."));
+    }
+    let rows = groups.into_rows();
+    let found = rows.len();
+    let shown = query.limit.map_or(found, |n| n.min(found));
+    let what = if counts { "groups" } else { "distinct values" };
+    let footer = if shown < found {
+        format!("Showing {shown} of {found} {what}.")
+    } else {
+        format!(
+            "{}: {found}",
+            if counts { "Groups" } else { "Distinct values" }
+        )
+    };
+    let rows = rows.into_iter().take(shown).map(|(value, n)| {
+        let value = value.map_or_else(|| "(missing)".to_string(), |v| format_bson_value(&v));
+        (value, n)
+    });
+    let table = if counts {
+        #[derive(Tabled)]
+        struct Row {
+            value: String,
+            documents: usize,
+        }
+        let mut table = Table::new(rows.map(|(value, documents)| Row { value, documents }));
+        table.with(Style::rounded());
+        table.to_string()
+    } else {
+        #[derive(Tabled)]
+        struct Row {
+            value: String,
+        }
+        let mut table = Table::new(rows.map(|(value, _)| Row { value }));
+        table.with(Style::rounded());
+        table.to_string()
+    };
+    Ok(format!("{table}\n\n{footer}"))
+}
+
 type Source = Box<dyn Iterator<Item = Result<(String, bson::RawDocumentBuf), DbError>>>;
 
 /// An index is used only when its range holds at most this share of the
@@ -1693,6 +1757,15 @@ fn handle_help() -> Result<String, CommandError> {
                          or all of them
                          Example: count ws/alpha/
                          count [<prefix>] where <conditions> [limit N] - only those that match
+
+  group by <field> [where <conditions>] [limit N]
+                         Each value the field has among the matching documents, with how
+                         many documents have it, in the order of order by (a missing
+                         field last); limit N keeps the first N values
+                         Example: group by address.city where age >= 30
+
+  distinct by <field> [where <conditions>] [limit N]
+                         The values alone, as group by finds them
 
   Clauses of select, scan and count (export takes where and limit), in this order:
     where <conditions>     order by <field> [asc|desc]     fields <f>, <f>     limit N

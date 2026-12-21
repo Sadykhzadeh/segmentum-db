@@ -554,20 +554,7 @@ impl Query {
         let Some(order) = &self.order else {
             return SortKey::Missing;
         };
-        match lookup(doc, &order.path) {
-            None => SortKey::Missing,
-            Some(RawBsonRef::Null) => SortKey::Null,
-            Some(RawBsonRef::String(s) | RawBsonRef::Symbol(s)) => SortKey::Str(s.to_string()),
-            Some(RawBsonRef::Document(_)) => SortKey::Doc,
-            Some(RawBsonRef::Array(_)) => SortKey::Arr,
-            Some(RawBsonRef::ObjectId(id)) => SortKey::Oid(id.bytes()),
-            Some(RawBsonRef::Boolean(b)) => SortKey::Bool(b),
-            Some(RawBsonRef::DateTime(d)) => SortKey::Date(d.timestamp_millis()),
-            Some(other) => match number(other) {
-                Some(n) => SortKey::Num(n),
-                None => SortKey::Other,
-            },
-        }
+        key_of(lookup(doc, &order.path))
     }
 
     /// How two sort keys are ordered by the `order by` (`desc` reverses what
@@ -601,6 +588,116 @@ impl Query {
             }
         }
         Ok(out)
+    }
+}
+
+/// The sort key of the value of a field, `Missing` if the document has none.
+fn key_of(value: Option<RawBsonRef<'_>>) -> SortKey {
+    match value {
+        None => SortKey::Missing,
+        Some(RawBsonRef::Null) => SortKey::Null,
+        Some(RawBsonRef::String(s) | RawBsonRef::Symbol(s)) => SortKey::Str(s.to_string()),
+        Some(RawBsonRef::Document(_)) => SortKey::Doc,
+        Some(RawBsonRef::Array(_)) => SortKey::Arr,
+        Some(RawBsonRef::ObjectId(id)) => SortKey::Oid(id.bytes()),
+        Some(RawBsonRef::Boolean(b)) => SortKey::Bool(b),
+        Some(RawBsonRef::DateTime(d)) => SortKey::Date(d.timestamp_millis()),
+        Some(other) => match number(other) {
+            Some(n) => SortKey::Num(n),
+            None => SortKey::Other,
+        },
+    }
+}
+
+/// `by <field>` and the clauses after it, for `group` and `distinct`: only
+/// `where` and `limit` go with them.
+pub fn parse_by(args: &str, usage: &'static str) -> Result<(Path, Query), CommandError> {
+    let mut p = Parser {
+        src: args.trim(),
+        at: 0,
+        depth: 0,
+    };
+    if !p.keyword("by") {
+        return Err(CommandError::Usage(usage));
+    }
+    let path = p.path("a field name after 'by'")?;
+    p.skip();
+    let query = Query::parse(p.rest())?;
+    if query.shapes_output() {
+        return Err(CommandError::Usage(usage));
+    }
+    Ok((path, query))
+}
+
+/// The distinct values of one field over the documents that are added, each
+/// with how many documents have it, in the order `order by` gives (a missing
+/// field last). Values are the same when `=` says so: numbers by value, other
+/// kinds by their bytes.
+pub struct Groups {
+    path: Path,
+    found: std::collections::BTreeMap<GroupKey, (Option<Bson>, usize)>,
+}
+
+struct GroupKey(SortKey, Vec<u8>);
+
+impl GroupKey {
+    fn cmp_with(&self, other: &Self) -> Ordering {
+        match (&self.0, &other.0) {
+            (SortKey::Missing, SortKey::Missing) => Ordering::Equal,
+            (SortKey::Missing, _) => Ordering::Greater,
+            (_, SortKey::Missing) => Ordering::Less,
+            (a, b) => a.cmp_present(b).then_with(|| self.1.cmp(&other.1)),
+        }
+    }
+}
+
+impl PartialEq for GroupKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_with(other) == Ordering::Equal
+    }
+}
+impl Eq for GroupKey {}
+impl PartialOrd for GroupKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for GroupKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_with(other)
+    }
+}
+
+impl Groups {
+    pub fn new(path: Path) -> Groups {
+        Groups {
+            path,
+            found: Default::default(),
+        }
+    }
+
+    pub fn add(&mut self, doc: &RawDocument) {
+        let value = lookup(doc, &self.path);
+        let key = key_of(value);
+        // Documents, arrays and the kinds without an order tie in a sort, and
+        // are told apart here by their bytes.
+        let identity = match (&key, value) {
+            (SortKey::Doc, Some(RawBsonRef::Document(d))) => d.as_bytes().to_vec(),
+            (SortKey::Arr, Some(RawBsonRef::Array(a))) => a.as_bytes().to_vec(),
+            (SortKey::Other, Some(v)) => format!("{v:?}").into_bytes(),
+            _ => Vec::new(),
+        };
+        let entry = self
+            .found
+            .entry(GroupKey(key, identity))
+            .or_insert_with(|| (value.and_then(to_bson), 0));
+        entry.1 += 1;
+    }
+
+    /// The values in order with their counts; `None` is the documents that
+    /// have no such field.
+    pub fn into_rows(self) -> Vec<(Option<Bson>, usize)> {
+        self.found.into_values().collect()
     }
 }
 
