@@ -375,6 +375,7 @@ fn raw_scans_and_the_change_feed_work_with_indexes() -> Result<()> {
 
 #[test]
 fn readers_see_each_commit_in_every_index_at_once() {
+    const ROUNDS: i32 = 400;
     let (_dir, db) = open();
     db.create_index("by_a", IndexSpec::field("a")).unwrap();
     db.create_index("by_b", IndexSpec::field("b")).unwrap();
@@ -386,7 +387,7 @@ fn readers_see_each_commit_in_every_index_at_once() {
         let (db, latest, barrier) = (Arc::clone(&db), Arc::clone(&latest), Arc::clone(&barrier));
         thread::spawn(move || {
             barrier.wait();
-            for round in 0..400i32 {
+            for round in 0..ROUNDS {
                 // Both fields always carry the same number.
                 db.put(doc! { "_id": "x", "a": round, "b": round }).unwrap();
                 latest.store(round, Ordering::SeqCst);
@@ -400,7 +401,8 @@ fn readers_see_each_commit_in_every_index_at_once() {
             thread::spawn(move || {
                 barrier.wait();
                 let mut hits = 0;
-                for _ in 0..2000 {
+                // Until the last commit, however late the writer starts.
+                loop {
                     let value = latest.load(Ordering::SeqCst);
                     // Whatever an index finds under a value has that value, in
                     // this index and in the other one: a commit moves the
@@ -412,6 +414,9 @@ fn readers_see_each_commit_in_every_index_at_once() {
                             hits += 1;
                         }
                     }
+                    if value == ROUNDS - 1 {
+                        break;
+                    }
                 }
                 hits
             })
@@ -420,7 +425,12 @@ fn readers_see_each_commit_in_every_index_at_once() {
     writer.join().unwrap();
     let hits: i32 = readers.into_iter().map(|r| r.join().unwrap()).sum();
     assert!(hits > 0, "the readers never met the writer");
-    assert_eq!(db.find_by("by_a", &Bson::Int32(399)).unwrap().count(), 1);
+    assert_eq!(
+        db.find_by("by_a", &Bson::Int32(ROUNDS - 1))
+            .unwrap()
+            .count(),
+        1
+    );
     assert_eq!(db.find_by("by_a", &Bson::Int32(0)).unwrap().count(), 0);
     assert_eq!(db.indexes()[0].entries, 1);
 }
