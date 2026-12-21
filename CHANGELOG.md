@@ -26,6 +26,7 @@ The library's changes are additions, one of them a new `DbError` variant (the en
 - `Database::open` keeps a relative path as an absolute one. After the process changed its working directory, the index snapshot, the file a compaction writes and the files of a checkpoint were written in the new directory instead of beside the database.
 
 ### Command-line tool
+- `csv select`, `csv scan`, `csv group by` and `csv distinct by` print what the command lists as CSV with a header line and every row (not the first 50), with the clauses of the command they name.
 - A command word that is one or two edits from a command, and nearer to it than to any other (`selct`, `delet`) is answered with `did you mean 'select'?`; other unknown words get the message they had.
 - `update merge <JSON> where <conditions> [limit N]` sets the fields of a document in the documents that `select * where` shows and keeps their other fields, in one batch, and says how many; it is refused under `--read-only`, with an `_id` in the document, and without a condition that parses.
 - `delete where` and `update merge` over more documents than one commit takes (1,048,576 operations, 64 MiB) change nothing and say so, with a hint to add `limit N`, where they reported the batch error of an operation number. `CommandError` has a new variant, `TooMany`.

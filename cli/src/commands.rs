@@ -111,7 +111,7 @@ impl std::fmt::Display for Plain<'_> {
     }
 }
 
-const COMMAND_NAMES: [&str; 20] = [
+const COMMAND_NAMES: [&str; 21] = [
     "insert",
     "put",
     "update",
@@ -128,6 +128,7 @@ const COMMAND_NAMES: [&str; 20] = [
     "scan",
     "count",
     "group",
+    "csv",
     "distinct",
     "info",
     "verify",
@@ -225,6 +226,7 @@ pub fn execute_command(db: &Database, line: &str) -> Result<String, CommandError
         "select" => handle_select(db, rest),
         "scan" => handle_scan(db, rest),
         "count" => handle_count(db, rest),
+        "csv" => handle_csv(db, rest),
         "group" => handle_group(db, rest, true),
         "distinct" => handle_group(db, rest, false),
         "info" => {
@@ -1213,31 +1215,151 @@ fn handle_count(db: &Database, args: &str) -> Result<String, CommandError> {
 const GROUP_USAGE: &str = "group by <field> [where <conditions>] [limit N]";
 const DISTINCT_USAGE: &str = "distinct by <field> [where <conditions>] [limit N]";
 
-/// `group by <field> [where ...] [limit N]`: each value the field has among
-/// the documents, with how many have it, in the order of `order by`; `distinct
-/// by <field> ...` lists the values alone. `limit N` keeps the first N values.
-fn handle_group(db: &Database, args: &str, counts: bool) -> Result<String, CommandError> {
-    let (field, query) = parse_by(args, if counts { GROUP_USAGE } else { DISTINCT_USAGE })?;
+const CSV_USAGE: &str = "csv select [*] [clauses] | csv scan <prefix> [*] [clauses] | csv group by <field> [...] | csv distinct by <field> [...]";
+
+/// A CSV cell: quoted when it holds a comma, a quote or a line break.
+fn csv_cell(text: &str) -> String {
+    if text.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text.to_string()
+    }
+}
+
+/// The text of a value in a CSV cell: a string as it is, null as nothing, a
+/// number or a boolean as written, anything else as relaxed extended JSON.
+fn csv_value(value: &bson::Bson) -> String {
+    match value {
+        bson::Bson::String(s) => s.clone(),
+        bson::Bson::Null => String::new(),
+        bson::Bson::Boolean(b) => b.to_string(),
+        bson::Bson::Int32(n) => n.to_string(),
+        bson::Bson::Int64(n) => n.to_string(),
+        bson::Bson::Double(n) => n.to_string(),
+        bson::Bson::ObjectId(id) => id.to_hex(),
+        other => relaxed_json(other.clone()).to_string(),
+    }
+}
+
+/// `csv select|scan|group|distinct ...`: what the command shows, as CSV with
+/// a header line, all of it (the 50 rows of the table do not apply; `limit`
+/// does). The columns of a document listing are `_id` and then the fields in
+/// the order they are first seen.
+fn handle_csv(db: &Database, args: &str) -> Result<String, CommandError> {
+    let usage = || CommandError::Usage(CSV_USAGE);
+    let (cmd, rest) = args
+        .trim()
+        .split_once(char::is_whitespace)
+        .map_or((args.trim(), ""), |(c, r)| (c, r.trim()));
+    match cmd.to_lowercase().as_str() {
+        "group" | "distinct" => {
+            let counts = cmd.eq_ignore_ascii_case("group");
+            let (rows, _, _) =
+                group_rows(db, rest, if counts { GROUP_USAGE } else { DISTINCT_USAGE })?;
+            let mut lines = vec![if counts { "value,documents" } else { "value" }.to_string()];
+            for (value, n) in rows {
+                let value = value.map_or_else(String::new, |v| csv_cell(&csv_value(&v)));
+                lines.push(if counts {
+                    format!("{value},{n}")
+                } else {
+                    value
+                });
+            }
+            Ok(lines.join("\n"))
+        }
+        which @ ("select" | "scan") => {
+            let (head, clauses) = split_clauses(rest);
+            let prefix = if which == "select" {
+                if !matches!(head, "" | "*") {
+                    return Err(usage());
+                }
+                None
+            } else {
+                Some(scan_prefix_argument(head)?.0.into_owned())
+            };
+            let query = Query::parse(clauses)?;
+            let mut rows: Vec<(SortKey, bson::RawDocumentBuf)> = Vec::new();
+            for item in candidates(db, prefix.as_deref(), &query)? {
+                let (_, doc) = item?;
+                if query.matches(&doc) {
+                    rows.push((query.sort_key(&doc), doc));
+                    if !query.is_ordered() && query.limit == Some(rows.len()) {
+                        break;
+                    }
+                }
+            }
+            if query.is_ordered() {
+                rows.sort_by(|a, b| query.compare_keys(&a.0, &b.0));
+            }
+            rows.truncate(query.limit.unwrap_or(usize::MAX));
+            let docs = rows
+                .iter()
+                .map(|(_, doc)| query.render(doc))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut columns: Vec<String> = vec!["_id".to_string()];
+            for doc in &docs {
+                for key in doc.keys() {
+                    if !columns.contains(key) {
+                        columns.push(key.clone());
+                    }
+                }
+            }
+            let mut lines = vec![
+                columns
+                    .iter()
+                    .map(|c| csv_cell(c))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ];
+            for doc in &docs {
+                lines.push(
+                    columns
+                        .iter()
+                        .map(|c| {
+                            doc.get(c)
+                                .map_or_else(String::new, |v| csv_cell(&csv_value(v)))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(","),
+                );
+            }
+            Ok(lines.join("\n"))
+        }
+        _ => Err(usage()),
+    }
+}
+
+type GroupRows = (Vec<(Option<bson::Bson>, usize)>, usize, bool);
+
+/// The values of `group by` or `distinct by` with their counts, as many as
+/// the `limit` keeps, how many values there are, and whether there was a
+/// `where`. No rows means no document matched.
+fn group_rows(db: &Database, args: &str, usage: &'static str) -> Result<GroupRows, CommandError> {
+    let (field, query) = parse_by(args, usage)?;
     let mut groups = Groups::new(field);
-    let mut total = 0usize;
     for item in candidates(db, None, &query)? {
         let (_, doc) = item?;
         if query.matches(&doc) {
             groups.add(&doc);
-            total += 1;
         }
     }
-    if total == 0 {
-        let matching = if query.is_filtering() {
-            "matching "
-        } else {
-            ""
-        };
+    let mut rows = groups.into_rows();
+    let found = rows.len();
+    rows.truncate(query.limit.unwrap_or(found));
+    Ok((rows, found, query.is_filtering()))
+}
+
+/// `group by <field> [where ...] [limit N]`: each value the field has among
+/// the documents, with how many have it, in the order of `order by`; `distinct
+/// by <field> ...` lists the values alone. `limit N` keeps the first N values.
+fn handle_group(db: &Database, args: &str, counts: bool) -> Result<String, CommandError> {
+    let usage = if counts { GROUP_USAGE } else { DISTINCT_USAGE };
+    let (rows, found, filtering) = group_rows(db, args, usage)?;
+    if rows.is_empty() {
+        let matching = if filtering { "matching " } else { "" };
         return Ok(format!("No {matching}documents."));
     }
-    let rows = groups.into_rows();
-    let found = rows.len();
-    let shown = query.limit.map_or(found, |n| n.min(found));
+    let shown = rows.len();
     let what = if counts { "groups" } else { "distinct values" };
     let footer = if shown < found {
         format!("Showing {shown} of {found} {what}.")
@@ -1950,6 +2072,13 @@ fn handle_help() -> Result<String, CommandError> {
                          or all of them
                          Example: count ws/alpha/
                          count [<prefix>] where <conditions> [limit N] - only those that match
+
+  csv <select|scan|group|distinct ...>
+                         The same listing as CSV with a header line, all of it (limit
+                         still applies): _id and then the fields in the order they are
+                         first seen, or the fields clause; values as written, null and
+                         a missing field empty, arrays and documents as JSON
+                         Example: csv select where age >= 30 fields name, age
 
   group by <field> [where <conditions>] [limit N]
                          Each value the field has among the matching documents, with how
