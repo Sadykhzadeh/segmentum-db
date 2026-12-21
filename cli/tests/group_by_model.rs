@@ -80,6 +80,17 @@ fn label(class: &Class) -> String {
     }
 }
 
+type Keep = fn(i64) -> bool;
+
+/// A group of equal numbers shows the first one seen, so `-1.0` and `-1`
+/// are the same group: both are written the way the model writes it.
+fn same_number(shown: &str) -> String {
+    match shown.parse::<f64>() {
+        Ok(f) if f.fract() == 0.0 => format!("{}", f as i64),
+        _ => shown.to_string(),
+    }
+}
+
 #[test]
 fn group_by_and_distinct_by_match_a_plain_model() {
     for seed in 1..=30u64 {
@@ -104,7 +115,7 @@ fn group_by_and_distinct_by_match_a_plain_model() {
                 db.insert(d).unwrap();
                 model.push((w, class));
             }
-            let filters: [(&str, fn(i64) -> bool); 3] = [
+            let filters: [(&str, Keep); 3] = [
                 ("", |_| true),
                 (" where w = 1", |w| w == 1),
                 (" where w >= 1", |w| w >= 1),
@@ -124,7 +135,7 @@ fn group_by_and_distinct_by_match_a_plain_model() {
                 let out = execute_command(&db, &format!("group by v{clause}")).unwrap();
                 let got: Vec<(String, String)> = rows(&out)
                     .into_iter()
-                    .map(|r| (r[0].clone(), r[1].clone()))
+                    .map(|r| (same_number(&r[0]), r[1].clone()))
                     .collect();
                 if want.is_empty() {
                     assert!(out.starts_with("No "), "{ctx}: {out}");
@@ -132,7 +143,7 @@ fn group_by_and_distinct_by_match_a_plain_model() {
                 }
                 assert_eq!(got, want, "{ctx}");
                 let out = execute_command(&db, &format!("distinct by v{clause}")).unwrap();
-                let got: Vec<String> = rows(&out).into_iter().map(|r| r[0].clone()).collect();
+                let got: Vec<String> = rows(&out).into_iter().map(|r| same_number(&r[0])).collect();
                 let want: Vec<String> = want.into_iter().map(|(l, _)| l).collect();
                 assert_eq!(got, want, "distinct {ctx}");
                 let out = execute_command(&db, &format!("group by v{clause} limit 2")).unwrap();
