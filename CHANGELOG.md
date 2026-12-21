@@ -28,6 +28,7 @@ The library's changes are additions, one of them a new `DbError` variant (the en
 ### Command-line tool
 - A command word that is one or two edits from a command, and nearer to it than to any other (`selct`, `delet`) is answered with `did you mean 'select'?`; other unknown words get the message they had.
 - `update merge <JSON> where <conditions> [limit N]` sets the fields of a document in the documents that `select * where` shows and keeps their other fields, in one batch, and says how many; it is refused under `--read-only`, with an `_id` in the document, and without a condition that parses.
+- `delete where` and `update merge` over more documents than one commit takes (1,048,576 operations, 64 MiB) change nothing and say so, with a hint to add `limit N`, where they reported the batch error of an operation number. `CommandError` has a new variant, `TooMany`.
 - `delete where <conditions> [limit N]` deletes the documents that `select * where` shows, in one batch, and says how many; it is refused under `--read-only` and without a condition that parses.
 - `group by <field> [where ...] [limit N]` counts the documents per value of a field, in the order of `order by` (a missing field last), and `distinct by <field> [where ...] [limit N]` lists the values alone.
 - `index create` and `index drop` take a name or a field in quotes (`index create by_city on "home city"`), where a field with a space could not be named and a quoted one made an index on a field with the quotes in its name, which no document has.
