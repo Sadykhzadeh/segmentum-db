@@ -1283,8 +1283,8 @@ impl Database {
     ///
     /// The file is replaced atomically: a crash or an error at any point
     /// leaves the previous snapshot or none, never a partial one that would
-    /// pass validation (a stray `.index.tmp` may remain, and is overwritten by
-    /// the next call). Errors are I/O errors and do not affect the database,
+    /// pass validation (after a crash a stray `.index.tmp` may remain, and is
+    /// overwritten by the next call). Errors are I/O errors and do not affect the database,
     /// except that a failed fsync of the log stops it like any other (see
     /// [`Database::stopped`]).
     ///
@@ -1363,17 +1363,7 @@ impl Database {
         // A snapshot must never describe log that is not on the disk: after a
         // crash it would then cover frames that are gone.
         self.sync_log(&files)?;
-        let target = snapshot::path_of(&self.path);
-        let temp = snapshot::temp_path_of(&self.path);
-        let file = self.io.open(
-            OpenOptions::new().create(true).write(true).truncate(true),
-            &temp,
-        )?;
-        self.io.write_snapshot(&file, &bytes)?;
-        self.io.sync_all(&file)?;
-        drop(file);
-        self.io.rename(&temp, &target)?;
-        self.io.sync_dir(&target)?;
+        self.save_snapshot(&bytes)?;
         // Unless a compaction has replaced the file meanwhile: `covered` is then
         // a length in the old file, and the compaction has set the mark for
         // the new one. Checked and stored under the read lock, which the
@@ -1384,6 +1374,30 @@ impl Database {
             self.snapshot_covered.store(covered, Ordering::Relaxed);
         }
         drop(state);
+        Ok(())
+    }
+
+    /// Replaces the snapshot file. One that cannot be written (a full disk, say)
+    /// does not stay behind as a temporary file: it is as large as the index,
+    /// and commits need the space.
+    fn save_snapshot(&self, bytes: &[u8]) -> Result<()> {
+        let target = snapshot::path_of(&self.path);
+        let temp = snapshot::temp_path_of(&self.path);
+        let written = (|| {
+            let file = self.io.open(
+                OpenOptions::new().create(true).write(true).truncate(true),
+                &temp,
+            )?;
+            self.io.write_snapshot(&file, bytes)?;
+            self.io.sync_all(&file)?;
+            drop(file);
+            self.io.rename(&temp, &target)
+        })();
+        if let Err(e) = written {
+            let _ = remove_file(&temp);
+            return Err(e.into());
+        }
+        self.io.sync_dir(&target)?;
         Ok(())
     }
 

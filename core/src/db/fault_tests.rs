@@ -517,6 +517,11 @@ fn every_point_of_a_checkpoint() {
                 "{what}"
             );
 
+            assert!(
+                !snapshot::temp_path_of(&path).exists(),
+                "{what}: a temporary file stayed"
+            );
+
             // The state of the files right now is what a crash would leave.
             let crash = tempdir().unwrap();
             fs::copy(&path, crash.path().join("db.sdb")).unwrap();
