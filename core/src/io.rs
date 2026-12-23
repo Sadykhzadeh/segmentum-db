@@ -141,8 +141,10 @@ impl Io {
 
     /// Creates the file at `path`, in place of one that is there, for bytes
     /// taken from the file behind `like`: whoever may not read that one cannot
-    /// read this one either, from the moment it exists.
-    pub fn create_like(&self, like: &File, path: &Path) -> io::Result<File> {
+    /// read this one either, from the moment it exists. With `same_owner` it is
+    /// also given to the owner of that file, whose database it belongs to;
+    /// without, it is the caller's own, as a copy is.
+    pub fn create_like(&self, like: &File, path: &Path, same_owner: bool) -> io::Result<File> {
         // An old file may belong to somebody else, who then decides who may read
         // it, and handles that were opened when more was allowed still work.
         if cfg!(unix) && path.is_file() {
@@ -155,13 +157,13 @@ impl Io {
             use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
             let like = like.metadata()?;
             let file = self.open(options.mode(like.mode() & 0o777), path)?;
-            copy_access(&file, &like)?;
+            copy_access(&file, &like, same_owner)?;
             Ok(file)
         }
         #[cfg(not(unix))]
         {
             // A new file takes its access rules from the directory.
-            let _ = like;
+            let _ = (like, same_owner);
             self.open(&options, path)
         }
     }
@@ -188,15 +190,16 @@ impl Io {
     }
 }
 
-/// Gives `file` the owner, the group and the permissions of the file `like`
-/// describes, as far as this process may. A group it could not keep gets what
-/// everybody has, and the owner can always read and write.
+/// Gives `file` the permissions of the file `like` describes and, with
+/// `same_owner`, its owner and group as far as this process may. Another group
+/// than that file's gets what everybody has, and the owner can always read and
+/// write.
 #[cfg(unix)]
-fn copy_access(file: &File, like: &std::fs::Metadata) -> io::Result<()> {
+fn copy_access(file: &File, like: &std::fs::Metadata, same_owner: bool) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
 
     let mut made = file.metadata()?;
-    if (made.uid(), made.gid()) != (like.uid(), like.gid()) {
+    if same_owner && (made.uid(), made.gid()) != (like.uid(), like.gid()) {
         // Only root may give a file to another user, but its owner may give it
         // to another group that he is in.
         if fchown(file, Some(like.uid()), Some(like.gid())).is_err() {

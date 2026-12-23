@@ -226,7 +226,7 @@ fn range_is_zero(file: &File, from: u64, to: u64) -> std::io::Result<bool> {
 /// one, and makes the copy durable.
 fn save_range(file: &File, from: u64, to: u64, target: &Path) -> std::io::Result<()> {
     let mut reader = BufReader::with_capacity(SCAN_BUF, At::new(file, from)).take(to - from);
-    let mut out = File::create(target)?;
+    let mut out = Io::default().create_like(file, target, true)?;
     let copied = std::io::copy(&mut reader, &mut out)?;
     if copied != to - from {
         return Err(std::io::ErrorKind::UnexpectedEof.into());
@@ -1363,7 +1363,7 @@ impl Database {
         // A snapshot must never describe log that is not on the disk: after a
         // crash it would then cover frames that are gone.
         self.sync_log(&files)?;
-        self.save_snapshot(&bytes)?;
+        self.save_snapshot(&files, &bytes)?;
         // Unless a compaction has replaced the file meanwhile: `covered` is then
         // a length in the old file, and the compaction has set the mark for
         // the new one. Checked and stored under the read lock, which the
@@ -1380,14 +1380,11 @@ impl Database {
     /// Replaces the snapshot file. One that cannot be written (a full disk, say)
     /// does not stay behind as a temporary file: it is as large as the index,
     /// and commits need the space.
-    fn save_snapshot(&self, bytes: &[u8]) -> Result<()> {
+    fn save_snapshot(&self, files: &Files, bytes: &[u8]) -> Result<()> {
         let target = snapshot::path_of(&self.path);
         let temp = snapshot::temp_path_of(&self.path);
         let written = (|| {
-            let file = self.io.open(
-                OpenOptions::new().create(true).write(true).truncate(true),
-                &temp,
-            )?;
+            let file = self.io.create_like(&files.write, &temp, true)?;
             self.io.write_snapshot(&file, bytes)?;
             self.io.sync_all(&file)?;
             drop(file);
@@ -1529,7 +1526,10 @@ impl Database {
     /// the old one. Only the index is copied under the shared lock readers
     /// use, as for [`Database::checkpoint`], to write the copy's index snapshot.
     /// A database that has stopped accepting writes (see
-    /// [`Database::stopped`]) can still be backed up.
+    /// [`Database::stopped`]) can still be backed up. On Unix the copy and its
+    /// side files have the permissions of the database file, except that their
+    /// owner can always write them, and that a group which is not the group of
+    /// the database file gets no more than everybody has.
     ///
     /// The side files are taken care of: the copy gets its own index snapshot,
     /// `<dest>.index`, which describes the copy exactly, so that opening it
@@ -1625,10 +1625,7 @@ impl Database {
         };
         let snapshot_temp = snapshot::temp_path_of(dest);
         let result = (|| -> Result<u64> {
-            let file = self.io.open(
-                OpenOptions::new().create(true).write(true).truncate(true),
-                &partial,
-            )?;
+            let file = self.io.create_like(&files.write, &partial, false)?;
             let mut out = BufWriter::with_capacity(COMPACT_BUF, self.io.writer(&file));
             let copied = std::io::copy(&mut At::new(files.reader(), 0).take(len), &mut out)?;
             out.flush()?;
@@ -1641,7 +1638,7 @@ impl Database {
             // The definitions are written before anything of the old copy is
             // replaced, so that a write that fails leaves it as it was.
             if !definitions.is_empty() {
-                write_definitions_temp(&self.io, dest, &definitions)?;
+                write_definitions_temp(&self.io, &files.write, dest, &definitions, false)?;
             }
             // The copy keeps the secondary indexes of the original, and only
             // theirs: the definitions of an older backup go first, so that no
@@ -1657,10 +1654,7 @@ impl Database {
                 self.io.rename(&secondary::temp_path_of(dest), &target)?;
             }
 
-            let file = self.io.open(
-                OpenOptions::new().create(true).write(true).truncate(true),
-                &snapshot_temp,
-            )?;
+            let file = self.io.create_like(&files.write, &snapshot_temp, false)?;
             self.io.write_snapshot(&file, &snapshot)?;
             self.io.sync_all(&file)?;
             drop(file);
@@ -3122,7 +3116,8 @@ impl Database {
     /// index that is defined on disk, after which the database would not open:
     /// it stops writing instead, as after a compaction.
     fn save_definitions(&self, defs: &[(String, IndexSpec)]) -> Result<()> {
-        write_definitions_temp(&self.io, &self.path, defs)?;
+        let files = Arc::clone(&self.read_state().files);
+        write_definitions_temp(&self.io, &files.write, &self.path, defs, true)?;
         let temp = secondary::temp_path_of(&self.path);
         let target = secondary::path_of(&self.path);
         if let Err(e) = self.io.rename(&temp, &target) {
@@ -3426,15 +3421,19 @@ fn dead_bytes(state: &State) -> u64 {
 }
 
 /// Writes the definitions of the secondary indexes of the database at
-/// `db_path` to a temporary file, flushed.
-fn write_definitions_temp(io: &Io, db_path: &Path, defs: &[(String, IndexSpec)]) -> Result<()> {
+/// `db_path` to a temporary file, flushed. `log` and `same_owner` say who may
+/// read it, see [`Io::create_like`].
+fn write_definitions_temp(
+    io: &Io,
+    log: &File,
+    db_path: &Path,
+    defs: &[(String, IndexSpec)],
+    same_owner: bool,
+) -> Result<()> {
     let bytes = secondary::encode_definitions(defs);
     let temp = secondary::temp_path_of(db_path);
     let result = (|| -> Result<()> {
-        let file = io.open(
-            OpenOptions::new().create(true).write(true).truncate(true),
-            &temp,
-        )?;
+        let file = io.create_like(log, &temp, same_owner)?;
         io.write_definitions(&file, &bytes)?;
         io.sync_all(&file)?;
         Ok(())
@@ -4305,7 +4304,7 @@ fn write_compacted(
     compact_path: &Path,
     io: &Io,
 ) -> Result<(Arc<Files>, Index, u64, Tail)> {
-    let new_file = io.create_like(&state.files.write, compact_path)?;
+    let new_file = io.create_like(&state.files.write, compact_path, true)?;
     lock_data_file(&new_file, false)?;
 
     // Copy live records in key order, so that in the new file the documents
