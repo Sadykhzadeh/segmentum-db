@@ -139,9 +139,41 @@ impl Io {
         options.open(path)
     }
 
+    /// Creates the file at `path`, in place of one that is there, for bytes
+    /// taken from the file behind `like`: whoever may not read that one cannot
+    /// read this one either, from the moment it exists.
+    pub fn create_like(&self, like: &File, path: &Path) -> io::Result<File> {
+        // An old file may belong to somebody else, who then decides who may read
+        // it, and handles that were opened when more was allowed still work.
+        if cfg!(unix) && path.is_file() {
+            self.remove(path)?;
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let like = like.metadata()?;
+            let file = self.open(options.mode(like.mode() & 0o777), path)?;
+            copy_access(&file, &like)?;
+            Ok(file)
+        }
+        #[cfg(not(unix))]
+        {
+            // A new file takes its access rules from the directory.
+            let _ = like;
+            self.open(&options, path)
+        }
+    }
+
     pub fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.check("rename")?;
         std::fs::rename(from, to)
+    }
+
+    pub fn remove(&self, path: &Path) -> io::Result<()> {
+        self.check("remove")?;
+        std::fs::remove_file(path)
     }
 
     pub fn sync_dir(&self, path: &Path) -> io::Result<()> {
@@ -154,6 +186,32 @@ impl Io {
     pub fn writer<'a>(&'a self, file: &'a File) -> FileWriter<'a> {
         FileWriter { io: self, file }
     }
+}
+
+/// Gives `file` the owner, the group and the permissions of the file `like`
+/// describes, as far as this process may. A group it could not keep gets what
+/// everybody has, and the owner can always read and write.
+#[cfg(unix)]
+fn copy_access(file: &File, like: &std::fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+
+    let mut made = file.metadata()?;
+    if (made.uid(), made.gid()) != (like.uid(), like.gid()) {
+        // Only root may give a file to another user, but its owner may give it
+        // to another group that he is in.
+        if fchown(file, Some(like.uid()), Some(like.gid())).is_err() {
+            let _ = fchown(file, None, Some(like.gid()));
+        }
+        made = file.metadata()?;
+    }
+    let mut mode = (like.mode() & 0o777) | 0o600;
+    if made.gid() != like.gid() {
+        mode = (mode & 0o707) | ((mode & 0o007) << 3);
+    }
+    if made.mode() & 0o777 != mode {
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
 }
 
 /// Flushes the directory entry of `path` so a rename into it survives a crash.

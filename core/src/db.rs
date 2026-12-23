@@ -2763,7 +2763,9 @@ impl Database {
     /// Takes the writer mutex, so writes wait for it, but readers do not: the
     /// new file is built while they read the old one, and they only wait for
     /// the pointer swap at the end. Readers that already hold a snapshot (a
-    /// scan, say) keep reading the old file through their own handle.
+    /// scan, say) keep reading the old file through their own handle. On Unix
+    /// the new file has the permissions of the old one, and its owner and group
+    /// where the process may set them.
     ///
     /// # Errors
     ///
@@ -4303,14 +4305,7 @@ fn write_compacted(
     compact_path: &Path,
     io: &Io,
 ) -> Result<(Arc<Files>, Index, u64, Tail)> {
-    let new_file = io.open(
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .read(true)
-            .truncate(true),
-        compact_path,
-    )?;
+    let new_file = io.create_like(&state.files.write, compact_path)?;
     lock_data_file(&new_file, false)?;
 
     // Copy live records in key order, so that in the new file the documents
