@@ -1,8 +1,11 @@
 //! `export` and `import`: the documents of a database as a file of one JSON
 //! document per line, and back.
 
-use bson::Bson;
-use segmentum::{Database, DbError, MAX_BATCH_BYTES, MAX_DOCUMENT_SIZE, MAX_ID_LENGTH, WriteBatch};
+use bson::{Bson, Document};
+use segmentum::{
+    Database, DbError, IndexSpec, MAX_BATCH_BYTES, MAX_DOCUMENT_SIZE, MAX_ID_LENGTH, WriteBatch,
+};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -426,8 +429,8 @@ const IMPORT_BATCH: usize = 1000;
 /// `export` writes it (extended JSON, canonical or relaxed, or plain JSON).
 /// A document with an `_id` replaces the one stored under it; one without
 /// gets a new ObjectId. The whole file is read and every document checked
-/// (that it is an object, its `_id`, its size) before anything is written,
-/// so a bad line imports nothing.
+/// (that it is an object, its `_id`, its size, the unique indexes) before
+/// anything is written, so a bad line imports nothing.
 pub(crate) fn handle_import(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
         return Err(CommandError::Usage("import <path>"));
@@ -496,10 +499,13 @@ fn import_lines(
         })
     };
     let mut checked = 0usize;
+    let mut unique = UniqueValues::new(db);
     for (i, line) in read()?.enumerate() {
         let line = text_of(i, line)?;
         if !line.trim().is_empty() {
-            check_document(&parse_line(&line, i + 1)?, i + 1)?;
+            let doc = parse_line(&line, i + 1)?;
+            check_document(&doc, i + 1)?;
+            unique.add(&doc, i + 1)?;
             checked += 1;
         }
     }
@@ -618,6 +624,157 @@ fn check_document(doc: &bson::Document, number: usize) -> Result<usize, CommandE
     }
     // Kind, key length, document length and checksum, as the file format has them.
     Ok(11 + id_len + size)
+}
+
+/// The values that the lines read so far would have in the unique indexes, so
+/// that two documents with the same one are found before anything is stored.
+/// What is decided here for a line is what the database would decide if every
+/// line before it had been stored.
+struct UniqueValues<'a> {
+    db: &'a Database,
+    indexes: Vec<UniqueIndex>,
+}
+
+struct UniqueIndex {
+    name: String,
+    spec: IndexSpec,
+    /// Who has each value among the documents of the file.
+    holders: HashMap<Vec<u8>, Holder>,
+    /// The values of each document of the file that has an `_id`. A later line
+    /// may replace it, and the stored document it replaces has none any more.
+    values: HashMap<String, Vec<Vec<u8>>>,
+}
+
+struct Holder {
+    /// `None` for a document that will get its `_id` when it is stored.
+    id: Option<String>,
+    line: usize,
+}
+
+impl<'a> UniqueValues<'a> {
+    fn new(db: &'a Database) -> Self {
+        let indexes = db
+            .indexes()
+            .into_iter()
+            .filter(|index| index.spec.is_unique())
+            .map(|index| UniqueIndex {
+                name: index.name,
+                spec: index.spec,
+                holders: HashMap::new(),
+                values: HashMap::new(),
+            })
+            .collect();
+        UniqueValues { db, indexes }
+    }
+
+    /// Adds the document of line `line`, which [`check_document`] accepted.
+    fn add(&mut self, doc: &Document, line: usize) -> Result<(), CommandError> {
+        let id = match doc.get("_id") {
+            Some(Bson::String(id)) => Some(id.clone()),
+            Some(Bson::ObjectId(id)) => Some(id.to_hex()),
+            _ => None,
+        };
+        for index in &mut self.indexes {
+            let mut keys = Vec::new();
+            for values in indexed_values(doc, &index.spec) {
+                let key = index_key(&values)?;
+                let holder = match index.holders.get(&key) {
+                    Some(holder) => (id.is_none() || holder.id != id).then(|| match &holder.id {
+                        Some(id) => format!("the document '{id}' on line {}", holder.line),
+                        None => format!("the document on line {}", holder.line),
+                    }),
+                    None => self
+                        .db
+                        .find_by_values(&index.name, &values)?
+                        .ids_and_sizes()
+                        .map(|(stored, _)| stored)
+                        .find(|stored| {
+                            id.as_ref() != Some(stored) && !index.values.contains_key(stored)
+                        })
+                        .map(|stored| format!("the stored document '{stored}'")),
+                };
+                if let Some(holder) = holder {
+                    return Err(CommandError::Rejected {
+                        line,
+                        reason: format!(
+                            "it has the same value in the unique index '{}' as {holder}",
+                            index.name
+                        ),
+                    });
+                }
+                keys.push(key);
+            }
+            if let Some(id) = &id {
+                for key in index.values.remove(id).unwrap_or_default() {
+                    index.holders.remove(&key);
+                }
+                index.values.insert(id.clone(), keys.clone());
+            }
+            for key in keys {
+                let id = id.clone();
+                index.holders.insert(key, Holder { id, line });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The entries of `doc` in an index, each with a value for every field: one,
+/// or none if a field is missing, or one for each item of the array in a
+/// multikey index.
+fn indexed_values(doc: &Document, spec: &IndexSpec) -> Vec<Vec<Bson>> {
+    let field = |path: &String| {
+        let (parents, name) = path.rsplit_once('.').unwrap_or(("", path));
+        let parents = parents.split('.').filter(|name| !name.is_empty());
+        let mut doc = doc;
+        for parent in parents {
+            doc = doc.get(parent)?.as_document()?;
+        }
+        doc.get(name).cloned()
+    };
+    let values: Option<Vec<Bson>> = spec.paths().iter().map(field).collect();
+    match values {
+        None => Vec::new(),
+        Some(mut values) if spec.is_multikey() => match values.pop() {
+            Some(Bson::Array(items)) => items.into_iter().map(|item| vec![item]).collect(),
+            value => value.map(|value| vec![value]).into_iter().collect(),
+        },
+        Some(values) => vec![values],
+    }
+}
+
+/// Bytes that are the same for two entries when they are the same entry to an
+/// index: numbers by their exact value whatever their type, a symbol as the
+/// string of its text, everything else by its content.
+fn index_key(values: &[Bson]) -> Result<Vec<u8>, CommandError> {
+    fn plain(value: &Bson) -> Bson {
+        match value {
+            Bson::Int32(n) => Bson::Int64(i64::from(*n)),
+            // Every whole double in this range is an integer exactly; it
+            // makes -0.0 a 0 too.
+            Bson::Double(f) if f.fract() == 0.0 && (-TWO_63..TWO_63).contains(f) => {
+                Bson::Int64(*f as i64)
+            }
+            Bson::Double(f) if f.is_nan() => Bson::Double(f64::NAN),
+            Bson::Symbol(text) => Bson::String(text.clone()),
+            Bson::Array(items) => Bson::Array(items.iter().map(plain).collect()),
+            Bson::Document(doc) => Bson::Document(fields(doc)),
+            Bson::JavaScriptCodeWithScope(code) => {
+                Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+                    code: code.code.clone(),
+                    scope: fields(&code.scope),
+                })
+            }
+            other => other.clone(),
+        }
+    }
+    fn fields(doc: &Document) -> Document {
+        doc.iter().map(|(k, v)| (k.clone(), plain(v))).collect()
+    }
+    const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+
+    let entry = bson::doc! { "": values.iter().map(plain).collect::<Vec<_>>() };
+    Ok(entry.to_vec().map_err(DbError::from)?)
 }
 
 /// A JSON value read into BSON as `Bson::try_from(serde_json::Value)` reads
