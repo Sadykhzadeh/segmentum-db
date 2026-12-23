@@ -165,6 +165,45 @@ fn export_never_overwrites_a_file() {
     assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep me");
 }
 
+/// An export under the name of a side file would be read as that file, or
+/// written over: `.secondary` made every later open fail.
+#[test]
+fn export_refuses_the_names_of_the_files_beside_a_database() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let other = dir.path().join("other.sdb");
+    drop(Database::open(&other).unwrap());
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a" }).unwrap();
+    for name in [
+        "db.sdb.secondary",
+        "db.sdb.SECONDARY",
+        "db.sdb.secondary.tmp",
+        "db.sdb.index",
+        "db.sdb.index.tmp",
+        "db.sdb.torn",
+        "db.sdb.compact",
+        "db.sdb.partial",
+        "other.sdb.secondary",
+    ] {
+        let file = dir.path().join(name);
+        let _ = std::fs::remove_file(&file);
+        let err = execute_command(&db, &format!("export {}", file.display())).unwrap_err();
+        assert!(
+            matches!(err, CommandError::File { .. }) && err.to_string().contains("keeps beside"),
+            "{name}: {err}"
+        );
+        assert!(!file.exists(), "{name}");
+    }
+    // The same ending without a database it could belong to is only a name.
+    let file = dir.path().join("notes.index");
+    execute_command(&db, &format!("export {}", file.display())).unwrap();
+    assert!(file.exists());
+    drop(db);
+    Database::open(&path).unwrap();
+    Database::open(&other).unwrap();
+}
+
 #[test]
 fn both_need_a_path() {
     let dir = tempdir().unwrap();

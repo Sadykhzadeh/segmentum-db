@@ -61,6 +61,11 @@ pub(crate) fn handle_export(db: &Database, args: &str) -> Result<String, Command
     if target.symlink_metadata().is_ok() {
         return Err(CommandError::Exists(path.to_string()));
     }
+    if let Some(database) = side_file_of(target) {
+        return Err(io(std::io::Error::other(format!(
+            "this is the name of a file that the database {database} keeps beside itself; export to another name"
+        ))));
+    }
     let (file, partial) = create_partial(target).map_err(io)?;
     let written = (|| -> Result<usize, CommandError> {
         let mut out = std::io::BufWriter::new(file);
@@ -105,6 +110,36 @@ pub(crate) fn handle_export(db: &Database, args: &str) -> Result<String, Command
         documents(count),
         one_line(path)
     ))
+}
+
+/// What the library adds to the name of a database file for the files it keeps
+/// beside it, and [`Database::backup`] while it writes one.
+const SIDE_FILES: [&str; 8] = [
+    ".lock",
+    ".index",
+    ".index.tmp",
+    ".secondary",
+    ".secondary.tmp",
+    ".torn",
+    ".compact",
+    ".partial",
+];
+
+/// The database that would take a file at `path` for its own: one with an
+/// export in its `.secondary` does not open again, and the other files are
+/// written over. A file next to a `.lock` of its name is a database.
+fn side_file_of(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    SIDE_FILES.iter().find_map(|suffix| {
+        let (database, end) = name.split_at_checked(name.len().checked_sub(suffix.len())?)?;
+        let beside = |name: &str| path.with_file_name(name).is_file();
+        // On some file systems a name is the same in any case.
+        (end.eq_ignore_ascii_case(suffix)
+            && !database.is_empty()
+            && beside(database)
+            && beside(&format!("{database}.lock")))
+        .then(|| database.to_string())
+    })
 }
 
 /// Creates the file an export is written to until it is whole: `<path>.partial`,
