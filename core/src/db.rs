@@ -1358,10 +1358,7 @@ impl Database {
         }
         // A snapshot must never describe log that is not on the disk: after a
         // crash it would then cover frames that are gone.
-        if let Err(e) = self.io.sync_data(&files.write) {
-            self.stop(format!("fsync failed: {e}"));
-            return Err(e.into());
-        }
+        self.sync_log(&files)?;
         let target = snapshot::path_of(&self.path);
         let temp = snapshot::temp_path_of(&self.path);
         let file = self.io.open(
@@ -1747,8 +1744,14 @@ impl Database {
     pub fn sync(&self) -> Result<()> {
         self.check_writable()?;
         let files = Arc::clone(&self.read_state().files);
+        self.sync_log(&files)
+    }
+
+    /// Flushes the log, which matters with [`Database::set_sync_on_write`] off,
+    /// and stops the database if that fails: which of the earlier commits
+    /// reached the disk is unknown then.
+    fn sync_log(&self, files: &Files) -> Result<()> {
         if let Err(e) = self.io.sync_data(&files.write) {
-            // Which of the earlier commits reached the disk is unknown now.
             self.stop(format!("fsync failed: {e}"));
             return Err(e.into());
         }
@@ -3016,7 +3019,8 @@ impl Database {
     ///   have the same value; no index is created.
     /// - [`DbError::WriteStopped`] on a database that stopped writing, and
     ///   [`DbError::Io`] or [`DbError::CorruptedData`] if a document cannot be
-    ///   read.
+    ///   read. For a unique index the log is synced first, and a failure of
+    ///   that fsync stops the database's writes, as after a failed commit.
     pub fn create_index(&self, name: &str, spec: IndexSpec) -> Result<()> {
         let invalid = |reason: String| DbError::InvalidIndex {
             name: name.to_string(),
@@ -3037,12 +3041,21 @@ impl Database {
             built.pop().map(|(_, index)| index)
         };
         if let Some(index) = built {
+            let unique = spec.is_unique();
             let mut defs = self.read_state().secondary.specs();
             defs.push((name.to_string(), spec));
             if !secondary::definitions_fit(&defs) {
                 return Err(invalid(
                     "the definitions of the indexes would be too large for open to read".into(),
                 ));
+            }
+            // That no two documents share a value is true of the log as it is
+            // now, and may not be of a log that a power failure cuts short of
+            // commits that were not synced: they go first, or the definition
+            // that survives them would keep the database from being opened.
+            if unique {
+                let files = Arc::clone(&self.read_state().files);
+                self.sync_log(&files)?;
             }
             self.save_definitions(&defs)?;
             self.write_state().secondary.insert(name.to_string(), index);

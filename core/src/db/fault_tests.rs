@@ -1099,3 +1099,42 @@ fn a_failed_backup_never_pairs_new_data_with_old_index_definitions() {
         opens(dir.path(), &what);
     }
 }
+
+/// With syncing off, the commit that made two documents differ may still be
+/// lost to a power failure when the unique index over them is created: it is
+/// flushed before the definition is saved, or the database would come back
+/// without the commit and with an index that its documents break.
+#[test]
+fn a_unique_index_is_saved_after_the_commits_it_rests_on() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a", "x": 1 }).unwrap();
+    db.insert(doc! { "_id": "b", "x": 1 }).unwrap();
+    db.set_sync_on_write(false);
+    db.update(doc! { "_id": "b", "x": 2 }).unwrap();
+
+    db.io.reset();
+    db.create_index("u", IndexSpec::field("x").unique())
+        .unwrap();
+    let log = db.io.log();
+    let at = |name| log.iter().position(|n| *n == name);
+    assert!(
+        at("sync_data").is_some_and(|sync| Some(sync) < at("write index definitions")),
+        "{log:?}"
+    );
+
+    // When that flush fails, no index is made and nothing is saved.
+    db.drop_index("u").unwrap();
+    db.io.reset();
+    db.io.fail_at(&[0], false);
+    assert!(
+        db.create_index("u", IndexSpec::field("x").unique())
+            .is_err()
+    );
+    db.io.stop_failing();
+    assert!(db.stopped().unwrap().contains("fsync failed"));
+    assert!(db.indexes().is_empty());
+    drop(db);
+    assert!(Database::open(&path).unwrap().indexes().is_empty());
+}
