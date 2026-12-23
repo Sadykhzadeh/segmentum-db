@@ -37,6 +37,7 @@ The library's changes are additions, one of them a new `DbError` variant (the en
 - A snapshot that cannot be written, on a full disk say, removes its temporary `.index.tmp` file. The file kept the space it had taken, up to the size of the whole index, and the commits that followed failed for want of it.
 - On Unix a compaction keeps the permissions of the database file, and its owner and group where the process may set them. The new file had the default ones, so a database that only its owner could read became readable by everybody after a compaction, an automatic one included.
 - On Unix the files beside a database (`.index`, `.secondary`, `.torn`) and a backup with its own side files have the permissions of the database file, except that their owner can always read and write them. They hold ids, field names, the bytes of cut commits or all of the documents, and were readable by everybody whatever the database allowed.
+- When the bytes of a torn tail cannot all be saved to the `.torn` file, on a full disk say, `open` still fails without touching the database, and now removes the part it had written. The part stayed on the full disk and could be taken for the whole tail.
 
 ### Command-line tool
 - `import` reads a line that has no `$` in it straight into a document, where it built a JSON tree first and then converted it (a line with extended JSON is read as before, so an `export` file is not faster): 300,000 documents of plain JSON (a 52 MB file), release build, 12 alternating runs, median 2.37 s before and 1.77 s after (2.23 to 2.75 and 1.62 to 1.90).

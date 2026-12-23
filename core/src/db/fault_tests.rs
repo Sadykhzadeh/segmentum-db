@@ -1261,10 +1261,15 @@ fn every_point_of_cutting_a_torn_tail() {
         assert!(result.is_err(), "{what}: the failure was swallowed");
 
         let bytes = fs::read(&path).unwrap();
-        let saved = fs::read(sidecar_path(&path)).unwrap_or_default();
+        let saved = fs::read(sidecar_path(&path)).ok();
+        let whole = saved.as_ref() == Some(&tail);
         assert!(
-            bytes == [&base.bytes[..], &tail].concat() || (bytes == base.bytes && saved == tail),
+            bytes == [&base.bytes[..], &tail].concat() || (bytes == base.bytes && whole),
             "{what}: the tail is neither in the file nor saved"
+        );
+        assert!(
+            whole || saved.is_none_or(|old| old == b"of an older crash"),
+            "{what}: a part of the tail stayed in the sidecar"
         );
         let db = Database::open(&path).unwrap_or_else(|e| panic!("{what}: reopen: {e}"));
         assert_eq!(state_of(&db), base.state, "{what}");

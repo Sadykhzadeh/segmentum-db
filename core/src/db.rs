@@ -223,17 +223,23 @@ fn range_is_zero(file: &File, from: u64, to: u64) -> std::io::Result<bool> {
 }
 
 /// Copies `from..to` of `file` to a new file at `target`, replacing an older
-/// one, and makes the copy durable.
+/// one, and makes the copy durable. A copy that cannot be finished is removed.
 fn save_range(io: &Io, file: &File, from: u64, to: u64, target: &Path) -> std::io::Result<()> {
     let copy = io.create_like(file, target, true)?;
-    let mut out = BufWriter::with_capacity(SCAN_BUF, io.writer(&copy));
-    let copied = std::io::copy(&mut At::new(file, from).take(to - from), &mut out)?;
-    out.flush()?;
-    if copied != to - from {
-        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    let saved = (|| {
+        let mut out = BufWriter::with_capacity(SCAN_BUF, io.writer(&copy));
+        let copied = std::io::copy(&mut At::new(file, from).take(to - from), &mut out)?;
+        out.flush()?;
+        if copied != to - from {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        io.sync_all(&copy)?;
+        io.sync_dir(target)
+    })();
+    if saved.is_err() {
+        let _ = remove_file(target);
     }
-    io.sync_all(&copy)?;
-    io.sync_dir(target)
+    saved
 }
 
 /// Database statistics information.
@@ -1744,8 +1750,8 @@ impl Database {
     /// during a write leaves, which a flipped bit in the last frame cannot be
     /// told from). The removed bytes are first written to `<file name>.torn`
     /// next to the database, replacing an older one, unless they are all zero;
-    /// if that fails, `open` fails and the file is not touched. `None` for a
-    /// file that needed no cut.
+    /// if that fails, `open` fails, the file is not touched and no part of a copy
+    /// is left. `None` for a file that needed no cut.
     pub fn recovery(&self) -> Option<&Recovery> {
         self.recovery.as_ref()
     }
