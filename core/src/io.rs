@@ -3,8 +3,8 @@
 //! In a normal build `Io` does nothing but call the operating system. In a
 //! test build every call is a numbered point at which a test can make the
 //! operation fail, and for a write also leave half of it behind, so that the
-//! fault-injection tests can walk every point of a commit and of a compaction
-//! and check what the file and the database look like afterwards.
+//! fault-injection tests can walk every point of an open, a commit or a
+//! compaction and check what the files and the database look like afterwards.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -15,7 +15,7 @@ use crate::fileio::write_all_at;
 #[cfg(test)]
 use std::collections::BTreeSet;
 #[cfg(test)]
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// What a test asks the next operations to do.
 #[cfg(test)]
@@ -31,10 +31,12 @@ pub(crate) struct Injection {
     pub log: Vec<&'static str>,
 }
 
-#[derive(Default)]
+/// The clones of an `Io` share what a test asked of it, so that a test can keep
+/// one while a database that does not open drops the other.
+#[derive(Clone, Default)]
 pub(crate) struct Io {
     #[cfg(test)]
-    injection: Mutex<Injection>,
+    injection: Arc<Mutex<Injection>>,
 }
 
 /// The error an injected failure returns.
@@ -88,6 +90,11 @@ impl Io {
     /// Writes the zeros a writer extends its file with ahead of the log.
     pub fn preallocate(&self, file: &File, zeros: &[u8], offset: u64) -> io::Result<()> {
         self.write_named("preallocate", file, zeros, offset)
+    }
+
+    /// Writes the header of a new database.
+    pub fn write_header(&self, file: &File, header: &[u8]) -> io::Result<()> {
+        self.write_named("write header", file, header, 0)
     }
 
     /// Writes a whole snapshot file from its start.
@@ -186,7 +193,11 @@ impl Io {
     /// A `Write` over `file` that writes from the start of the file
     /// sequentially, for a buffered writer; each write is a point.
     pub fn writer<'a>(&'a self, file: &'a File) -> FileWriter<'a> {
-        FileWriter { io: self, file }
+        FileWriter {
+            io: self,
+            file,
+            pos: 0,
+        }
     }
 }
 
@@ -220,7 +231,7 @@ fn copy_access(file: &File, like: &std::fs::Metadata, same_owner: bool) -> io::R
 /// Flushes the directory entry of `path` so a rename into it survives a crash.
 /// Windows cannot open a directory as a file; NTFS journals the rename itself.
 #[cfg(unix)]
-pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -229,7 +240,7 @@ pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn sync_parent_dir(_path: &Path) -> io::Result<()> {
+fn sync_parent_dir(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -237,12 +248,14 @@ pub(crate) fn sync_parent_dir(_path: &Path) -> io::Result<()> {
 pub(crate) struct FileWriter<'a> {
     io: &'a Io,
     file: &'a File,
+    pos: u64,
 }
 
 impl Write for FileWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.io.check("write")?;
-        (&*self.file).write(buf)
+        self.io.write_named("write", self.file, buf, self.pos)?;
+        self.pos += buf.len() as u64;
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {

@@ -13,14 +13,14 @@ use bson::{Bson, Document, RawDocumentBuf};
 
 use crate::batch::{BatchOp, WriteBatch};
 use crate::error::{DbError, Result};
-use crate::fileio::{At, read_exact_at, write_all_at};
+use crate::fileio::{At, read_exact_at};
 use crate::format::{
     FORMAT_VERSION, FRAME_HEADER_SIZE, FRAME_OVERHEAD, Frame, FrameBuilder, HEADER_SIZE,
     MIN_FRAME_SIZE, OpKind, SIGNATURE, check_header, check_put_op, declared_frame_len,
     encode_header, header_id, is_interrupted_creation, new_database_id, put_op_len,
 };
 use crate::index::{Index, IndexEntry, document_id};
-use crate::io::{Io, sync_parent_dir};
+use crate::io::Io;
 use crate::secondary::{self, IndexInfo, IndexSpec, Keys, Overlay, Secondary};
 use crate::snapshot::{self, Snapshot, Tail};
 use crate::{MAX_DOCUMENT_SIZE, MAX_ID_LENGTH};
@@ -224,15 +224,16 @@ fn range_is_zero(file: &File, from: u64, to: u64) -> std::io::Result<bool> {
 
 /// Copies `from..to` of `file` to a new file at `target`, replacing an older
 /// one, and makes the copy durable.
-fn save_range(file: &File, from: u64, to: u64, target: &Path) -> std::io::Result<()> {
-    let mut reader = BufReader::with_capacity(SCAN_BUF, At::new(file, from)).take(to - from);
-    let mut out = Io::default().create_like(file, target, true)?;
-    let copied = std::io::copy(&mut reader, &mut out)?;
+fn save_range(io: &Io, file: &File, from: u64, to: u64, target: &Path) -> std::io::Result<()> {
+    let copy = io.create_like(file, target, true)?;
+    let mut out = BufWriter::with_capacity(SCAN_BUF, io.writer(&copy));
+    let copied = std::io::copy(&mut At::new(file, from).take(to - from), &mut out)?;
+    out.flush()?;
     if copied != to - from {
         return Err(std::io::ErrorKind::UnexpectedEof.into());
     }
-    out.sync_all()?;
-    sync_parent_dir(target)
+    io.sync_all(&copy)?;
+    io.sync_dir(target)
 }
 
 /// Database statistics information.
@@ -753,7 +754,7 @@ pub struct Database {
     recovery: Option<Recovery>,
     #[cfg(test)]
     pub(crate) hooks: Hooks,
-    /// Every fallible file operation of the write path goes through this.
+    /// Every fallible file operation that changes a file goes through this.
     io: Io,
     /// Why the database stopped accepting writes, once it has. Set at most
     /// once and never cleared: a stopped database is dropped and reopened.
@@ -1145,7 +1146,11 @@ impl Database {
     ///   [`Database::verify_file`] reports it in full. A torn tail is not an
     ///   error: it is cut off and kept, see [`Database::recovery`].
     pub fn open_with<P: AsRef<Path>>(path: P, options: Options) -> Result<Self> {
-        let path = resolve_link(path.as_ref());
+        Self::open_through(Io::default(), path.as_ref(), options)
+    }
+
+    fn open_through(io: Io, path: &Path, options: Options) -> Result<Self> {
+        let path = resolve_link(path);
         // A relative path is kept as an absolute one, so that a later change of
         // the working directory does not move the files written after open.
         let path = std::path::absolute(&path).unwrap_or(path);
@@ -1170,12 +1175,14 @@ impl Database {
         let write = if read_only {
             OpenOptions::new().read(true).open(&path)?
         } else {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&path)?
+            io.open(
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false),
+                &path,
+            )?
         };
         lock_data_file(&write, read_only)?;
 
@@ -1186,7 +1193,7 @@ impl Database {
             tail,
             recovery,
             report,
-        } = recover(&write, &path, &options)?;
+        } = recover(&io, &write, &path, &options)?;
         let files = Arc::new(Files {
             readers: open_readers(&path, &write)?,
             write,
@@ -1233,7 +1240,7 @@ impl Database {
             recovery,
             #[cfg(test)]
             hooks: Hooks::default(),
-            io: Io::default(),
+            io,
             stopped: OnceLock::new(),
             snapshot_covered: AtomicU64::new(report.snapshot_offset.unwrap_or(0)),
             open_report: report,
@@ -4116,7 +4123,7 @@ fn check_snapshot_against_log(
 /// write a crash cut short, and the file is truncated to the last good
 /// frame so new frames never land behind garbage, after the bytes have been
 /// saved to the sidecar.
-fn recover(file: &File, path: &Path, options: &Options) -> Result<Recovered> {
+fn recover(io: &Io, file: &File, path: &Path, options: &Options) -> Result<Recovered> {
     let fresh = |header: [u8; HEADER_SIZE]| Recovered {
         index: Index::new(),
         len: HEADER_SIZE as u64,
@@ -4131,7 +4138,7 @@ fn recover(file: &File, path: &Path, options: &Options) -> Result<Recovered> {
         return Err(DbError::NotADatabase);
     }
     if file_len == 0 {
-        return Ok(fresh(write_header(file, path)?));
+        return Ok(fresh(write_header(io, file, path)?));
     }
 
     let mut header = [0u8; HEADER_SIZE];
@@ -4147,7 +4154,7 @@ fn recover(file: &File, path: &Path, options: &Options) -> Result<Recovered> {
                 return Err(DbError::NotADatabase);
             }
             log::warn!("Rewriting an incomplete header ({file_len} bytes).");
-            return Ok(fresh(write_header(file, path)?));
+            return Ok(fresh(write_header(io, file, path)?));
         }
         if file_len < HEADER_SIZE as u64 {
             return Err(DbError::NotADatabase);
@@ -4236,7 +4243,7 @@ fn recover(file: &File, path: &Path, options: &Options) -> Result<Recovered> {
         recovery = Some(if options.read_only {
             ignored_tail(file, walk.valid_end, file_len)?
         } else {
-            cut_tail(file, path, walk.valid_end, file_len)?
+            cut_tail(io, file, path, walk.valid_end, file_len)?
         });
         len = walk.valid_end;
     }
@@ -4265,17 +4272,17 @@ fn ignored_tail(file: &File, offset: u64, file_len: u64) -> Result<Recovery> {
 /// Removes the bytes from `offset` to the end of the file. They are saved to
 /// the sidecar file first, unless they are all zero, and nothing is cut if
 /// saving fails.
-fn cut_tail(file: &File, path: &Path, offset: u64, file_len: u64) -> Result<Recovery> {
+fn cut_tail(io: &Io, file: &File, path: &Path, offset: u64, file_len: u64) -> Result<Recovery> {
     let all_zero = range_is_zero(file, offset, file_len)?;
     let sidecar = if all_zero {
         None
     } else {
         let target = sidecar_path(path);
-        save_range(file, offset, file_len, &target)?;
+        save_range(io, file, offset, file_len, &target)?;
         Some(target)
     };
-    file.set_len(offset)?;
-    file.sync_all()?;
+    io.set_len(file, offset)?;
+    io.sync_all(file)?;
     Ok(Recovery {
         offset,
         bytes_cut: file_len - offset,
@@ -4286,12 +4293,12 @@ fn cut_tail(file: &File, path: &Path, offset: u64, file_len: u64) -> Result<Reco
 
 /// Writes the header of a new database, with a new id, into an empty (or
 /// header-less) file and returns it.
-fn write_header(file: &File, path: &Path) -> Result<[u8; HEADER_SIZE]> {
+fn write_header(io: &Io, file: &File, path: &Path) -> Result<[u8; HEADER_SIZE]> {
     let header = encode_header(new_database_id());
-    file.set_len(0)?;
-    write_all_at(file, &header, 0)?;
-    file.sync_all()?;
-    sync_parent_dir(path)?;
+    io.set_len(file, 0)?;
+    io.write_header(file, &header)?;
+    io.sync_all(file)?;
+    io.sync_dir(path)?;
     Ok(header)
 }
 

@@ -1,5 +1,5 @@
-//! Fault injection: every file operation of a commit and of a compaction is
-//! made to fail, one at a time and in neighbouring pairs, with and without
+//! Fault injection: every file operation of an open, of a commit and of a
+//! compaction is made to fail, one at a time and in neighbouring pairs, with and without
 //! half of a write left behind, and the database has to end up in a state a
 //! user can rely on:
 //!
@@ -1228,4 +1228,79 @@ fn zeros_that_do_not_fit_are_given_back_before_the_frame_is_written() {
     // Nothing is left for the next open to recover.
     drop(db);
     assert!(Database::open(&path).unwrap().recovery().is_none());
+}
+
+/// Every point of opening a file with a torn tail: the bytes that do not verify
+/// are in the file until a complete copy of them is in the sidecar, and the
+/// next open finishes the job.
+#[test]
+fn every_point_of_cutting_a_torn_tail() {
+    let base = base(true);
+    let tail: Vec<u8> = (1..=200).collect();
+    let torn = || {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db.sdb");
+        fs::write(&path, [&base.bytes[..], &tail].concat()).unwrap();
+        fs::write(sidecar_path(&path), "of an older crash").unwrap();
+        (dir, path)
+    };
+    let (_dir, path) = torn();
+    let io = Io::default();
+    drop(Database::open_through(io.clone(), &path, Options::new()).unwrap());
+    let n = io.seen();
+    let ok_log = io.log();
+    assert!(n >= 7, "{ok_log:?}");
+
+    let mut runs = 0;
+    for (set, partial) in fault_plans(n) {
+        let what = format!("cut a torn tail, fail {set:?} partial {partial}");
+        let (_dir, path) = torn();
+        let io = Io::default();
+        io.fail_at(&set, partial);
+        let result = Database::open_through(io.clone(), &path, Options::new());
+        assert!(result.is_err(), "{what}: the failure was swallowed");
+
+        let bytes = fs::read(&path).unwrap();
+        let saved = fs::read(sidecar_path(&path)).unwrap_or_default();
+        assert!(
+            bytes == [&base.bytes[..], &tail].concat() || (bytes == base.bytes && saved == tail),
+            "{what}: the tail is neither in the file nor saved"
+        );
+        let db = Database::open(&path).unwrap_or_else(|e| panic!("{what}: reopen: {e}"));
+        assert_eq!(state_of(&db), base.state, "{what}");
+        assert_eq!(fs::read(sidecar_path(&path)).unwrap(), tail, "{what}");
+        db.insert(doc! { "_id": "reopened" }).unwrap();
+        runs += 1;
+    }
+    println!("torn tail: {n} points {ok_log:?}, {runs} fault runs");
+}
+
+/// Every point of creating a database: an error leaves a file that the next open
+/// makes a database of.
+#[test]
+fn every_point_of_creating_a_database() {
+    let create = |io: &Io, path: &Path| Database::open_through(io.clone(), path, Options::new());
+    let dir = tempdir().unwrap();
+    let io = Io::default();
+    drop(create(&io, &dir.path().join("db.sdb")).unwrap());
+    let n = io.seen();
+    let ok_log = io.log();
+    assert!(n >= 5, "{ok_log:?}");
+
+    let mut runs = 0;
+    for (set, partial) in fault_plans(n) {
+        let what = format!("create, fail {set:?} partial {partial}");
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db.sdb");
+        let io = Io::default();
+        io.fail_at(&set, partial);
+        assert!(create(&io, &path).is_err(), "{what}: swallowed");
+        let db = Database::open(&path).unwrap_or_else(|e| panic!("{what}: reopen: {e}"));
+        assert_eq!(db.count(), 0, "{what}");
+        db.insert(doc! { "_id": "a" }).unwrap();
+        drop(db);
+        assert_eq!(Database::open(&path).unwrap().count(), 1, "{what}");
+        runs += 1;
+    }
+    println!("create: {n} points {ok_log:?}, {runs} fault runs");
 }
