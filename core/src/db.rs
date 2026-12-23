@@ -16,8 +16,8 @@ use crate::error::{DbError, Result};
 use crate::fileio::{At, read_exact_at, write_all_at};
 use crate::format::{
     FORMAT_VERSION, FRAME_HEADER_SIZE, FRAME_OVERHEAD, Frame, FrameBuilder, HEADER_SIZE,
-    MIN_FRAME_SIZE, OpKind, check_header, check_put_op, declared_frame_len, encode_header,
-    header_id, is_interrupted_creation, new_database_id, put_op_len,
+    MIN_FRAME_SIZE, OpKind, SIGNATURE, check_header, check_put_op, declared_frame_len,
+    encode_header, header_id, is_interrupted_creation, new_database_id, put_op_len,
 };
 use crate::index::{Index, IndexEntry, document_id};
 use crate::io::{Io, sync_parent_dir};
@@ -456,6 +456,47 @@ fn lock_path(db_path: &Path) -> PathBuf {
     let mut name = db_path.file_name().unwrap_or_default().to_os_string();
     name.push(".lock");
     db_path.with_file_name(name)
+}
+
+/// The database that `path` is a side file of, going by its name (`a.sdb` for
+/// `a.sdb.lock`, `a.sdb.index.tmp` and the other names the library appends to)
+/// and by there being a database file of that name beside it. Whatever is
+/// written there is taken for the side file, or written over by the next one.
+/// Case is ignored, as some file systems do.
+fn side_file_of(path: &Path) -> Option<PathBuf> {
+    let has_extension = |path: &Path, names: &[&str]| {
+        path.extension()
+            .is_some_and(|ext| names.iter().any(|name| ext.eq_ignore_ascii_case(name)))
+    };
+    let mut side = path.to_path_buf();
+    if has_extension(&side, &["tmp"]) {
+        side.set_extension("");
+        if !has_extension(&side, &["index", "secondary"]) {
+            return None;
+        }
+    }
+    const NAMES: [&str; 6] = ["lock", "index", "secondary", "compact", "torn", "partial"];
+    if !has_extension(&side, &NAMES) {
+        return None;
+    }
+    side.set_extension("");
+    let mut signature = [0u8; SIGNATURE.len()];
+    let file = File::open(&side).ok()?;
+    read_exact_at(&file, &mut signature, 0).ok()?;
+    (signature == SIGNATURE).then_some(side)
+}
+
+/// The error for a path that [`side_file_of`] gives a database for.
+fn side_file_error(path: &Path, owner: &Path) -> DbError {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "{} is the name of a file that the database {} keeps beside it",
+            path.display(),
+            owner.display()
+        ),
+    )
+    .into()
 }
 
 /// Takes the single-process lock: an exclusive lock on `<name>.lock`, which is
@@ -1429,7 +1470,10 @@ impl Database {
     /// # Errors
     ///
     /// [`DbError::Io`]: with [`ErrorKind::WouldBlock`](std::io::ErrorKind::WouldBlock)
-    /// as above, or for any failure to write, sync or rename the copy or its
+    /// as above, with [`ErrorKind::InvalidInput`](std::io::ErrorKind::InvalidInput)
+    /// if `dest` is the name of a file that a database keeps beside it (the
+    /// `shop.sdb.lock` or `shop.sdb.secondary` of a `shop.sdb` that is there),
+    /// or for any failure to write, sync or rename the copy or its
     /// snapshot. The database itself is never affected by a failed backup.
     ///
     /// ```
@@ -1454,6 +1498,11 @@ impl Database {
     /// ```
     pub fn backup<P: AsRef<Path>>(&self, dest: P) -> Result<u64> {
         let dest = &resolve_link(dest.as_ref());
+        // Replacing the lock file of an open database would let a second writer
+        // in, and replacing its index definitions would lose them.
+        if let Some(owner) = side_file_of(dest) {
+            return Err(side_file_error(dest, &owner));
+        }
         let _lock = acquire_lock(dest).map_err(|e| {
             if e.kind() == std::io::ErrorKind::WouldBlock {
                 std::io::Error::new(

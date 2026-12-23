@@ -3,6 +3,7 @@
 mod common;
 
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -381,4 +382,89 @@ fn backups_while_indexes_are_created_and_dropped_have_indexes_that_match_their_d
         with_indexes > 20,
         "only {with_indexes} indexes in the copies"
     );
+}
+
+/// The names of the files a database keeps beside it.
+const SIDE_FILES: [&str; 8] = [
+    "lock",
+    "index",
+    "index.tmp",
+    "secondary",
+    "secondary.tmp",
+    "compact",
+    "torn",
+    "partial",
+];
+
+fn refused_as_a_side_file(result: Result<u64, segmentum::DbError>, what: &str) {
+    match result {
+        Err(segmentum::DbError::Io(e)) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{what}: {e}");
+            assert!(e.to_string().contains("keeps beside it"), "{what}: {e}");
+        }
+        other => panic!("{what}: {other:?}"),
+    }
+}
+
+fn files_of(dir: &Path) -> std::collections::BTreeMap<std::ffi::OsString, Vec<u8>> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_file())
+        .map(|path| {
+            let name = path.file_name().unwrap().to_os_string();
+            (name, fs::read(path).unwrap())
+        })
+        .collect()
+}
+
+/// A backup over the lock file let a second writer in, and one over the index
+/// definitions lost them: no side file of a database is a destination, this
+/// database's or another's, open or not, and nothing is written.
+#[test]
+fn a_backup_to_a_side_file_of_a_database_is_refused() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a", "n": 1 }).unwrap();
+    db.create_index("by_n", segmentum::IndexSpec::field("n"))
+        .unwrap();
+    let other = dir.path().join("other.sdb");
+    db.backup(&other).unwrap();
+
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    let before = files_of(dir.path());
+    for name in SIDE_FILES {
+        for owner in ["db.sdb", "other.sdb", "sub/../db.sdb"] {
+            let dest = dir.path().join(format!("{owner}.{name}"));
+            refused_as_a_side_file(db.backup(&dest), &format!("{owner}.{name}"));
+        }
+    }
+    assert_eq!(files_of(dir.path()), before);
+    let second = Database::open(&path);
+    assert!(second.is_err(), "a second writer opened the database");
+    drop(db);
+    assert_eq!(Database::open(&path).unwrap().indexes().len(), 1);
+
+    // The names mean nothing without a database that they belong to.
+    let db = Database::open(&path).unwrap();
+    fs::write(dir.path().join("notes"), "not a database").unwrap();
+    for free in ["free.lock", "notes.lock", "a.tmp", "db.sdb.old.index"] {
+        db.backup(dir.path().join(free)).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_backup_to_a_link_to_a_side_file_is_refused() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let db = Database::open(&path).unwrap();
+    // One side file that is there and one that is not yet.
+    for name in ["lock", "secondary"] {
+        let link = dir.path().join(format!("link-to-{name}"));
+        std::os::unix::fs::symlink(format!("db.sdb.{name}"), &link).unwrap();
+        refused_as_a_side_file(db.backup(&link), name);
+    }
+    assert!(Database::open(&path).is_err());
 }
