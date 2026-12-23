@@ -1080,7 +1080,7 @@ fn handle_group(db: &Database, args: &str, counts: bool) -> Result<String, Comma
     Ok(format!("{table}\n\n{footer}"))
 }
 
-type Source = Box<dyn Iterator<Item = Result<(String, bson::RawDocumentBuf), DbError>>>;
+pub(crate) type Source = Box<dyn Iterator<Item = Result<(String, bson::RawDocumentBuf), DbError>>>;
 
 /// An index is used only when its range holds at most this share of the
 /// documents (1 in 5). Reading a document through an index is a seek, and a
@@ -1092,7 +1092,10 @@ const INDEX_SHARE: usize = 5;
 /// enough to pay: an equality is preferred to a range. Gives the index and its
 /// number of documents in its range, which is counted in the index and not
 /// copied out of it.
-fn pick_index(db: &Database, query: &Query) -> Result<Option<(IndexChoice, usize)>, DbError> {
+pub(crate) fn pick_index(
+    db: &Database,
+    query: &Query,
+) -> Result<Option<(IndexChoice, usize)>, DbError> {
     let choices = query.index_choices(&db.indexes());
     let first = choices.iter().position(|c| c.what.starts_with('='));
     let order = first.into_iter().chain(0..choices.len());
@@ -1110,7 +1113,11 @@ fn pick_index(db: &Database, query: &Query) -> Result<Option<(IndexChoice, usize
 /// The documents `where` has to look at, in key order. Through an index only
 /// the documents in its range are read, and they are put in key order so that
 /// the result is the one a full scan gives.
-fn candidates(db: &Database, prefix: Option<&str>, query: &Query) -> Result<Source, CommandError> {
+pub(crate) fn candidates(
+    db: &Database,
+    prefix: Option<&str>,
+    query: &Query,
+) -> Result<Source, CommandError> {
     let prefix = prefix.unwrap_or("");
     if let Some((choice, _)) = pick_index(db, query)? {
         let mut docs = db

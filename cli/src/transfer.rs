@@ -10,7 +10,10 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::commands::{CommandError, documents, one_line, out_of_range_integer, path_argument};
+use crate::commands::{
+    CommandError, Source, candidates, documents, one_line, out_of_range_integer, path_argument,
+    pick_index,
+};
 use crate::filter::{Query, split_clauses};
 
 /// The path of `export` and what follows it: a path in quotes ends at its
@@ -75,7 +78,7 @@ pub(crate) fn handle_export(db: &Database, args: &str) -> Result<String, Command
         let mut out = std::io::BufWriter::new(file);
         let mut count = 0usize;
         let mut line = Line::default();
-        for item in db.scan_prefix("").raw() {
+        for item in to_look_at(db, &query)? {
             let (id, doc) = item?;
             if !query.matches(&doc) {
                 continue;
@@ -114,6 +117,25 @@ pub(crate) fn handle_export(db: &Database, args: &str) -> Result<String, Command
         documents(count),
         one_line(path)
     ))
+}
+
+/// The most bytes of documents an export reads into memory to put them in key
+/// order.
+const SORTED_IN_MEMORY: u64 = 64 * 1024 * 1024;
+
+/// The documents a `where` of an export has to test, in key order: those in
+/// the range of an index, as for `select`, unless they are too large to hold
+/// at once. An export may be of more than fits in memory, and a scan of the
+/// whole file holds a few documents at a time.
+fn to_look_at(db: &Database, query: &Query) -> Result<Source, CommandError> {
+    if let Some((choice, _)) = pick_index(db, query)? {
+        let found = db.scan_index(&choice.name, choice.bounds)?;
+        let bytes: u64 = found.ids_and_sizes().map(|(_, size)| u64::from(size)).sum();
+        if bytes <= SORTED_IN_MEMORY {
+            return candidates(db, None, query);
+        }
+    }
+    Ok(Box::new(db.scan_prefix("").raw()))
 }
 
 /// What the library adds to the name of a database file for the files it keeps
