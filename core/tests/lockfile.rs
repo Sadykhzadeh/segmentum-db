@@ -403,3 +403,12 @@ fn a_new_lock_file_does_not_let_a_second_writer_in() {
     drop(db);
     drop(Database::open(&path).unwrap());
 }
+
+#[test]
+fn an_empty_path_is_refused_and_no_lock_file_is_left() {
+    match Database::open("") {
+        Err(DbError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput),
+        other => panic!("expected InvalidInput, got {:?}", other.map(drop)),
+    }
+    assert!(!Path::new(".lock").exists());
+}

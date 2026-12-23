@@ -504,3 +504,27 @@ fn a_database_whose_file_was_deleted_can_still_be_backed_up() {
     let mut saved = Database::open(&copy).unwrap();
     assert_eq!(state_of(&mut saved), state_of(&mut db));
 }
+
+/// A directory is refused before the database is copied, and before a lock file
+/// is left beside it; so is a path without a name.
+#[test]
+fn a_backup_to_a_directory_is_refused_before_anything_is_written() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
+    db.insert(doc! { "_id": "a" }).unwrap();
+    let sub = dir.path().join("backups");
+    fs::create_dir(&sub).unwrap();
+    let before = files_of(dir.path());
+    match db.backup(&sub) {
+        Err(segmentum::DbError::Io(e)) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::IsADirectory, "{e}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(files_of(dir.path()), before);
+    match db.backup("") {
+        Err(segmentum::DbError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput),
+        other => panic!("{other:?}"),
+    }
+    assert!(!Path::new(".lock").exists());
+}

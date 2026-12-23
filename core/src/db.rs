@@ -463,6 +463,26 @@ fn lock_path(db_path: &Path) -> PathBuf {
     side_path(db_path, ".lock")
 }
 
+/// Refuses a path that cannot name a database file, before anything is created
+/// for it: opening a directory fails anyway, but on Windows only as "access is
+/// denied", and only after the lock file has been created beside it; and the
+/// lock file of an empty path would be a file called `.lock`.
+fn check_is_file_name(path: &Path, what: &str) -> std::io::Result<()> {
+    if path.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            format!("{what} is a directory"),
+        ));
+    }
+    if path.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{what} has no file name"),
+        ));
+    }
+    Ok(())
+}
+
 /// The database that `path` is a side file of, going by its name (`a.sdb` for
 /// `a.sdb.lock`, `a.sdb.index.tmp` and the other names the library appends to)
 /// and by there being a database file of that name beside it. Whatever is
@@ -1126,15 +1146,7 @@ impl Database {
         // A relative path is kept as an absolute one, so that a later change of
         // the working directory does not move the files written after open.
         let path = std::path::absolute(&path).unwrap_or(path);
-        // Opening a directory fails anyway, but on Windows only as "access is
-        // denied", and only after the lock file has been created beside it.
-        if path.is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::IsADirectory,
-                "the database path is a directory",
-            )
-            .into());
-        }
+        check_is_file_name(&path, "the database path")?;
         let read_only = options.read_only;
         // The lock file of a database is empty, and would become a database.
         if !read_only
@@ -1523,7 +1535,8 @@ impl Database {
     /// # Errors
     ///
     /// [`DbError::Io`]: with [`ErrorKind::WouldBlock`](std::io::ErrorKind::WouldBlock)
-    /// as above, with [`ErrorKind::InvalidInput`](std::io::ErrorKind::InvalidInput)
+    /// as above, with [`ErrorKind::IsADirectory`](std::io::ErrorKind::IsADirectory)
+    /// if `dest` is a directory, with [`ErrorKind::InvalidInput`](std::io::ErrorKind::InvalidInput)
     /// if `dest` is the name of a file that a database keeps beside it (the
     /// `shop.sdb.lock` or `shop.sdb.secondary` of a `shop.sdb` that is there)
     /// or this database has the name of one that the copy would have beside it,
@@ -1552,6 +1565,7 @@ impl Database {
     /// ```
     pub fn backup<P: AsRef<Path>>(&self, dest: P) -> Result<u64> {
         let dest = &resolve_link(dest.as_ref());
+        check_is_file_name(dest, "the backup destination")?;
         // Replacing the lock file of an open database would let a second writer
         // in, and replacing its index definitions would lose them.
         if let Some(owner) = side_file_of(dest) {
