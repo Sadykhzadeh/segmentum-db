@@ -386,7 +386,8 @@ impl CommitError {
 /// single-process lock is not on the data file but on a separate lock file
 /// (`lock`): Windows enforces a lock on a file against every other handle,
 /// including those of the same process, and so would forbid the extra
-/// handles.
+/// handles. On Unix, where a lock is only a note to those who ask, `write` holds
+/// one as well (see [`lock_data_file`]).
 ///
 /// The handles belong to one file. Compaction builds a new file with its own
 /// set and swaps it in; a reader that took the old `Arc<Files>` keeps reading
@@ -505,9 +506,9 @@ fn side_file_error(path: &Path, owner: &Path) -> DbError {
 
 /// Takes the single-process lock: an exclusive lock on `<name>.lock`, which is
 /// created if it does not exist and never deleted (deleting it would race with
-/// another process that has just opened it). The data file itself is not
-/// locked. Fails with `WouldBlock` if the lock is held, in this process or in
-/// another.
+/// another process that has just opened it). Fails with `WouldBlock` if the lock
+/// is held, in this process or in another. The data file has a lock of its own,
+/// see [`lock_data_file`].
 fn acquire_lock(db_path: &Path) -> std::io::Result<Arc<File>> {
     let lock = OpenOptions::new()
         .read(true)
@@ -559,11 +560,48 @@ fn acquire_shared_lock(db_path: &Path) -> std::io::Result<Option<Arc<File>>> {
     Ok(Some(Arc::new(lock)))
 }
 
-/// Opens the read handles of the file at `path`.
-fn open_readers(path: &Path) -> std::io::Result<Vec<File>> {
-    (0..reader_pool_size())
+/// Takes a second lock, on the data file itself: shared for a read-only
+/// database, exclusive for a writer. The lock file goes by the name of the
+/// database, so it does not keep out an opener that reaches the same file by
+/// another name, a hard link, or one that made a new lock file because the old
+/// one was deleted; this lock does. It lasts as long as the handle.
+///
+/// Only a lock that is held by somebody else is an error: where the file system
+/// has no locks for this file, the lock file is what there is.
+#[cfg(unix)]
+fn lock_data_file(file: &File, shared: bool) -> std::io::Result<()> {
+    let locked = if shared {
+        file.try_lock_shared()
+    } else {
+        file.try_lock()
+    };
+    match locked {
+        Err(TryLockError::WouldBlock) => Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "database file is already open in another process or handle, by another name",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// A lock on the data file would keep out this process's own read handles.
+#[cfg(not(unix))]
+fn lock_data_file(_file: &File, _shared: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Opens the read handles of the file at `path`, whose other handle, `locked`,
+/// may have the lock of [`lock_data_file`]. On some file systems (an SMB share
+/// mounted by Linux) that lock is not a note but keeps every other handle from
+/// reading; it is given up there, and the lock file is what there is.
+fn open_readers(path: &Path, locked: &File) -> std::io::Result<Vec<File>> {
+    let readers = (0..reader_pool_size())
         .map(|_| OpenOptions::new().read(true).open(path))
-        .collect()
+        .collect::<std::io::Result<Vec<File>>>()?;
+    if cfg!(unix) && read_exact_at(&readers[0], &mut [0], 0).is_err() {
+        locked.unlock()?;
+    }
+    Ok(readers)
 }
 
 /// What only the one writer touches, behind the writer mutex.
@@ -1124,6 +1162,7 @@ impl Database {
                 .truncate(false)
                 .open(&path)?
         };
+        lock_data_file(&write, read_only)?;
 
         let Recovered {
             index,
@@ -1134,7 +1173,7 @@ impl Database {
             report,
         } = recover(&write, &path, &options)?;
         let files = Arc::new(Files {
-            readers: open_readers(&path)?,
+            readers: open_readers(&path, &write)?,
             write,
             id,
             _lock: lock,
@@ -2669,6 +2708,7 @@ impl Database {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
+        lock_data_file(&file, true)?;
         let len = file.metadata()?.len();
         verify_handle(&file, len, &snapshot::path_of(path))
     }
@@ -4209,6 +4249,7 @@ fn write_compacted(
             .truncate(true),
         compact_path,
     )?;
+    lock_data_file(&new_file, false)?;
 
     // Copy live records in key order, so that in the new file the documents
     // of a prefix or a range lie next to each other and a scan reads them
@@ -4311,7 +4352,7 @@ fn write_compacted(
     // the database.
     io.sync_all(&new_file)?;
     io.check("open readers")?;
-    let readers = open_readers(compact_path)?;
+    let readers = open_readers(compact_path, &new_file)?;
     Ok((
         Arc::new(Files {
             write: new_file,

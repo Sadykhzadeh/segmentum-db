@@ -75,7 +75,9 @@ fn a_second_open_is_refused_with_the_same_error_as_before() {
 fn the_data_file_itself_is_not_locked() {
     let _serial = serial();
     // This is what lets every reader have a handle of its own. It also means
-    // that the lock protects only against programs that take it.
+    // that the lock protects only against programs that take it. (On Unix there
+    // is a lock on it for other openers of this library, which stops nobody
+    // else.)
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
     let db = Database::open(&path).unwrap();
@@ -344,4 +346,60 @@ fn a_side_file_of_a_database_is_not_made_a_database() {
     drop(Database::open(&odd).unwrap());
     fs::copy(&path, dir.path().join("odd")).unwrap();
     drop(Database::open(&odd).unwrap());
+}
+
+/// A hard link is another name for the same file, with a lock file of its own.
+/// The lock on the data file itself keeps the two names apart.
+#[cfg(unix)]
+#[test]
+fn a_database_open_by_one_hard_link_cannot_be_opened_by_another() {
+    let _serial = serial();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let other = dir.path().join("other.sdb");
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a" }).unwrap();
+    fs::hard_link(&path, &other).unwrap();
+    assert_would_block(Database::open(&other));
+    assert_would_block(Database::open_read_only(&other));
+    match Database::verify_file(&other) {
+        Err(DbError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock),
+        other => panic!("verify_file ran beside a writer: {other:?}"),
+    }
+
+    // A compaction moves the database to a new file, whose lock comes with it,
+    // and the other name keeps the old one.
+    db.compact().unwrap();
+    db.insert(doc! { "_id": "b" }).unwrap();
+    assert_eq!(Database::open(&other).unwrap().count(), 1);
+    let third = dir.path().join("third.sdb");
+    fs::hard_link(&path, &third).unwrap();
+    assert_would_block(Database::open(&third));
+    drop(db);
+
+    // Readers share the file by both names, and keep a writer out.
+    let first = Database::open_read_only(&path).unwrap();
+    let second = Database::open_read_only(&third).unwrap();
+    assert_eq!(first.count(), second.count());
+    drop(first);
+    assert_would_block(Database::open(&path));
+    drop(second);
+    assert_eq!(Database::open(&path).unwrap().count(), 2);
+}
+
+/// Deleting the lock file of an open database does not let a second one in.
+#[cfg(unix)]
+#[test]
+fn a_new_lock_file_does_not_let_a_second_writer_in() {
+    let _serial = serial();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let db = Database::open(&path).unwrap();
+    fs::remove_file(lock_of(&path)).unwrap();
+    assert_would_block(Database::open(&path));
+    db.compact().unwrap();
+    fs::remove_file(lock_of(&path)).unwrap();
+    assert_would_block(Database::open(&path));
+    drop(db);
+    drop(Database::open(&path).unwrap());
 }
