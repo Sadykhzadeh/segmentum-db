@@ -144,6 +144,37 @@ fn import_replaces_by_id_and_skips_blank_lines() {
     assert_eq!(db.find("b").unwrap().unwrap().get_i64("n").unwrap(), 3);
 }
 
+/// The number is of the documents that are there afterwards, not of the lines.
+#[test]
+fn import_says_when_a_line_replaces_another() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
+    db.insert(doc! { "_id": "b", "n": 0 }).unwrap();
+    let file = dir.path().join("in.jsonl");
+    let import = |text: &str| {
+        std::fs::write(&file, text).unwrap();
+        let out = execute_command(&db, &format!("import {}", file.display())).unwrap();
+        out.replace(&file.display().to_string(), "FILE")
+    };
+    assert_eq!(
+        import("{\"_id\": \"a\", \"n\": 1}\n{\"_id\": \"a\", \"n\": 2}\n"),
+        "Imported 1 document from FILE; 1 line was replaced by a later one with the same _id"
+    );
+    assert_eq!(db.count(), 2);
+    assert_eq!(db.find("a").unwrap().unwrap().get_i32("n").unwrap(), 2);
+    // An ObjectId is stored under its digits, so it is the same as a string of
+    // them. One that is replaced twice, a new id for each line without one,
+    // and a document that was in the database before.
+    let oid = "507f1f77bcf86cd799439011";
+    assert_eq!(
+        import(&format!(
+            "{{\"_id\": \"{oid}\"}}\n{{\"_id\": {{\"$oid\": \"{oid}\"}}}}\n{{\"_id\": \"{oid}\"}}\n{{}}\n{{}}\n{{\"_id\": \"b\"}}\n"
+        )),
+        "Imported 4 documents from FILE; 2 lines were replaced by a later one with the same _id"
+    );
+    assert_eq!(db.count(), 5);
+}
+
 #[test]
 fn export_never_overwrites_a_file() {
     let dir = tempdir().unwrap();

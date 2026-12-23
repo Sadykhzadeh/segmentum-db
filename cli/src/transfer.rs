@@ -5,7 +5,7 @@ use bson::{Bson, Document};
 use segmentum::{
     Database, DbError, IndexSpec, MAX_BATCH_BYTES, MAX_DOCUMENT_SIZE, MAX_ID_LENGTH, WriteBatch,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -499,13 +499,21 @@ fn import_lines(
         })
     };
     let mut checked = 0usize;
+    // The documents of the file that a later line replaces are lines of it, but
+    // not documents of the database afterwards.
+    let mut ids = HashSet::new();
+    let mut replaced = 0usize;
     let mut unique = UniqueValues::new(db);
     for (i, line) in read()?.enumerate() {
         let line = text_of(i, line)?;
         if !line.trim().is_empty() {
             let doc = parse_line(&line, i + 1)?;
             check_document(&doc, i + 1)?;
-            unique.add(&doc, i + 1)?;
+            let id = id_of(&doc);
+            unique.add(&doc, id.as_deref(), i + 1)?;
+            if id.is_some_and(|id| !ids.insert(id)) {
+                replaced += 1;
+            }
             checked += 1;
         }
     }
@@ -577,11 +585,24 @@ fn import_lines(
         db.commit(batch).map_err(|e| stopped(count, e.into()))?;
         count += n;
     }
-    Ok(format!(
+    let imported = format!(
         "Imported {} from {}",
-        documents(count),
+        documents(count - replaced),
         one_line(path)
-    ))
+    );
+    Ok(match replaced {
+        0 => imported,
+        1 => format!("{imported}; 1 line was replaced by a later one with the same _id"),
+        n => format!("{imported}; {n} lines were replaced by a later one with the same _id"),
+    })
+}
+
+/// The id a checked document is stored under, `None` if it will get one.
+fn id_of(doc: &Document) -> Option<String> {
+    match doc.get("_id")? {
+        Bson::ObjectId(id) => Some(id.to_hex()),
+        id => id.as_str().map(str::to_string),
+    }
 }
 
 /// Checks a document of an import file as a commit would, and returns the
@@ -667,29 +688,26 @@ impl<'a> UniqueValues<'a> {
         UniqueValues { db, indexes }
     }
 
-    /// Adds the document of line `line`, which [`check_document`] accepted.
-    fn add(&mut self, doc: &Document, line: usize) -> Result<(), CommandError> {
-        let id = match doc.get("_id") {
-            Some(Bson::String(id)) => Some(id.clone()),
-            Some(Bson::ObjectId(id)) => Some(id.to_hex()),
-            _ => None,
-        };
+    /// Adds the document of line `line`, which is stored under `id`.
+    fn add(&mut self, doc: &Document, id: Option<&str>, line: usize) -> Result<(), CommandError> {
         for index in &mut self.indexes {
             let mut keys = Vec::new();
             for values in indexed_values(doc, &index.spec) {
                 let key = index_key(&values)?;
                 let holder = match index.holders.get(&key) {
-                    Some(holder) => (id.is_none() || holder.id != id).then(|| match &holder.id {
-                        Some(id) => format!("the document '{id}' on line {}", holder.line),
-                        None => format!("the document on line {}", holder.line),
-                    }),
+                    Some(holder) => {
+                        (id.is_none() || holder.id.as_deref() != id).then(|| match &holder.id {
+                            Some(id) => format!("the document '{id}' on line {}", holder.line),
+                            None => format!("the document on line {}", holder.line),
+                        })
+                    }
                     None => self
                         .db
                         .find_by_values(&index.name, &values)?
                         .ids_and_sizes()
                         .map(|(stored, _)| stored)
                         .find(|stored| {
-                            id.as_ref() != Some(stored) && !index.values.contains_key(stored)
+                            id != Some(stored.as_str()) && !index.values.contains_key(stored)
                         })
                         .map(|stored| format!("the stored document '{stored}'")),
                 };
@@ -704,14 +722,14 @@ impl<'a> UniqueValues<'a> {
                 }
                 keys.push(key);
             }
-            if let Some(id) = &id {
+            if let Some(id) = id {
                 for key in index.values.remove(id).unwrap_or_default() {
                     index.holders.remove(&key);
                 }
-                index.values.insert(id.clone(), keys.clone());
+                index.values.insert(id.to_string(), keys.clone());
             }
             for key in keys {
-                let id = id.clone();
+                let id = id.map(str::to_string);
                 index.holders.insert(key, Holder { id, line });
             }
         }
