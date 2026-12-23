@@ -1683,7 +1683,7 @@ impl Database {
             // theirs: the definitions of an older backup go first, so that no
             // point leaves the new data beside them (a copy without indexes
             // opens; one with definitions its documents break does not).
-            match remove_file(secondary::path_of(dest)) {
+            match self.io.remove(&secondary::path_of(dest)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
             }
@@ -4708,6 +4708,9 @@ mod concurrency_tests;
 
 #[cfg(test)]
 mod fault_tests;
+
+#[cfg(all(test, unix))]
+mod power_loss_tests;
 
 #[cfg(test)]
 mod tests {

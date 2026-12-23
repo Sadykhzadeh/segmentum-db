@@ -29,6 +29,47 @@ pub(crate) struct Injection {
     pub partial: bool,
     /// The names of the operations seen, in order.
     pub log: Vec<&'static str>,
+    /// What the operations that succeeded did, in order, if a test asked for it.
+    #[cfg(unix)]
+    pub trace: Option<Vec<Traced>>,
+}
+
+/// One operation that succeeded, as the power-loss tests need to know it. Files
+/// are told apart by their inode numbers.
+#[cfg(all(test, unix))]
+#[derive(Clone, Debug)]
+pub(crate) enum Traced {
+    /// The file was opened, or made, and is `len` bytes long now.
+    Open {
+        path: std::path::PathBuf,
+        inode: u64,
+        len: u64,
+    },
+    Write {
+        inode: u64,
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+    SetLen {
+        inode: u64,
+        len: u64,
+    },
+    Sync {
+        inode: u64,
+    },
+    Rename {
+        from: std::path::PathBuf,
+        to: std::path::PathBuf,
+    },
+    Remove {
+        path: std::path::PathBuf,
+    },
+    SyncDir,
+}
+
+#[cfg(all(test, unix))]
+fn inode(file: &File) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(&file.metadata().unwrap())
 }
 
 /// The clones of an `Io` share what a test asked of it, so that a test can keep
@@ -68,6 +109,18 @@ impl Io {
     #[inline(always)]
     fn point(&self, _what: &'static str) -> std::result::Result<(), bool> {
         Ok(())
+    }
+
+    /// Adds an operation that succeeded to the trace, if a test wants one.
+    #[cfg(all(test, unix))]
+    fn trace(&self, operation: impl FnOnce() -> Traced) {
+        let mut inj = self
+            .injection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(trace) = &mut inj.trace {
+            trace.push(operation());
+        }
     }
 
     /// A point that has no operation of its own: a test can fail it to stand
@@ -123,27 +176,53 @@ impl Io {
         }
         #[cfg(not(test))]
         let _ = self.point(what);
-        write_all_at(file, buf, offset)
+        write_all_at(file, buf, offset)?;
+        #[cfg(all(test, unix))]
+        self.trace(|| Traced::Write {
+            inode: inode(file),
+            offset,
+            bytes: buf.to_vec(),
+        });
+        Ok(())
     }
 
     pub fn set_len(&self, file: &File, len: u64) -> io::Result<()> {
         self.check("set_len")?;
-        file.set_len(len)
+        file.set_len(len)?;
+        #[cfg(all(test, unix))]
+        self.trace(|| Traced::SetLen {
+            inode: inode(file),
+            len,
+        });
+        Ok(())
     }
 
     pub fn sync_data(&self, file: &File) -> io::Result<()> {
         self.check("sync_data")?;
-        file.sync_data()
+        file.sync_data()?;
+        #[cfg(all(test, unix))]
+        self.trace(|| Traced::Sync { inode: inode(file) });
+        Ok(())
     }
 
     pub fn sync_all(&self, file: &File) -> io::Result<()> {
         self.check("sync_all")?;
-        file.sync_all()
+        file.sync_all()?;
+        #[cfg(all(test, unix))]
+        self.trace(|| Traced::Sync { inode: inode(file) });
+        Ok(())
     }
 
     pub fn open(&self, options: &OpenOptions, path: &Path) -> io::Result<File> {
         self.check("open")?;
-        options.open(path)
+        let file = options.open(path)?;
+        #[cfg(all(test, unix))]
+        self.trace(|| Traced::Open {
+            path: path.to_path_buf(),
+            inode: inode(&file),
+            len: file.metadata().unwrap().len(),
+        });
+        Ok(file)
     }
 
     /// Creates the file at `path`, in place of one that is there, for bytes
@@ -177,17 +256,31 @@ impl Io {
 
     pub fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.check("rename")?;
-        std::fs::rename(from, to)
+        std::fs::rename(from, to)?;
+        #[cfg(all(test, unix))]
+        self.trace(|| Traced::Rename {
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+        });
+        Ok(())
     }
 
     pub fn remove(&self, path: &Path) -> io::Result<()> {
         self.check("remove")?;
-        std::fs::remove_file(path)
+        std::fs::remove_file(path)?;
+        #[cfg(all(test, unix))]
+        self.trace(|| Traced::Remove {
+            path: path.to_path_buf(),
+        });
+        Ok(())
     }
 
     pub fn sync_dir(&self, path: &Path) -> io::Result<()> {
         self.check("sync directory")?;
-        sync_parent_dir(path)
+        sync_parent_dir(path)?;
+        #[cfg(all(test, unix))]
+        self.trace(|| Traced::SyncDir);
+        Ok(())
     }
 
     /// A `Write` over `file` that writes from the start of the file
@@ -291,6 +384,26 @@ impl Io {
             .unwrap_or_else(PoisonError::into_inner)
             .fail
             .clear();
+    }
+
+    /// Starts to record what every operation does.
+    #[cfg(unix)]
+    pub fn start_trace(&self) {
+        self.injection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .trace = Some(Vec::new());
+    }
+
+    /// What was done since [`Io::start_trace`].
+    #[cfg(unix)]
+    pub fn traced(&self) -> Vec<Traced> {
+        self.injection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .trace
+            .clone()
+            .unwrap_or_default()
     }
 
     pub fn seen(&self) -> usize {
