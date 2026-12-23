@@ -82,6 +82,9 @@ pub(crate) fn handle_export(db: &Database, args: &str) -> Result<String, Command
                 Unwritten::TooDeep => io(std::io::Error::other(format!(
                     "the document '{id}' is nested deeper than the {MAX_DEPTH} levels of JSON that import reads"
                 ))),
+                Unwritten::Ambiguous => io(std::io::Error::other(format!(
+                    "the document '{id}' has a field with a name that extended JSON keeps for itself ('$oid', '$date', ...), so import would not give it back"
+                ))),
             })?;
             line.json.push(b'\n');
             out.write_all(&line.json).map_err(io)?;
@@ -229,11 +232,36 @@ fn sync_directory_of(_path: &Path) -> std::io::Result<()> {
 /// what `import` takes: it refuses the 128th.
 const MAX_DEPTH: usize = 127;
 
+/// The names that make an object extended JSON, whatever else is in it: `bson`
+/// reads it as a value of that type or refuses it. Any other name that starts
+/// with `$` (`$gt`, `$set`) is a name like any.
+const EXTENDED_NAMES: [&str; 16] = [
+    "$oid",
+    "$symbol",
+    "$regularExpression",
+    "$numberInt",
+    "$numberLong",
+    "$numberDouble",
+    "$numberDecimal",
+    "$binary",
+    "$uuid",
+    "$code",
+    "$timestamp",
+    "$date",
+    "$minKey",
+    "$maxKey",
+    "$dbPointer",
+    "$undefined",
+];
+
 /// Why a document is not written.
 enum Unwritten {
     /// It goes on past [`MAX_DEPTH`]. Nothing deeper is looked at: it may go
     /// far enough to run out of stack.
     TooDeep,
+    /// It has a document such as `{"$oid": "..."}`, which is also how extended
+    /// JSON writes a value that is not a document.
+    Ambiguous,
     Bson(bson::error::Error),
 }
 
@@ -277,6 +305,9 @@ impl Line {
             let (key, value) = item?;
             if i > 0 {
                 self.json.push(b',');
+            }
+            if EXTENDED_NAMES.contains(&key.as_str()) {
+                return Err(Unwritten::Ambiguous);
             }
             self.push(key.as_str());
             self.json.push(b':');
