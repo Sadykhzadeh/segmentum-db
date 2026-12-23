@@ -632,6 +632,9 @@ struct Writer {
     /// How far the file has been extended with zeros, at least `end`: see
     /// [`Database::preallocate`].
     allocated: u64,
+    /// The length of the log from which the file is extended again after an
+    /// attempt that failed.
+    extend_from: u64,
 }
 
 /// What readers look at, behind the read-state lock.
@@ -1224,6 +1227,7 @@ impl Database {
                 files: Arc::clone(&files),
                 end: len,
                 allocated: len,
+                extend_from: 0,
             }),
             state: RwLock::new(state),
             recovery,
@@ -1790,7 +1794,7 @@ impl Database {
         // A frame as large as a step is bound by its bytes, not by the
         // metadata of its fsync, and is written as it is.
         if sync && (frame.len() as u64) < preallocation_step(start) {
-            Self::preallocate(writer, start + frame.len() as u64);
+            self.preallocate(writer, start + frame.len() as u64);
         }
         // A failed frame is cut back to `start`, zeros and all: until the frame
         // is durable, nothing past `start` counts as written.
@@ -1823,20 +1827,30 @@ impl Database {
     /// `fallocate`, which leave blocks the first real write must still
     /// convert) and is synced with the frame that needed it.
     ///
-    /// It is best effort: if it fails (a full disk, say), the frame is
-    /// written as it would have been without it. Zeros past the end of the
+    /// It is best effort: if it fails (a full disk, say), the zeros that did
+    /// fit are given back, since the frame may need the space they took, and
+    /// the frame is written as it would have been without them. The next
+    /// attempt comes once the log has grown by a step, not with every commit
+    /// on a disk that stays full. Zeros past the end of the
     /// log are what a torn tail of zeros is: open cuts them off, and
     /// [`Database::close`] and dropping the database cut them first. A failed
     /// frame is cut back with the zeros after it.
-    fn preallocate(writer: &mut Writer, need: u64) {
-        if need <= writer.allocated {
+    fn preallocate(&self, writer: &mut Writer, need: u64) {
+        if need <= writer.allocated || writer.end < writer.extend_from {
             return;
         }
         // Zeros only past the frame, which writes its own bytes.
         let from = writer.allocated.max(need);
         let to = need + preallocation_step(writer.end);
         let zeros = vec![0u8; (to - from) as usize];
-        if write_all_at(&writer.files.write, &zeros, from).is_ok() {
+        let file = &writer.files.write;
+        if self.io.preallocate(file, &zeros, from).is_ok() {
+            writer.allocated = to;
+            return;
+        }
+        writer.extend_from = to;
+        if self.io.set_len(file, writer.allocated).is_err() {
+            // They are still there, for a later trim to cut.
             writer.allocated = to;
         }
     }
@@ -1847,7 +1861,7 @@ impl Database {
         let mut writer = self.lock_writer();
         if writer.allocated > writer.end
             && self.stopped.get().is_none()
-            && writer.files.write.set_len(writer.end).is_ok()
+            && self.io.set_len(&writer.files.write, writer.end).is_ok()
         {
             writer.allocated = writer.end;
         }
@@ -2787,6 +2801,7 @@ impl Database {
         writer.files = new_files;
         writer.end = new_len;
         writer.allocated = new_len;
+        writer.extend_from = 0;
         // A snapshot of the old file describes offsets that no longer exist.
         self.snapshot_covered.store(0, Ordering::Relaxed);
         // The rename has to survive a crash too. If this fails the swap has

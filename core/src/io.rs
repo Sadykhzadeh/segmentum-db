@@ -85,6 +85,11 @@ impl Io {
         self.write_named("write frame", file, buf, offset)
     }
 
+    /// Writes the zeros a writer extends its file with ahead of the log.
+    pub fn preallocate(&self, file: &File, zeros: &[u8], offset: u64) -> io::Result<()> {
+        self.write_named("preallocate", file, zeros, offset)
+    }
+
     /// Writes a whole snapshot file from its start.
     pub fn write_snapshot(&self, file: &File, buf: &[u8]) -> io::Result<()> {
         self.write_named("write snapshot", file, buf, 0)

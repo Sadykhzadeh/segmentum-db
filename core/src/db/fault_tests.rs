@@ -169,6 +169,23 @@ fn check_after_failed_write(
         .unwrap_or_else(|e| panic!("{what}: reopened database cannot write: {e}"));
 }
 
+/// The zeros ahead of the log could not be written: the commit does not need
+/// them and succeeds, and they do not stay in the file.
+fn check_after_failed_preallocation(
+    what: &str,
+    result: Result<()>,
+    after: &State,
+    db: &Database,
+    path: &Path,
+) {
+    result.unwrap_or_else(|e| panic!("{what}: the commit failed: {e}"));
+    assert!(db.stopped().is_none(), "{what}");
+    assert_eq!(&state_of(db), after, "{what}");
+    db.trim_preallocation();
+    let log_end = db.info().unwrap().file_size_bytes;
+    assert_eq!(fs::metadata(path).unwrap().len(), log_end, "{what}");
+}
+
 /// Walks every point of `op` for both sync settings.
 fn walk_commit(name: &str, op: impl Fn(&Database) -> Result<()>) {
     for sync in [true, false] {
@@ -202,6 +219,12 @@ fn walk_commit(name: &str, op: impl Fn(&Database) -> Result<()>) {
             let result = op(&db);
             db.io.stop_failing();
             let log = db.io.log();
+            if log[set[0]] == "preallocate" {
+                check_after_failed_preallocation(&what, result, &after, &db, &path);
+                drop(db);
+                runs += 1;
+                continue;
+            }
             assert!(result.is_err(), "{what}: the failure was swallowed");
             // A failed commit is never reported to the change feed.
             assert!(
@@ -276,11 +299,14 @@ fn a_failed_sync_stops_the_database_even_when_the_frame_is_cut_off() {
     let base = base(true);
     let (_dir, path, db) = base.fresh(true);
     db.io.reset();
-    db.io.fail_at(&[1], false); // write, then sync_data
+    db.io.fail_at(&[2], false); // zeros ahead, write, then sync_data
     let err = db.insert(doc! { "_id": "x" }).unwrap_err();
     assert!(err.to_string().contains("injected"), "{err}");
     assert!(db.stopped().unwrap().contains("fsync failed"));
-    assert_eq!(db.io.log(), ["write frame", "sync_data", "set_len"]);
+    assert_eq!(
+        db.io.log(),
+        ["preallocate", "write frame", "sync_data", "set_len"]
+    );
     // The frame was cut off, so a reopen sees the old state.
     drop(db);
     let db = Database::open(&path).unwrap();
@@ -293,7 +319,7 @@ fn a_failed_write_that_is_cut_back_does_not_stop_the_database() {
     let (_dir, path, db) = base.fresh(true);
     let len = fs::metadata(&path).unwrap().len();
     db.io.reset();
-    db.io.fail_at(&[0], true); // half a frame, then the error
+    db.io.fail_at(&[1], true); // half a frame, then the error
     db.insert(doc! { "_id": "x", "pad": "z".repeat(200) })
         .unwrap_err();
     assert!(db.stopped().is_none());
@@ -309,7 +335,7 @@ fn a_failed_cut_back_stops_the_database_and_reads_keep_working() {
     let base = base(true);
     let (_dir, path, db) = base.fresh(true);
     db.io.reset();
-    db.io.fail_at(&[0, 1], true); // half a frame, then the cut-back fails
+    db.io.fail_at(&[1, 2], true); // half a frame, then the cut-back fails
     db.insert(doc! { "_id": "x", "pad": "z".repeat(200) })
         .unwrap_err();
     let cause = db.stopped().expect("not stopped");
@@ -676,7 +702,7 @@ fn a_stopped_database_can_be_backed_up() {
     let base = base(true);
     let (dir, _path, db) = base.fresh(true);
     db.io.reset();
-    db.io.fail_at(&[1], false); // the fsync of the next commit
+    db.io.fail_at(&[2], false); // the fsync of the next commit
     assert!(db.insert(doc! { "_id": "lost" }).is_err());
     db.io.stop_failing();
     assert!(db.stopped().is_some());
@@ -773,7 +799,8 @@ fn every_point_of_a_delete_prefix() {
         db.io.reset();
         assert_eq!(db.delete_prefix("j/").unwrap(), 10);
         let n = db.io.seen();
-        let frames_deleted = n / if sync { 2 } else { 1 };
+        let ok_log = db.io.log();
+        let frames_deleted = ok_log.iter().filter(|n| **n == "write frame").count();
         assert_eq!(frames_deleted, 4, "10 keys in frames of 3");
         drop(db);
 
@@ -796,7 +823,8 @@ fn every_point_of_a_delete_prefix() {
             db.io.fail_at(&set, partial);
             let result = db.delete_prefix("j/");
             db.io.stop_failing();
-            assert!(result.is_err(), "{what}: the failure was swallowed");
+            let swallowed = db.io.log()[set[0]] == "preallocate";
+            assert_eq!(result.is_ok(), swallowed, "{what}: {result:?}");
             let visible = state_of(&db);
             assert!(allowed.contains(&visible), "{what}: visible state");
             assert!(visible.contains_key("keep"), "{what}");
@@ -1158,4 +1186,41 @@ fn a_unique_index_is_saved_after_the_commits_it_rests_on() {
     assert!(db.indexes().is_empty());
     drop(db);
     assert!(Database::open(&path).unwrap().indexes().is_empty());
+}
+
+/// A disk that is nearly full takes a commit and not the zeros ahead of it. The
+/// zeros that did fit are given back before the frame is written, which may
+/// need their space, and the next commits do not write them again and again.
+#[test]
+fn zeros_that_do_not_fit_are_given_back_before_the_frame_is_written() {
+    let base = base(true);
+    let (_dir, path, db) = base.fresh(true);
+    let len = fs::metadata(&path).unwrap().len();
+    db.io.reset();
+    db.io.fail_at(&[0], true); // half of the zeros, then the error
+    db.insert(doc! { "_id": "first" }).unwrap();
+    assert_eq!(
+        db.io.log(),
+        ["preallocate", "set_len", "write frame", "sync_data"]
+    );
+    let end = db.info().unwrap().file_size_bytes;
+    assert!(end > len);
+    assert_eq!(fs::metadata(&path).unwrap().len(), end);
+
+    db.io.reset();
+    db.insert(doc! { "_id": "second" }).unwrap();
+    assert_eq!(db.io.log(), ["write frame", "sync_data"]);
+    // Once the log has grown by a step the zeros are tried again.
+    let step = preallocation_step(end);
+    while db.info().unwrap().file_size_bytes < end + step {
+        assert!(!db.io.log().contains(&"preallocate"));
+        db.put(doc! { "_id": "grow", "pad": "x".repeat(5000) })
+            .unwrap();
+    }
+    db.put(doc! { "_id": "grow", "pad": "x" }).unwrap();
+    assert!(db.io.log().contains(&"preallocate"));
+
+    // Nothing is left for the next open to recover.
+    drop(db);
+    assert!(Database::open(&path).unwrap().recovery().is_none());
 }
