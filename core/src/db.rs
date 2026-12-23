@@ -564,13 +564,21 @@ fn side_file_error(path: &Path, owner: &Path) -> DbError {
 /// another process that has just opened it). Fails with `WouldBlock` if the lock
 /// is held, in this process or in another. The data file has a lock of its own,
 /// see [`lock_data_file`].
+///
+/// Nothing is written to the lock file, so one that may only be read is locked
+/// as well: it may belong to another user who opened the database first.
 fn acquire_lock(db_path: &Path) -> std::io::Result<Arc<File>> {
+    let path = lock_path(db_path);
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(lock_path(db_path))?;
+        .open(&path)
+        .or_else(|e| match e.kind() {
+            std::io::ErrorKind::PermissionDenied => File::open(&path).map_err(|_| e),
+            _ => Err(e),
+        })?;
     lock.try_lock().map_err(|e| match e {
         TryLockError::WouldBlock => std::io::Error::new(
             std::io::ErrorKind::WouldBlock,

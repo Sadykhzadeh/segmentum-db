@@ -412,3 +412,29 @@ fn an_empty_path_is_refused_and_no_lock_file_is_left() {
     }
     assert!(!Path::new(".lock").exists());
 }
+
+/// The lock file belongs to whoever opened the database first. Another user who
+/// may write the database may often only read that file, and that is enough.
+#[test]
+fn a_lock_file_that_can_only_be_read_is_locked() {
+    let _serial = serial();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    drop(Database::open(&path).unwrap());
+    let set_read_only = |read_only: bool| {
+        let mut permissions = fs::metadata(lock_of(&path)).unwrap().permissions();
+        permissions.set_readonly(read_only);
+        fs::set_permissions(lock_of(&path), permissions).unwrap();
+    };
+    set_read_only(true);
+
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a" }).unwrap();
+    assert_would_block(Database::open(&path));
+    assert_would_block(Database::open_read_only(&path));
+    drop(db);
+    assert_eq!(Database::open_read_only(&path).unwrap().count(), 1);
+
+    // Windows does not delete a read-only file with its directory.
+    set_read_only(false);
+}
