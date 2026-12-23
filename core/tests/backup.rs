@@ -468,3 +468,39 @@ fn a_backup_to_a_link_to_a_side_file_is_refused() {
     }
     assert!(Database::open(&path).is_err());
 }
+
+/// The other way round: a database named like a file that the copy gets beside
+/// it was truncated or replaced by its own backup.
+#[test]
+fn a_backup_whose_side_files_would_replace_the_database_is_refused() {
+    for name in SIDE_FILES
+        .iter()
+        .filter(|name| !["compact", "torn"].contains(name))
+    {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(format!("db.{name}"));
+        let db = Database::open(&path).unwrap();
+        db.insert(doc! { "_id": "a" }).unwrap();
+        let before = files_of(dir.path());
+        refused_as_a_side_file(db.backup(dir.path().join("db")), name);
+        assert_eq!(files_of(dir.path()), before, "{name}");
+        drop(db);
+        assert_eq!(Database::open(&path).unwrap().count(), 1, "{name}");
+    }
+}
+
+/// The open handles still read a database whose file was deleted: a backup is
+/// the way to save it.
+#[cfg(unix)]
+#[test]
+fn a_database_whose_file_was_deleted_can_still_be_backed_up() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let mut db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a", "n": 1 }).unwrap();
+    fs::remove_file(&path).unwrap();
+    let copy = dir.path().join("saved.sdb");
+    db.backup(&copy).unwrap();
+    let mut saved = Database::open(&copy).unwrap();
+    assert_eq!(state_of(&mut saved), state_of(&mut db));
+}

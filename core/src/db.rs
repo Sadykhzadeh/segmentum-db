@@ -194,11 +194,17 @@ pub struct Recovery {
     pub sidecar: Option<PathBuf>,
 }
 
+/// The file beside a database file whose name is that of the database file with
+/// `suffix` appended.
+fn side_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut name = db_path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    db_path.with_file_name(name)
+}
+
 /// The sidecar of a database file: its name with `.torn` appended.
 fn sidecar_path(db_path: &Path) -> PathBuf {
-    let mut name = db_path.file_name().unwrap_or_default().to_os_string();
-    name.push(".torn");
-    db_path.with_file_name(name)
+    side_path(db_path, ".torn")
 }
 
 /// True if every byte of `from..to` is zero.
@@ -453,9 +459,7 @@ fn resolve_link(path: &Path) -> PathBuf {
 
 /// The lock file of a database file: its name with `.lock` appended.
 fn lock_path(db_path: &Path) -> PathBuf {
-    let mut name = db_path.file_name().unwrap_or_default().to_os_string();
-    name.push(".lock");
-    db_path.with_file_name(name)
+    side_path(db_path, ".lock")
 }
 
 /// The database that `path` is a side file of, going by its name (`a.sdb` for
@@ -1482,7 +1486,8 @@ impl Database {
     /// [`DbError::Io`]: with [`ErrorKind::WouldBlock`](std::io::ErrorKind::WouldBlock)
     /// as above, with [`ErrorKind::InvalidInput`](std::io::ErrorKind::InvalidInput)
     /// if `dest` is the name of a file that a database keeps beside it (the
-    /// `shop.sdb.lock` or `shop.sdb.secondary` of a `shop.sdb` that is there),
+    /// `shop.sdb.lock` or `shop.sdb.secondary` of a `shop.sdb` that is there)
+    /// or this database has the name of one that the copy would have beside it,
     /// or for any failure to write, sync or rename the copy or its
     /// snapshot. The database itself is never affected by a failed backup.
     ///
@@ -1513,6 +1518,24 @@ impl Database {
         if let Some(owner) = side_file_of(dest) {
             return Err(side_file_error(dest, &owner));
         }
+        // The other way round: this database is where one of the copy's own
+        // files would be written.
+        let partial = side_path(dest, ".partial");
+        let written = [
+            lock_path(dest),
+            partial.clone(),
+            snapshot::path_of(dest),
+            snapshot::temp_path_of(dest),
+            secondary::path_of(dest),
+            secondary::temp_path_of(dest),
+        ];
+        if let Ok(own) = std::fs::canonicalize(&self.path)
+            && written
+                .iter()
+                .any(|path| std::fs::canonicalize(path).is_ok_and(|path| path == own))
+        {
+            return Err(side_file_error(&self.path, dest));
+        }
         let _lock = acquire_lock(dest).map_err(|e| {
             if e.kind() == std::io::ErrorKind::WouldBlock {
                 std::io::Error::new(
@@ -1532,9 +1555,6 @@ impl Database {
                 state.secondary.specs(),
             )
         };
-        let mut partial_name = dest.file_name().unwrap_or_default().to_os_string();
-        partial_name.push(".partial");
-        let partial = dest.with_file_name(partial_name);
         let snapshot_temp = snapshot::temp_path_of(dest);
         let result = (|| -> Result<u64> {
             let file = self.io.open(
@@ -2674,11 +2694,7 @@ impl Database {
         log::info!("Starting compaction...");
         let mut writer = self.lock_writer();
         self.check_writable()?;
-        // Create temp file path next to the database file
-        let mut compact_path = self.path.clone();
-        let mut compact_name = self.path.file_name().unwrap_or_default().to_os_string();
-        compact_name.push(".compact");
-        compact_path.set_file_name(compact_name);
+        let compact_path = side_path(&self.path, ".compact");
 
         let built = {
             // The writer mutex keeps the index from changing, so a shared
