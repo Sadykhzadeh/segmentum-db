@@ -2775,10 +2775,12 @@ impl Database {
     /// builds them, to see that the documents allow them, and dropped again.
     pub fn verify_file<P: AsRef<Path>>(path: P) -> Result<VerifyReport> {
         let path = &resolve_link(path.as_ref());
-        let file = OpenOptions::new().read(true).open(path)?;
         // A shared lock on the lock file keeps a writer from opening the file
-        // while it is read. A database that was never opened has no lock file,
-        // and then there is nothing to wait for.
+        // while it is read. It comes first: a compaction puts another file in
+        // the place of one that was opened before it, and the snapshot and the
+        // index definitions beside it are then those of the new one. A database
+        // that was never opened has no lock file, and then there is nothing to
+        // wait for.
         let _guard = match OpenOptions::new().read(true).open(lock_path(path)) {
             Ok(lock) => {
                 lock.try_lock_shared().map_err(|e| match e {
@@ -2793,6 +2795,7 @@ impl Database {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
+        let file = OpenOptions::new().read(true).open(path)?;
         lock_data_file(&file, true)?;
         let len = file.metadata()?.len();
         let snapshot_path = snapshot::path_of(path);
