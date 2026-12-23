@@ -257,6 +257,37 @@ fn both_need_a_path() {
     );
 }
 
+/// Other tools write one array of documents (`mongoexport --jsonArray`), or a
+/// document over several lines. The parser's words alone do not say that it is
+/// the layout of the file that is not taken.
+#[test]
+fn an_array_and_a_document_over_several_lines_are_explained() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
+    let file = dir.path().join("in.jsonl");
+    let import = |text: &str| {
+        std::fs::write(&file, text).unwrap();
+        let e = execute_command(&db, &format!("import {}", file.display())).unwrap_err();
+        assert!(matches!(e, CommandError::Import { line: 1, .. }), "{e}");
+        e.to_string()
+    };
+    for array in [
+        "[{\"_id\": \"a\"}, {\"_id\": \"b\"}]\n",
+        "[{\"_id\": {\"$oid\": \"507f1f77bcf86cd799439011\"}}]\n",
+        "[\n  {\"_id\": \"a\"},\n  {\"_id\": \"b\"}\n]\n",
+        "[{\"_id\": \"a\"},\n{\"_id\": \"b\"}]\n",
+        "  [\n",
+    ] {
+        let e = import(array);
+        assert!(e.contains("one document on each line, not an array"), "{e}");
+    }
+    let e = import("{\n  \"_id\": \"a\"\n}\n");
+    assert!(e.ends_with("a document has to be on one line"), "{e}");
+    let e = import("{\"_id\": a}\n");
+    assert!(e.ends_with("at line 1 column 9"), "{e}");
+    assert_eq!(db.count(), 0);
+}
+
 /// A file saved on Windows with a byte order mark and CRLF line ends imports
 /// as the same file without them would.
 #[test]

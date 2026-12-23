@@ -915,6 +915,9 @@ fn extended_json<'de, A: serde::de::MapAccess<'de>>(
     Bson::try_from(fields).map_err(serde::de::Error::custom)
 }
 
+/// What to say of a file that is one array, as many tools write one.
+const NOT_AN_ARRAY: &str = "; import takes one document on each line, not an array of documents";
+
 /// One line of an import file as a document.
 fn parse_line(line: &str, number: usize) -> Result<bson::Document, CommandError> {
     let fail = |reason: String| CommandError::Import {
@@ -936,6 +939,10 @@ fn parse_line(line: &str, number: usize) -> Result<bson::Document, CommandError>
         // The parser's own limit, which it words for programmers.
         fail(if said.starts_with("recursion limit exceeded") {
             format!("{said}: it is nested deeper than {MAX_DEPTH} levels of JSON")
+        } else if line.trim_start().starts_with('[') {
+            format!("{said}{NOT_AN_ARRAY}")
+        } else if e.is_eof() {
+            format!("{said}; a document has to be on one line")
         } else {
             said
         })
@@ -947,6 +954,9 @@ fn parse_line(line: &str, number: usize) -> Result<bson::Document, CommandError>
     }
     match bson::Bson::try_from(json).map_err(|e| fail(e.to_string()))? {
         bson::Bson::Document(doc) => Ok(doc),
+        bson::Bson::Array(_) => Err(fail(format!(
+            "a JSON object was expected, found Array{NOT_AN_ARRAY}"
+        ))),
         other => Err(fail(format!(
             "a JSON object was expected, found {:?}",
             other.element_type()
