@@ -805,6 +805,9 @@ pub struct Database {
     checkpoints: Mutex<Checkpoints>,
     /// Length of the newest snapshot file, 0 if none is known.
     snapshot_len: AtomicU64,
+    /// There is a snapshot file that open did not use: see
+    /// [`Database::discard_unused_snapshot`].
+    snapshot_unused: AtomicBool,
     /// One automatic snapshot at a time.
     checkpoint_running: AtomicBool,
     /// Length of the log when the last automatic snapshot failed (0 if none
@@ -1179,7 +1182,8 @@ impl Database {
     /// is loaded from it and only the frames after it are read. In every other
     /// case the snapshot is ignored without a word and the whole log is
     /// walked: a stale, torn, foreign or damaged snapshot can cost time and
-    /// never changes what the database returns. [`Database::open_report`] says
+    /// never changes what the database returns. It is removed by the first
+    /// commit. [`Database::open_report`] says
     /// which way the index was built and why a snapshot was not used.
     ///
     /// What this changes about integrity: the part of the log a snapshot
@@ -1276,6 +1280,8 @@ impl Database {
         if !read_only {
             remove_leftovers(&io, &path);
         }
+        let snapshot_unused =
+            report.snapshot_offset.is_none() && snapshot::path_of(&path).is_file();
         // The growth rule of automatic compaction counts from what a
         // compaction would leave of the file as it is now: a file opened full
         // of dead bytes can still be compacted at once, but one opened right
@@ -1303,6 +1309,7 @@ impl Database {
             checkpoint_lock: Mutex::new(()),
             checkpoints: Mutex::new(options.checkpoints),
             snapshot_len: AtomicU64::new(snapshot_len),
+            snapshot_unused: AtomicBool::new(snapshot_unused),
             checkpoint_running: AtomicBool::new(false),
             checkpoint_failed_len: AtomicU64::new(0),
             closed: AtomicBool::new(false),
@@ -1432,6 +1439,7 @@ impl Database {
         self.save_snapshot(&files, &bytes)?;
         self.snapshot_len
             .store(bytes.len() as u64, Ordering::Relaxed);
+        self.snapshot_unused.store(false, Ordering::Relaxed);
         // Unless a compaction has replaced the file meanwhile: `covered` is then
         // a length in the old file, and the compaction has set the mark for
         // the new one. Checked and stored under the read lock, which the
@@ -1872,6 +1880,9 @@ impl Database {
     /// at its last good end and the next commit can try again (a full disk,
     /// say, may have been cleared).
     fn append(&self, writer: &mut Writer, frame: &[u8]) -> Result<u64> {
+        if self.snapshot_unused.load(Ordering::Relaxed) {
+            self.discard_unused_snapshot();
+        }
         let start = writer.end;
         let sync = self.sync_on_write.load(Ordering::Relaxed);
         // A frame as large as a step is bound by its bytes, not by the
@@ -1900,6 +1911,27 @@ impl Database {
         writer.end = start + frame.len() as u64;
         writer.allocated = allocated.max(writer.end);
         Ok(start)
+    }
+
+    /// Removes a snapshot that open did not use, before the log grows. A log
+    /// that was put back to an earlier state (the file restored from a copy,
+    /// its `.index` left where it was) carries the same id as the snapshot of
+    /// the later state, and once it has grown to the length that one covers,
+    /// only the last frame tells the two histories apart. Where that is the
+    /// same in both, open would take the index of the other history. A
+    /// snapshot written since open has replaced that file, and stays.
+    fn discard_unused_snapshot(&self) {
+        let _guard = self
+            .checkpoint_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !self.snapshot_unused.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let path = snapshot::path_of(&self.path);
+        if let Err(e) = self.io.remove(&path).and_then(|()| self.io.sync_dir(&path)) {
+            log::warn!("Could not remove the outdated {}: {e}", path.display());
+        }
     }
 
     /// Makes sure the file is written, with zeros, up to at least `need`, a
