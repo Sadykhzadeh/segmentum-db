@@ -1065,7 +1065,10 @@ impl Database {
     /// - [`DbError::Io`] with [`ErrorKind::WouldBlock`](std::io::ErrorKind::WouldBlock)
     ///   if the database is already open, in this process or another, and
     ///   with [`ErrorKind::IsADirectory`](std::io::ErrorKind::IsADirectory) if
-    ///   `path` is a directory (nothing is created then); other
+    ///   `path` is a directory, and with
+    ///   [`ErrorKind::InvalidInput`](std::io::ErrorKind::InvalidInput) for a new
+    ///   database whose name is that of a file another one keeps beside it,
+    ///   `shop.sdb.lock` say (nothing is created in either case); other
     ///   [`DbError::Io`] errors if the file or its lock file cannot be created,
     ///   opened or read.
     /// - [`DbError::NotADatabase`] for a file that is not a Segmentum database,
@@ -1091,6 +1094,13 @@ impl Database {
             .into());
         }
         let read_only = options.read_only;
+        // The lock file of a database is empty, and would become a database.
+        if !read_only
+            && std::fs::metadata(&path).map_or(true, |meta| meta.len() == 0)
+            && let Some(owner) = side_file_of(&path)
+        {
+            return Err(side_file_error(&path, &owner));
+        }
         let lock = if read_only {
             // Before the lock file, which is created if it is missing.
             std::fs::metadata(&path)?;

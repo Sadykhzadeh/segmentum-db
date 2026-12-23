@@ -317,3 +317,31 @@ fn a_circle_of_symbolic_links_is_refused() {
     symlink(&a, &b).unwrap();
     assert!(matches!(Database::open(&a), Err(DbError::Io(_))));
 }
+
+/// A lock file is empty, as a new database is: opened as one, it was written
+/// to, and its first compaction replaced it, which let a second writer in.
+#[test]
+fn a_side_file_of_a_database_is_not_made_a_database() {
+    let _serial = serial();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("shop.sdb");
+    let db = Database::open(&path).unwrap();
+    for name in ["lock", "index", "compact", "torn", "secondary.tmp"] {
+        let side = dir.path().join(format!("shop.sdb.{name}"));
+        match Database::open(&side) {
+            Err(DbError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput),
+            other => panic!("{name}: {:?}", other.map(drop)),
+        }
+        assert!(!lock_of(&side).exists(), "{name}: a lock file was made");
+    }
+    assert_eq!(fs::metadata(lock_of(&path)).unwrap().len(), 0);
+    assert_would_block(Database::open(&path));
+    drop(db);
+
+    // A name like that is as good as any where there is no such database, and
+    // a database that has one already goes on opening.
+    let odd = dir.path().join("odd.lock");
+    drop(Database::open(&odd).unwrap());
+    fs::copy(&path, dir.path().join("odd")).unwrap();
+    drop(Database::open(&odd).unwrap());
+}
