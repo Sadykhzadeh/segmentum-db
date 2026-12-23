@@ -270,6 +270,11 @@ pub enum ProblemKind {
     /// A valid frame follows the bad data (or the header is bad): damage to
     /// committed data. `open` refuses such a file.
     Corruption,
+    /// The log verified, but the file of index definitions beside it is damaged,
+    /// or defines an index that cannot be built from the documents (a unique
+    /// one that two of them break). `open` refuses the database for that, and
+    /// opens it without indexes if the file is removed. The offset is 0.
+    IndexDefinitions,
 }
 
 /// The first place where a file stopped verifying.
@@ -1233,17 +1238,7 @@ impl Database {
         let mut report = report;
         let defs = secondary::load_definitions(&path)?;
         if !defs.is_empty() {
-            let built = secondary::build(&defs, by_offset(&state)).map_err(|e| match e {
-                DbError::UniqueViolation { index, id } => DbError::InvalidIndex {
-                    name: index,
-                    reason: format!(
-                        "the documents break it (document '{id}' is one of two with the same value); \
-                         delete {} to open the database without indexes",
-                        secondary::path_of(&path).display()
-                    ),
-                },
-                other => other,
-            })?;
+            let built = build_indexes(&path, &defs, &state)?;
             report.indexes_built = built.len();
             for (name, index) in built {
                 state.secondary.insert(name, index);
@@ -2753,19 +2748,31 @@ impl Database {
     /// corruption of committed data. Checking stops at the first problem. It
     /// does not block readers or writers: commits that finish while it runs
     /// are not part of what it checks.
+    ///
+    /// If the log verifies, the file of index definitions is read too, since a
+    /// damaged one keeps the database from being opened again
+    /// ([`ProblemKind::IndexDefinitions`]).
     pub fn verify(&self) -> Result<VerifyReport> {
         let (files, len) = {
             let state = self.read_state();
             (Arc::clone(&state.files), state.len)
         };
-        verify_handle(files.reader(), len, &snapshot::path_of(&self.path))
+        let path = snapshot::path_of(&self.path);
+        let mut report = verify_handle(files.reader(), len, &path, None)?;
+        if report.problem.is_none()
+            && let Err(e) = secondary::load_definitions(&self.path)
+        {
+            report.problem = Some(definitions_problem(e)?);
+        }
+        Ok(report)
     }
 
     /// Verifies the database file at `path` the way [`Database::verify`]
     /// does, without opening it as a database: nothing is repaired or cut
     /// off, so a file that `open` refuses can still be inspected. The file is
     /// locked for reading, so this fails if another handle has it open for
-    /// writing.
+    /// writing. If there are index definitions, the indexes are built as `open`
+    /// builds them, to see that the documents allow them, and dropped again.
     pub fn verify_file<P: AsRef<Path>>(path: P) -> Result<VerifyReport> {
         let path = &resolve_link(path.as_ref());
         let file = OpenOptions::new().read(true).open(path)?;
@@ -2788,7 +2795,33 @@ impl Database {
         };
         lock_data_file(&file, true)?;
         let len = file.metadata()?.len();
-        verify_handle(&file, len, &snapshot::path_of(path))
+        let snapshot_path = snapshot::path_of(path);
+        let defs = match secondary::load_definitions(path) {
+            Ok(defs) if defs.is_empty() => {
+                return verify_handle(&file, len, &snapshot_path, None);
+            }
+            defs => defs,
+        };
+        let mut index = Index::new();
+        let mut report = verify_handle(&file, len, &snapshot_path, Some(&mut index))?;
+        if let (None, Some(id)) = (&report.problem, report.database_id) {
+            let files = Arc::new(Files {
+                readers: open_readers(path, &file)?,
+                write: file,
+                id,
+                _lock: None,
+            });
+            let tail = Tail {
+                frame_start: 0,
+                anchor: 0,
+            };
+            let state = State::new(index, files, len, tail);
+            let built = defs.and_then(|defs| build_indexes(path, &defs, &state));
+            if let Err(e) = built {
+                report.problem = Some(definitions_problem(e)?);
+            }
+        }
+        Ok(report)
     }
 
     /// Runs compaction: copies only live records into a new file and atomically replaces the old one.
@@ -4223,22 +4256,7 @@ fn recover(io: &Io, file: &File, path: &Path, options: &Options) -> Result<Recov
             frame_start: pos,
             anchor: frame.crc(),
         };
-        for op in frame.ops() {
-            match op.kind {
-                OpKind::Put => {
-                    index.insert(
-                        op.key.to_string(),
-                        IndexEntry {
-                            offset: pos + op.offset as u64,
-                            size: op.value.len() as u32,
-                        },
-                    );
-                }
-                OpKind::Delete => {
-                    index.remove(op.key);
-                }
-            }
-        }
+        apply_frame(&mut index, pos, frame);
     })?;
     report.bytes_replayed = walk.valid_end - start;
 
@@ -4289,6 +4307,26 @@ fn recover(io: &Io, file: &File, path: &Path, options: &Options) -> Result<Recov
         recovery,
         report,
     })
+}
+
+/// Applies the operations of the frame at `pos` to the index.
+fn apply_frame(index: &mut Index, pos: u64, frame: &Frame) {
+    for op in frame.ops() {
+        match op.kind {
+            OpKind::Put => {
+                index.insert(
+                    op.key.to_string(),
+                    IndexEntry {
+                        offset: pos + op.offset as u64,
+                        size: op.value.len() as u32,
+                    },
+                );
+            }
+            OpKind::Delete => {
+                index.remove(op.key);
+            }
+        }
+    }
 }
 
 /// What a read-only open reports for a tail that does not verify: nothing is
@@ -4487,11 +4525,52 @@ fn snapshot_candidate(path: &Path, id: u64) -> std::result::Result<Snapshot, Sna
     Ok(snap)
 }
 
+/// Builds the indexes that `defs`, the definitions beside the database at
+/// `path`, define over the documents of `state`.
+fn build_indexes(
+    path: &Path,
+    defs: &[(String, IndexSpec)],
+    state: &State,
+) -> Result<Vec<(String, secondary::Built)>> {
+    secondary::build(defs, by_offset(state)).map_err(|e| match e {
+        DbError::UniqueViolation { index, id } => DbError::InvalidIndex {
+            name: index,
+            reason: format!(
+                "the documents break it (document '{id}' is one of two with the same value); \
+                 delete {} to open the database without indexes",
+                secondary::path_of(path).display()
+            ),
+        },
+        other => other,
+    })
+}
+
+/// What a report says of index definitions with which `open` fails with
+/// `error`; that they could not be read is an error of the check.
+fn definitions_problem(error: DbError) -> Result<VerifyProblem> {
+    let reason = match error {
+        DbError::Io(e) => return Err(e.into()),
+        DbError::CorruptedData { reason, .. } => reason,
+        other => other.to_string(),
+    };
+    Ok(VerifyProblem {
+        offset: 0,
+        kind: ProblemKind::IndexDefinitions,
+        reason,
+    })
+}
+
 /// Walks the file behind `file`, up to `file_len`, and builds a
 /// [`VerifyReport`]. `snapshot_path` is where the snapshot of this file would
 /// be; if it holds one that open would use, the index the walk builds is
-/// compared with it at the offset it covers.
-fn verify_handle(file: &File, file_len: u64, snapshot_path: &Path) -> Result<VerifyReport> {
+/// compared with it at the offset it covers. The index of the whole log goes
+/// into `whole` if there is one.
+fn verify_handle(
+    file: &File,
+    file_len: u64,
+    snapshot_path: &Path,
+    mut whole: Option<&mut Index>,
+) -> Result<VerifyReport> {
     let mut report = VerifyReport {
         format_version: 0,
         database_id: None,
@@ -4567,6 +4646,9 @@ fn verify_handle(file: &File, file_len: u64, snapshot_path: &Path) -> Result<Ver
                 OpKind::Delete => report.deletes += 1,
             }
         }
+        if let Some(whole) = &mut whole {
+            apply_frame(whole, pos, frame);
+        }
         let Some(snap) = candidate.as_ref().filter(|_| decided.is_none()) else {
             return;
         };
@@ -4574,22 +4656,7 @@ fn verify_handle(file: &File, file_len: u64, snapshot_path: &Path) -> Result<Ver
         if pos >= snap.covered {
             return;
         }
-        for op in frame.ops() {
-            match op.kind {
-                OpKind::Put => {
-                    index.insert(
-                        op.key.to_string(),
-                        IndexEntry {
-                            offset: pos + op.offset as u64,
-                            size: op.value.len() as u32,
-                        },
-                    );
-                }
-                OpKind::Delete => {
-                    index.remove(op.key);
-                }
-            }
-        }
+        apply_frame(&mut index, pos, frame);
         last = Tail {
             frame_start: pos,
             anchor: frame.crc(),
