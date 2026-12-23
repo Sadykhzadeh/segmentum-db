@@ -4266,7 +4266,10 @@ fn recover(io: &Io, file: &File, path: &Path, options: &Options) -> Result<Recov
             if options.read_only {
                 return Err(DbError::NotADatabase);
             }
-            log::warn!("Rewriting an incomplete header ({file_len} bytes).");
+            log::warn!(
+                "{}: rewriting an incomplete header ({file_len} bytes).",
+                path.display()
+            );
             return Ok(fresh(write_header(io, file, path)?));
         }
         if file_len < HEADER_SIZE as u64 {
@@ -4329,22 +4332,24 @@ fn recover(io: &Io, file: &File, path: &Path, options: &Options) -> Result<Recov
             }
             Search::NotFound => {}
         }
-        log::warn!(
-            "{} {} bytes that do not verify at the end of the log (offset {}): {}.",
-            if options.read_only {
-                "Ignoring"
-            } else {
-                "Cutting"
-            },
-            file_len - walk.valid_end,
-            walk.valid_end,
-            reason
-        );
-        recovery = Some(if options.read_only {
+        let found = if options.read_only {
             ignored_tail(file, walk.valid_end, file_len)?
         } else {
             cut_tail(io, file, path, walk.valid_end, file_len)?
-        });
+        };
+        log::warn!(
+            "{}: {} {} bytes that do not verify at the end of the log (offset {}): {reason}.{}",
+            path.display(),
+            if options.read_only { "ignored" } else { "cut" },
+            found.bytes_cut,
+            found.offset,
+            match &found.sidecar {
+                Some(sidecar) => format!(" They are saved in {}.", sidecar.display()),
+                None if found.all_zero => " They were all zero.".to_string(),
+                None => String::new(),
+            }
+        );
+        recovery = Some(found);
         len = walk.valid_end;
     }
     log::info!("Index rebuild finished. {} entries loaded.", index.len());
