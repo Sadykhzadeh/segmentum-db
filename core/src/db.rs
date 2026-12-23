@@ -423,13 +423,32 @@ fn reader_pool_size() -> usize {
 /// The file a symbolic link points to, so that the lock file, the sidecar
 /// files and the file a compaction replaces are those of the real file and not
 /// of the link; any other path, and a link that cannot be resolved, as it is.
+/// A link to a file that does not exist yet is followed too: opening it creates
+/// that file, which another opener can then name directly.
 fn resolve_link(path: &Path) -> PathBuf {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-        }
-        _ => path.to_path_buf(),
+    /// As many links as Linux follows before it gives up on a path.
+    const MAX_LINKS: usize = 40;
+    let is_link = |path: &Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+    };
+    if !is_link(path) {
+        return path.to_path_buf();
     }
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    let mut target = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        let Ok(next) = std::fs::read_link(&target) else {
+            break;
+        };
+        // A relative target counts from the directory of its link.
+        target = target.parent().unwrap_or(Path::new("")).join(next);
+        if !is_link(&target) {
+            return target;
+        }
+    }
+    path.to_path_buf()
 }
 
 /// The lock file of a database file: its name with `.lock` appended.

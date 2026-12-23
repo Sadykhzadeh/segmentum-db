@@ -267,3 +267,53 @@ fn a_symbolic_link_to_a_database_is_the_same_database() {
     let db = Database::open(&real).unwrap();
     assert_eq!(db.find("k").unwrap().unwrap().get_i32("n").unwrap(), 19);
 }
+
+/// A link whose target does not exist yet is the database it will create: the
+/// lock is the target's from the start, through a chain of links as well.
+#[cfg(unix)]
+#[test]
+fn a_symbolic_link_to_a_database_that_does_not_exist_yet_is_the_same_database() {
+    use std::os::unix::fs::symlink;
+
+    let _serial = serial();
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("data")).unwrap();
+    let real = dir.path().join("data").join("real.sdb");
+    let link = dir.path().join("link.sdb");
+    let chain = dir.path().join("chain.sdb");
+    symlink("data/real.sdb", &link).unwrap();
+    symlink("link.sdb", &chain).unwrap();
+
+    let db = Database::open(&chain).unwrap();
+    for name in [&real, &link, &chain] {
+        assert_would_block(Database::open(name));
+    }
+    assert!(lock_of(&real).exists());
+    assert!(!lock_of(&link).exists() && !lock_of(&chain).exists());
+    db.put(doc! { "_id": "k", "n": 1 }).unwrap();
+    db.compact().unwrap();
+    drop(db);
+
+    for name in [&link, &chain] {
+        let kind = fs::symlink_metadata(name).unwrap().file_type();
+        assert!(
+            kind.is_symlink(),
+            "compaction replaced {name:?} with a file"
+        );
+    }
+    assert_eq!(Database::open(&real).unwrap().count(), 1);
+}
+
+/// Links that lead in a circle are an error, not a hang.
+#[cfg(unix)]
+#[test]
+fn a_circle_of_symbolic_links_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let _serial = serial();
+    let dir = tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.sdb"), dir.path().join("b.sdb"));
+    symlink(&b, &a).unwrap();
+    symlink(&a, &b).unwrap();
+    assert!(matches!(Database::open(&a), Err(DbError::Io(_))));
+}
