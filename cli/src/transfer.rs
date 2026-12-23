@@ -2,7 +2,9 @@
 //! document per line, and back.
 
 use segmentum::{Database, DbError, MAX_BATCH_BYTES, MAX_DOCUMENT_SIZE, MAX_ID_LENGTH, WriteBatch};
-use std::io::{BufRead, Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
 
 use crate::commands::{CommandError, documents, one_line, out_of_range_integer, path_argument};
 use crate::filter::{Query, split_clauses};
@@ -33,7 +35,10 @@ fn split_path_clauses(args: &str) -> (&str, &str) {
 /// extended JSON, which keeps every BSON type (an Int64 stays an Int64, a date
 /// a date), so that `import` gives back the same documents. An existing file
 /// is never overwritten: `<path>` could be the database itself or one of its
-/// own files, and truncating that would destroy it.
+/// own files, and truncating that would destroy it. The documents go to a file
+/// of another name first (see [`create_partial`]), so that `<path>` is never a
+/// part of an export: every line of one is whole, and it would import as if
+/// nothing were missing.
 pub(crate) fn handle_export(db: &Database, args: &str) -> Result<String, CommandError> {
     if args.is_empty() {
         return Err(CommandError::Usage("export <path>"));
@@ -50,14 +55,13 @@ pub(crate) fn handle_export(db: &Database, args: &str) -> Result<String, Command
         path: path.to_string(),
         error,
     };
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::AlreadyExists => CommandError::Exists(path.to_string()),
-            _ => io(e),
-        })?;
+    let target = Path::new(path);
+    // Looked at now so that nothing is read in vain, and once more when the
+    // file gets its name.
+    if target.symlink_metadata().is_ok() {
+        return Err(CommandError::Exists(path.to_string()));
+    }
+    let (file, partial) = create_partial(target).map_err(io)?;
     let written = (|| -> Result<usize, CommandError> {
         let mut out = std::io::BufWriter::new(file);
         let mut count = 0usize;
@@ -87,18 +91,105 @@ pub(crate) fn handle_export(db: &Database, args: &str) -> Result<String, Command
             .map_err(|e| io(e.into_error()))?
             .sync_all()
             .map_err(io)?;
+        put_in_place(&partial, target).map_err(|e| match e.kind() {
+            ErrorKind::AlreadyExists => CommandError::Exists(path.to_string()),
+            _ => io(e),
+        })?;
         Ok(count)
     })();
-    // The file was created by this call: a part of an export is not left
-    // behind to be taken for one, or to make the next try fail as existing.
     let count = written.inspect_err(|_| {
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(&partial);
     })?;
     Ok(format!(
         "Exported {} to {}",
         documents(count),
         one_line(path)
     ))
+}
+
+/// Creates the file an export is written to until it is whole: `<path>.partial`,
+/// or `<path>.1.partial` and so on if there is one. An export that was killed
+/// leaves its file behind, and another one may be writing to it right now. A
+/// name with no room for the ending is left out: `export.partial`.
+fn create_partial(target: &Path) -> std::io::Result<(File, PathBuf)> {
+    let mut stem = target.file_name().unwrap_or_default();
+    let mut tries = 0;
+    loop {
+        let mut name = stem.to_os_string();
+        if tries > 0 {
+            name.push(format!(".{tries}"));
+        }
+        name.push(".partial");
+        let partial = target.with_file_name(name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)
+        {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => tries += 1,
+            Err(e) if e.kind() == ErrorKind::InvalidFilename && stem != "export" => {
+                stem = "export".as_ref();
+            }
+            opened => return Ok((opened?, partial)),
+        }
+    }
+}
+
+/// Gives the file `partial`, written and synced, the name `target`, and never
+/// takes that name from a file that has got it meanwhile, which a rename
+/// alone would do. On success the name survives a power failure too.
+fn put_in_place(partial: &Path, target: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(partial, target) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(partial);
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(e),
+        // A file system without hard links, FAT for one.
+        Err(_) => claim_and_rename(partial, target)?,
+    }
+    sync_directory_of(target).inspect_err(|_| {
+        let _ = std::fs::remove_file(target);
+    })
+}
+
+/// [`put_in_place`] without a hard link: an empty file takes the name, if no
+/// other has it, and is then replaced.
+fn claim_and_rename(partial: &Path, target: &Path) -> std::io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)?;
+    std::fs::rename(partial, target).inspect_err(|_| {
+        let _ = std::fs::remove_file(target);
+    })
+}
+
+/// Makes the name of a new file durable. Its bytes are synced already, so a
+/// directory that cannot be synced, because it may be written but not read or
+/// because its file system has no such call, is as good as it gets there.
+#[cfg(unix)]
+fn sync_directory_of(path: &Path) -> std::io::Result<()> {
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    match File::open(dir).and_then(|dir| dir.sync_all()) {
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::InvalidInput | ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        synced => synced,
+    }
+}
+
+/// Windows cannot open a directory as a file; NTFS journals the name itself.
+#[cfg(not(unix))]
+fn sync_directory_of(_path: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// The canonical extended JSON of a stored document, written without
@@ -193,7 +284,7 @@ pub(crate) fn handle_import(db: &Database, args: &str) -> Result<String, Command
     // read as it goes; a UTF-16 one (Windows PowerShell 5.1's `>` and
     // `Out-File`) is decoded whole first.
     let read = || -> Result<Lines, CommandError> {
-        let file = std::fs::File::open(path).map_err(io)?;
+        let file = File::open(path).map_err(io)?;
         // The file is read twice, to check it and to store it: a pipe or a
         // device would be empty the second time and the import would report
         // a success. (A directory fails on its first read, saying what it is.)
@@ -239,7 +330,7 @@ fn import_lines(
     // Bytes that are not UTF-8 are the fault of their line, as bad JSON is.
     let text_of = |i: usize, line: std::io::Result<String>| {
         line.map_err(|e| match e.kind() {
-            std::io::ErrorKind::InvalidData => CommandError::Import {
+            ErrorKind::InvalidData => CommandError::Import {
                 line: i + 1,
                 reason: e.to_string(),
             },
@@ -516,6 +607,24 @@ mod tests {
                 "{err}"
             );
             assert_eq!(db.count(), 0);
+        }
+    }
+
+    #[test]
+    fn a_file_gets_its_name_with_and_without_hard_links() {
+        for place in [put_in_place, claim_and_rename] {
+            let dir = tempfile::tempdir().unwrap();
+            let partial = dir.path().join("out.partial");
+            let target = dir.path().join("out");
+            std::fs::write(&partial, "new").unwrap();
+            place(&partial, &target).unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), b"new");
+            assert!(!partial.exists());
+
+            std::fs::write(&partial, "newer").unwrap();
+            let e = place(&partial, &target).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(&target).unwrap(), b"new");
         }
     }
 }
