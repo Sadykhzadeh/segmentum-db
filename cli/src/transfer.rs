@@ -71,23 +71,20 @@ pub(crate) fn handle_export(db: &Database, args: &str) -> Result<String, Command
     let written = (|| -> Result<usize, CommandError> {
         let mut out = std::io::BufWriter::new(file);
         let mut count = 0usize;
-        let mut line = Vec::new();
+        let mut line = Line::default();
         for item in db.scan_prefix("").raw() {
-            let (_, doc) = item?;
+            let (id, doc) = item?;
             if !query.matches(&doc) {
                 continue;
             }
-            line.clear();
-            if canonical_document(&doc, &mut line).is_none() {
-                // Whatever the direct writer does not take is written, or
-                // refused, as the document tree does.
-                line.clear();
-                let doc = bson::Document::try_from(&doc).map_err(DbError::from)?;
-                let json = bson::Bson::Document(doc).into_canonical_extjson();
-                serde_json::to_writer(&mut line, &json).map_err(|e| io(e.into()))?;
-            }
-            line.push(b'\n');
-            out.write_all(&line).map_err(io)?;
+            line.write(&doc).map_err(|e| match e {
+                Unwritten::Bson(e) => DbError::from(e).into(),
+                Unwritten::TooDeep => io(std::io::Error::other(format!(
+                    "the document '{id}' is nested deeper than the {MAX_DEPTH} levels of JSON that import reads"
+                ))),
+            })?;
+            line.json.push(b'\n');
+            out.write_all(&line.json).map_err(io)?;
             count += 1;
             if query.limit == Some(count) {
                 break;
@@ -228,71 +225,165 @@ fn sync_directory_of(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The canonical extended JSON of a stored document, written without
-/// decoding it into a tree, byte for byte as `Bson::into_canonical_extjson`
-/// and `serde_json` write it. `None` if the bytes cannot be read; a value of a
-/// kind that is not written here (binary, regular expressions, ...) is
-/// converted one at a time.
-fn canonical_document(doc: &bson::raw::RawDocument, out: &mut Vec<u8>) -> Option<()> {
-    out.push(b'{');
-    for (i, item) in doc.iter().enumerate() {
-        let (key, value) = item.ok()?;
-        if i > 0 {
-            out.push(b',');
-        }
-        serde_json::to_writer(&mut *out, key.as_str()).ok()?;
-        out.push(b':');
-        canonical_value(value, out)?;
-    }
-    out.push(b'}');
-    Some(())
+/// The objects and arrays inside each other that `serde_json` reads, and so
+/// what `import` takes: it refuses the 128th.
+const MAX_DEPTH: usize = 127;
+
+/// Why a document is not written.
+enum Unwritten {
+    /// It goes on past [`MAX_DEPTH`]. Nothing deeper is looked at: it may go
+    /// far enough to run out of stack.
+    TooDeep,
+    Bson(bson::error::Error),
 }
 
-fn canonical_value(value: bson::raw::RawBsonRef<'_>, out: &mut Vec<u8>) -> Option<()> {
-    use bson::raw::RawBsonRef;
-    match value {
-        RawBsonRef::Document(doc) => canonical_document(doc, out),
-        RawBsonRef::Array(items) => {
-            out.push(b'[');
-            for (i, item) in items.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(b',');
-                }
-                canonical_value(item.ok()?, out)?;
+impl From<bson::error::Error> for Unwritten {
+    fn from(e: bson::error::Error) -> Self {
+        Unwritten::Bson(e)
+    }
+}
+
+/// A document as canonical extended JSON, written from its stored bytes
+/// without decoding them into a tree, byte for byte as
+/// `Bson::into_canonical_extjson` and `serde_json` write it.
+#[derive(Default)]
+struct Line {
+    json: Vec<u8>,
+    /// The most objects and arrays inside each other, maybe a few more than
+    /// [`MAX_DEPTH`].
+    deepest: usize,
+}
+
+impl Line {
+    /// Makes this the line of `doc`.
+    fn write(&mut self, doc: &bson::raw::RawDocument) -> Result<(), Unwritten> {
+        self.json.clear();
+        self.deepest = 0;
+        self.document(doc, 1)?;
+        if self.deepest > MAX_DEPTH {
+            return Err(Unwritten::TooDeep);
+        }
+        Ok(())
+    }
+
+    /// Appends a document whose own object is at level `depth`, from 1.
+    fn document(&mut self, doc: &bson::raw::RawDocument, depth: usize) -> Result<(), Unwritten> {
+        if depth > MAX_DEPTH {
+            return Err(Unwritten::TooDeep);
+        }
+        self.deepest = self.deepest.max(depth);
+        self.json.push(b'{');
+        for (i, item) in doc.iter().enumerate() {
+            let (key, value) = item?;
+            if i > 0 {
+                self.json.push(b',');
             }
-            out.push(b']');
-            Some(())
+            self.push(key.as_str());
+            self.json.push(b':');
+            self.value(value, depth)?;
         }
-        RawBsonRef::String(s) => serde_json::to_writer(&mut *out, s).ok(),
-        RawBsonRef::Int32(n) => write!(out, "{{\"$numberInt\":\"{n}\"}}").ok(),
-        RawBsonRef::Int64(n) => write!(out, "{{\"$numberLong\":\"{n}\"}}").ok(),
-        RawBsonRef::Double(f) if f.is_normal() => {
-            let fraction = if f.fract() == 0.0 { ".0" } else { "" };
-            write!(out, "{{\"$numberDouble\":\"{f}{fraction}\"}}").ok()
-        }
-        RawBsonRef::Double(f) if f == 0.0 => {
-            let zero = if f.is_sign_negative() { "-0.0" } else { "0.0" };
-            write!(out, "{{\"$numberDouble\":\"{zero}\"}}").ok()
-        }
-        RawBsonRef::Boolean(b) => {
-            out.extend_from_slice(if b { &b"true"[..] } else { &b"false"[..] });
-            Some(())
-        }
-        RawBsonRef::Null => {
-            out.extend_from_slice(b"null");
-            Some(())
-        }
-        RawBsonRef::DateTime(d) => write!(
-            out,
-            "{{\"$date\":{{\"$numberLong\":\"{}\"}}}}",
-            d.timestamp_millis()
-        )
-        .ok(),
-        RawBsonRef::ObjectId(id) => write!(out, "{{\"$oid\":\"{}\"}}", id.to_hex()).ok(),
-        other => {
-            let json = bson::Bson::try_from(other).ok()?.into_canonical_extjson();
-            serde_json::to_writer(&mut *out, &json).ok()
-        }
+        self.json.push(b'}');
+        Ok(())
+    }
+
+    /// Appends a value inside `depth` objects and arrays. A value of a kind
+    /// that is not written here (binary, regular expressions, ...) is
+    /// converted one at a time.
+    fn value(&mut self, value: bson::raw::RawBsonRef<'_>, depth: usize) -> Result<(), Unwritten> {
+        use bson::raw::RawBsonRef;
+        // Extended JSON writes most scalars as an object.
+        let levels = match value {
+            RawBsonRef::Document(doc) => return self.document(doc, depth + 1),
+            RawBsonRef::Array(items) => {
+                if depth == MAX_DEPTH {
+                    return Err(Unwritten::TooDeep);
+                }
+                self.json.push(b'[');
+                for (i, item) in items.into_iter().enumerate() {
+                    if i > 0 {
+                        self.json.push(b',');
+                    }
+                    self.value(item?, depth + 1)?;
+                }
+                self.json.push(b']');
+                1
+            }
+            RawBsonRef::JavaScriptCodeWithScope(code) => {
+                self.text(format_args!("{{\"$code\":"));
+                self.push(code.code);
+                self.text(format_args!(",\"$scope\":"));
+                self.document(code.scope, depth + 2)?;
+                self.json.push(b'}');
+                1
+            }
+            RawBsonRef::String(s) => {
+                self.push(s);
+                0
+            }
+            RawBsonRef::Int32(n) => {
+                self.text(format_args!("{{\"$numberInt\":\"{n}\"}}"));
+                1
+            }
+            RawBsonRef::Int64(n) => {
+                self.text(format_args!("{{\"$numberLong\":\"{n}\"}}"));
+                1
+            }
+            RawBsonRef::Double(f) if f.is_normal() => {
+                let fraction = if f.fract() == 0.0 { ".0" } else { "" };
+                self.text(format_args!("{{\"$numberDouble\":\"{f}{fraction}\"}}"));
+                1
+            }
+            RawBsonRef::Double(f) if f == 0.0 => {
+                let zero = if f.is_sign_negative() { "-0.0" } else { "0.0" };
+                self.text(format_args!("{{\"$numberDouble\":\"{zero}\"}}"));
+                1
+            }
+            RawBsonRef::Boolean(b) => {
+                self.text(format_args!("{b}"));
+                0
+            }
+            RawBsonRef::Null => {
+                self.text(format_args!("null"));
+                0
+            }
+            RawBsonRef::DateTime(d) => {
+                let millis = d.timestamp_millis();
+                self.text(format_args!(
+                    "{{\"$date\":{{\"$numberLong\":\"{millis}\"}}}}"
+                ));
+                2
+            }
+            RawBsonRef::ObjectId(id) => {
+                self.text(format_args!("{{\"$oid\":\"{}\"}}", id.to_hex()));
+                1
+            }
+            other => {
+                let value = bson::Bson::try_from(other)?.into_canonical_extjson();
+                self.push(&value);
+                levels_of(&value)
+            }
+        };
+        self.deepest = self.deepest.max(depth + levels);
+        Ok(())
+    }
+
+    /// Appends a string or a value as JSON; writing to memory does not fail.
+    fn push<T: serde::Serialize + ?Sized>(&mut self, value: &T) {
+        serde_json::to_writer(&mut self.json, value).expect("a JSON value is written to memory");
+    }
+
+    fn text(&mut self, text: std::fmt::Arguments<'_>) {
+        self.json
+            .write_fmt(text)
+            .expect("text is written to memory");
+    }
+}
+
+/// The objects inside each other in the JSON of one scalar.
+fn levels_of(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Object(fields) => 1 + fields.values().map(levels_of).max().unwrap_or(0),
+        _ => 0,
     }
 }
 
@@ -634,7 +725,15 @@ fn parse_line(line: &str, number: usize) -> Result<bson::Document, CommandError>
     }
     // A line that is refused, or in the rare layout that is not read directly:
     // the tree of the line decides, and has the words.
-    let json = serde_json::from_str::<serde_json::Value>(line).map_err(|e| fail(e.to_string()))?;
+    let json = serde_json::from_str::<serde_json::Value>(line).map_err(|e| {
+        let said = e.to_string();
+        // The parser's own limit, which it words for programmers.
+        fail(if said.starts_with("recursion limit exceeded") {
+            format!("{said}: it is nested deeper than {MAX_DEPTH} levels of JSON")
+        } else {
+            said
+        })
+    })?;
     if let Some(n) = integer {
         return Err(fail(format!(
             "the integer {n} does not fit in a 64-bit signed integer"
