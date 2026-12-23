@@ -52,6 +52,8 @@ pub struct Snapshot {
     pub covered: u64,
     pub tail: Tail,
     pub index: Index,
+    /// Length of the file it was decoded from.
+    pub file_len: u64,
 }
 
 /// The snapshot file of a database file: its name with `.index` appended.
@@ -183,6 +185,7 @@ pub fn decode(bytes: &[u8]) -> Result<Snapshot, &'static str> {
         covered,
         tail,
         index: concat(runs).into_iter().collect(),
+        file_len: bytes.len() as u64,
     })
 }
 

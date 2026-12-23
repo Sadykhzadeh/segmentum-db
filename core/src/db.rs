@@ -801,9 +801,10 @@ pub struct Database {
     /// Serialises the writing of snapshots. Taken after the writer mutex when
     /// both are needed, and never while holding the read-state lock.
     checkpoint_lock: Mutex<()>,
-    /// Log growth since the last snapshot that triggers the next one;
-    /// `u64::MAX` for never.
-    checkpoint_every: AtomicU64,
+    /// When a snapshot is written without being asked for.
+    checkpoints: Mutex<Checkpoints>,
+    /// Length of the newest snapshot file, 0 if none is known.
+    snapshot_len: AtomicU64,
     /// One automatic snapshot at a time.
     checkpoint_running: AtomicBool,
     /// Length of the log when the last automatic snapshot failed (0 if none
@@ -875,8 +876,31 @@ impl Default for CompactionPolicy {
     }
 }
 
+/// When automatic snapshots are written: see
+/// [`Options::checkpoint_every_bytes`].
+#[derive(Debug, Clone, Copy)]
+enum Checkpoints {
+    Never,
+    /// Once the log has grown by this many bytes since the last one.
+    Every(u64),
+    /// Once it has grown by [`DEFAULT_CHECKPOINT_EVERY_BYTES`] and by as many
+    /// bytes as the last one has. Without the second condition a database of
+    /// many keys would write far more bytes in snapshots, each of which holds
+    /// every key, than in commits; with it, about two for each byte of log at
+    /// the worst, and replaying the log that no snapshot covers takes about as
+    /// long as loading one.
+    BySize,
+}
+
+impl Checkpoints {
+    fn from_bytes(bytes: Option<u64>) -> Self {
+        bytes.map_or(Checkpoints::Never, Checkpoints::Every)
+    }
+}
+
 /// How much the log has to have grown since the last snapshot before an
-/// automatic one is written, unless [`Options::checkpoint_every_bytes`] says
+/// automatic one is written, unless the last one is larger than this, which
+/// then is how much, or [`Options::checkpoint_every_bytes`] says
 /// otherwise. Chosen from measurement: replaying log costs about 9 ms per MB
 /// (1.1 s for 129 MB of random-looking keys) and writing a snapshot of a
 /// million keys costs 134 ms, so at 16 MiB of growth the replay a crash or a
@@ -917,7 +941,7 @@ fn preallocation_step(end: u64) -> u64 {
 #[non_exhaustive]
 pub struct Options {
     full_walk: bool,
-    checkpoint_every: Option<u64>,
+    checkpoints: Checkpoints,
     auto_compaction: Option<CompactionPolicy>,
     read_only: bool,
 }
@@ -926,7 +950,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             full_walk: false,
-            checkpoint_every: Some(DEFAULT_CHECKPOINT_EVERY_BYTES),
+            checkpoints: Checkpoints::BySize,
             auto_compaction: Some(CompactionPolicy::default()),
             read_only: false,
         }
@@ -935,7 +959,8 @@ impl Default for Options {
 
 impl Options {
     /// The default options: use a matching snapshot, write one after every
-    /// [`DEFAULT_CHECKPOINT_EVERY_BYTES`] of log, and compact automatically
+    /// [`DEFAULT_CHECKPOINT_EVERY_BYTES`] of log (more for an index whose
+    /// snapshot is larger than that), and compact automatically
     /// by the default [`CompactionPolicy`].
     pub fn new() -> Self {
         Self::default()
@@ -955,12 +980,15 @@ impl Options {
     /// bytes since the last one; `None` turns that off (snapshots are then
     /// written only by [`Database::checkpoint`], [`Database::close`], dropping
     /// the database and compaction). The default is
-    /// [`DEFAULT_CHECKPOINT_EVERY_BYTES`]. When an automatic snapshot fails
+    /// [`DEFAULT_CHECKPOINT_EVERY_BYTES`] or the size of the last snapshot,
+    /// whichever is more, so that a database of many keys does not write
+    /// more in snapshots than in commits; a number given here is taken as it
+    /// is. When an automatic snapshot fails
     /// (it is logged at `warn`), the next is tried once the log has grown by
     /// this much again, not after every commit.
     #[must_use = "the options are returned, not changed in place"]
     pub fn checkpoint_every_bytes(mut self, bytes: Option<u64>) -> Self {
-        self.checkpoint_every = bytes;
+        self.checkpoints = Checkpoints::from_bytes(bytes);
         self
     }
 
@@ -1227,6 +1255,7 @@ impl Database {
             tail,
             recovery,
             report,
+            snapshot_len,
         } = recover(&io, &write, &path, &options)?;
         let files = Arc::new(Files {
             readers: open_readers(&path, &write)?,
@@ -1272,7 +1301,8 @@ impl Database {
             snapshot_covered: AtomicU64::new(report.snapshot_offset.unwrap_or(0)),
             open_report: report,
             checkpoint_lock: Mutex::new(()),
-            checkpoint_every: AtomicU64::new(options.checkpoint_every.unwrap_or(u64::MAX)),
+            checkpoints: Mutex::new(options.checkpoints),
+            snapshot_len: AtomicU64::new(snapshot_len),
             checkpoint_running: AtomicBool::new(false),
             checkpoint_failed_len: AtomicU64::new(0),
             closed: AtomicBool::new(false),
@@ -1294,8 +1324,10 @@ impl Database {
     /// automatically; `None` turns that off. Takes effect for the commits that
     /// finish after it.
     pub fn set_checkpoint_every_bytes(&self, bytes: Option<u64>) {
-        self.checkpoint_every
-            .store(bytes.unwrap_or(u64::MAX), Ordering::Relaxed);
+        *self
+            .checkpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Checkpoints::from_bytes(bytes);
     }
 
     /// Writes a snapshot of the index (`<file name>.index`) so that the next
@@ -1398,6 +1430,8 @@ impl Database {
         // crash it would then cover frames that are gone.
         self.sync_log(&files)?;
         self.save_snapshot(&files, &bytes)?;
+        self.snapshot_len
+            .store(bytes.len() as u64, Ordering::Relaxed);
         // Unless a compaction has replaced the file meanwhile: `covered` is then
         // a length in the old file, and the compaction has set the mark for
         // the new one. Checked and stored under the read lock, which the
@@ -1486,10 +1520,17 @@ impl Database {
 
     /// Writes a snapshot if the log has grown enough since the last one.
     fn maybe_checkpoint(&self) {
-        let every = self.checkpoint_every.load(Ordering::Relaxed);
-        if every == u64::MAX {
-            return;
-        }
+        let checkpoints = *self
+            .checkpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let every = match checkpoints {
+            Checkpoints::Never => return,
+            Checkpoints::Every(bytes) => bytes,
+            Checkpoints::BySize => {
+                DEFAULT_CHECKPOINT_EVERY_BYTES.max(self.snapshot_len.load(Ordering::Relaxed))
+            }
+        };
         let len = self.read_state().len;
         if len.saturating_sub(self.snapshot_covered.load(Ordering::Relaxed)) < every
             || len.saturating_sub(self.checkpoint_failed_len.load(Ordering::Relaxed)) < every
@@ -4109,6 +4150,8 @@ struct Recovered {
     tail: Tail,
     recovery: Option<Recovery>,
     report: OpenReport,
+    /// Length of the snapshot file that was used, 0 if none was.
+    snapshot_len: u64,
 }
 
 /// The tail of a log that has a header and no frame.
@@ -4200,6 +4243,7 @@ fn recover(io: &Io, file: &File, path: &Path, options: &Options) -> Result<Recov
         tail: header_tail(&header),
         recovery: None,
         report: OpenReport::default(),
+        snapshot_len: 0,
     };
     let file_len = file.metadata()?.len();
     if options.read_only && file_len < HEADER_SIZE as u64 {
@@ -4236,12 +4280,14 @@ fn recover(io: &Io, file: &File, path: &Path, options: &Options) -> Result<Recov
     let mut index = Index::new();
     let mut start = HEADER_SIZE as u64;
     let mut tail = header_tail(&header);
+    let mut snapshot_len = 0;
     if !options.full_walk {
         match load_snapshot(file, path, &header, id, file_len) {
             Ok(Some(snap)) => {
                 report.snapshot_offset = Some(snap.covered);
                 report.snapshot_entries = snap.index.len();
                 start = snap.covered;
+                snapshot_len = snap.file_len;
                 tail = snap.tail;
                 index = snap.index;
             }
@@ -4309,6 +4355,7 @@ fn recover(io: &Io, file: &File, path: &Path, options: &Options) -> Result<Recov
         tail,
         recovery,
         report,
+        snapshot_len,
     })
 }
 
