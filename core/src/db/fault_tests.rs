@@ -986,7 +986,9 @@ fn a_checkpoint_overtaken_by_a_compaction_leaves_the_new_file_unmarked() {
 /// Creating and dropping a secondary index replace the file of definitions:
 /// whichever file operation fails, the index is not created or dropped in
 /// memory, the file on disk is the old one or the new one, no temporary file
-/// stays, the database keeps writing, and trying again works.
+/// stays, and trying again works. The database keeps writing, unless it is the
+/// last operation that fails, the directory sync: the new file is in place then,
+/// and a write that the indexes in memory allow could break it.
 #[test]
 fn every_point_of_saving_index_definitions() {
     let base = base(true);
@@ -1004,7 +1006,7 @@ fn every_point_of_saving_index_definitions() {
     for creating in [true, false] {
         let operate = |db: &Database| {
             if creating {
-                db.create_index("new", IndexSpec::field("v"))
+                db.create_index("new", IndexSpec::field("w").unique())
             } else {
                 db.drop_index("old").map(|_| ())
             }
@@ -1033,7 +1035,6 @@ fn every_point_of_saving_index_definitions() {
             let result = operate(&db);
             db.io.stop_failing();
             assert!(result.is_err(), "{what}: the failure was swallowed");
-            assert!(db.stopped().is_none(), "{what}");
             assert_eq!(names(&db), before, "{what}: the index changed in memory");
             let disk = on_disk(dir.path());
             assert!(disk == before || disk == after, "{what}: {disk:?}");
@@ -1041,7 +1042,27 @@ fn every_point_of_saving_index_definitions() {
                 !dir.path().join("db.sdb.secondary.tmp").exists(),
                 "{what}: a temporary file stayed"
             );
-            db.insert(doc! { "_id": "still-writes", "v": 99 }).unwrap();
+            let failed = names_at(&db.io.log(), &set);
+            let stops = ["sync_data", "sync directory"];
+            assert_eq!(
+                db.stopped().is_some(),
+                failed.iter().any(|name| stops.contains(name)),
+                "{what}"
+            );
+            // Two documents that a new unique index would refuse.
+            for id in ["still-writes-1", "still-writes-2"] {
+                let result = db.insert(doc! { "_id": id, "v": id, "w": 1 });
+                assert_eq!(result.is_ok(), db.stopped().is_none(), "{what}");
+            }
+            assert!(
+                [&before, &after].contains(&&on_disk(dir.path())),
+                "{what}: the database no longer opens as it was or as it was to be"
+            );
+            if db.stopped().is_some() {
+                runs += 1;
+                continue;
+            }
+            assert!(db.delete("still-writes-2").unwrap());
             operate(&db).unwrap();
             assert_eq!(names(&db), after, "{what}");
             assert_eq!(on_disk(dir.path()), after, "{what}");

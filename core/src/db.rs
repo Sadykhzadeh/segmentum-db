@@ -1665,11 +1665,11 @@ impl Database {
     /// could not be cut off again, a failed fsync (after which the operating
     /// system may have dropped the data it could not write, so neither the
     /// frame nor any later fsync can be trusted), or a failed directory sync
-    /// after compaction. From then on every write, [`Database::sync`] and
-    /// [`Database::compact`] return
+    /// after compaction or after the index definitions were saved. From then on
+    /// every write, [`Database::sync`] and [`Database::compact`] return
     /// [`DbError::WriteStopped`], while reads keep working on what was
-    /// committed. Reopen the database to continue: recovery checks the file
-    /// and cuts off whatever does not verify.
+    /// committed. Reopen the database to continue: recovery checks the file and
+    /// cuts off whatever does not verify.
     pub fn stopped(&self) -> Option<&str> {
         self.stopped.get().map(String::as_str)
     }
@@ -3020,7 +3020,9 @@ impl Database {
     /// - [`DbError::WriteStopped`] on a database that stopped writing, and
     ///   [`DbError::Io`] or [`DbError::CorruptedData`] if a document cannot be
     ///   read. For a unique index the log is synced first, and a failure of
-    ///   that fsync stops the database's writes, as after a failed commit.
+    ///   that fsync stops the database's writes, as after a failed commit; so
+    ///   does a failure to sync the directory once the definition is saved, and
+    ///   the index may or may not be there when the database is opened again.
     pub fn create_index(&self, name: &str, spec: IndexSpec) -> Result<()> {
         let invalid = |reason: String| DbError::InvalidIndex {
             name: name.to_string(),
@@ -3064,7 +3066,9 @@ impl Database {
     }
 
     /// Drops the secondary index `name`; false if there is none. The documents
-    /// are not touched.
+    /// are not touched. An error leaves the index as it was, and like
+    /// [`Database::create_index`] stops the database's writes if it is unknown
+    /// what is on disk.
     pub fn drop_index(&self, name: &str) -> Result<bool> {
         let _writer = self.lock_writer();
         self.check_writable()?;
@@ -3080,8 +3084,27 @@ impl Database {
 
     /// Replaces the file of index definitions with `defs`, so that a crash
     /// leaves the old file or the new one. The caller holds the writer mutex.
+    ///
+    /// Once the new file has its name, only a failed sync of the directory can
+    /// go wrong, and which of the two files a reopen finds is unknown then. The
+    /// indexes in memory stay as they were, so a write could break a unique
+    /// index that is defined on disk, after which the database would not open:
+    /// it stops writing instead, as after a compaction.
     fn save_definitions(&self, defs: &[(String, IndexSpec)]) -> Result<()> {
-        write_definitions(&self.io, &self.path, defs)
+        write_definitions_temp(&self.io, &self.path, defs)?;
+        let temp = secondary::temp_path_of(&self.path);
+        let target = secondary::path_of(&self.path);
+        if let Err(e) = self.io.rename(&temp, &target) {
+            let _ = remove_file(&temp);
+            return Err(e.into());
+        }
+        if let Err(e) = self.io.sync_dir(&target) {
+            self.stop(format!(
+                "the directory could not be synced after the index definitions were saved: {e}"
+            ));
+            return Err(e.into());
+        }
+        Ok(())
     }
 
     /// The secondary indexes, by name.
@@ -3383,23 +3406,6 @@ fn write_definitions_temp(io: &Io, db_path: &Path, defs: &[(String, IndexSpec)])
         )?;
         io.write_definitions(&file, &bytes)?;
         io.sync_all(&file)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = remove_file(&temp);
-    }
-    result
-}
-
-/// Replaces the file of definitions of the database at `db_path`: written to a
-/// temporary file, flushed, then renamed over the old file.
-fn write_definitions(io: &Io, db_path: &Path, defs: &[(String, IndexSpec)]) -> Result<()> {
-    let temp = secondary::temp_path_of(db_path);
-    let target = secondary::path_of(db_path);
-    write_definitions_temp(io, db_path, defs)?;
-    let result = (|| -> Result<()> {
-        io.rename(&temp, &target)?;
-        io.sync_dir(&target)?;
         Ok(())
     })();
     if result.is_err() {
