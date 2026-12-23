@@ -518,6 +518,29 @@ fn side_file_of(path: &Path) -> Option<PathBuf> {
     (signature == SIGNATURE).then_some(side)
 }
 
+/// Removes the temporary files of a process that ended while it wrote them, the
+/// largest of which can be as large as the database. The caller holds the
+/// exclusive lock, so nobody is writing them, and has the database open, so
+/// they hold nothing that it does not. One that cannot be removed is in
+/// nobody's way. A file with a lock file of its own is no leftover: somebody
+/// opened a database of that name, or made a backup there.
+fn remove_leftovers(io: &Io, db_path: &Path) {
+    let leftovers = [
+        side_path(db_path, ".compact"),
+        snapshot::temp_path_of(db_path),
+        secondary::temp_path_of(db_path),
+    ];
+    for path in &leftovers {
+        if !path.is_file() || lock_path(path).exists() {
+            continue;
+        }
+        match io.remove(path) {
+            Ok(()) => log::info!("Removed {}, left by a crash.", path.display()),
+            Err(e) => log::warn!("Could not remove {}: {e}", path.display()),
+        }
+    }
+}
+
 /// The error for a path that [`side_file_of`] gives a database for.
 fn side_file_error(path: &Path, owner: &Path) -> DbError {
     std::io::Error::new(
@@ -1226,6 +1249,9 @@ impl Database {
                 state.secondary.insert(name, index);
             }
         }
+        if !read_only {
+            remove_leftovers(&io, &path);
+        }
         // The growth rule of automatic compaction counts from what a
         // compaction would leave of the file as it is now: a file opened full
         // of dead bytes can still be compacted at once, but one opened right
@@ -1297,9 +1323,9 @@ impl Database {
     /// The file is replaced atomically: a crash or an error at any point
     /// leaves the previous snapshot or none, never a partial one that would
     /// pass validation (after a crash a stray `.index.tmp` may remain, and is
-    /// overwritten by the next call). Errors are I/O errors and do not affect the database,
-    /// except that a failed fsync of the log stops it like any other (see
-    /// [`Database::stopped`]).
+    /// removed when the database is next opened for writing). Errors are I/O
+    /// errors and do not affect the database, except that a failed fsync of the
+    /// log stops it like any other (see [`Database::stopped`]).
     ///
     /// ```
     /// use bson::doc;
@@ -2779,11 +2805,12 @@ impl Database {
     /// [`DbError::WriteStopped`] if the database's writes are stopped, and
     /// [`DbError::Io`] if the new file cannot be written, synced or renamed
     /// over the old one; then the temporary `.compact` file is removed and the
-    /// database is unchanged. If the rename succeeded but the directory
-    /// cannot be synced, the compacted file is already in use and the error is
-    /// returned with the database's writes stopped, as a crash could still
-    /// bring the old file back. A snapshot that cannot be written afterwards
-    /// is only logged.
+    /// database is unchanged. (One that a crash leaves is removed when the
+    /// database is next opened for writing.) If the rename succeeded but the
+    /// directory cannot be synced, the compacted file is already in use and the
+    /// error is returned with the database's writes stopped, as a crash could
+    /// still bring the old file back. A snapshot that cannot be written
+    /// afterwards is only logged.
     pub fn compact(&self) -> Result<()> {
         log::info!("Starting compaction...");
         let mut writer = self.lock_writer();
