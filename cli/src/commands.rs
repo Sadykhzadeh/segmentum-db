@@ -2468,7 +2468,7 @@ const HELP: &str = r#"Available commands:
   strings, documents, arrays, ObjectIds, booleans, dates, in that order; a missing
   field goes last, also with desc. Only the rows that are shown are kept in memory
   (the first 50, or N with a limit); with * and no limit, every match is.
-  A where that is and-ed at the top level and holds field = value or a range on a
+  A where that is and-ed at the top level and holds field = value, a range or a prefix on a
   field with an index reads only that range of the index (explain select where ...
   says which index, or full scan); the result is the one a full scan gives. The
   same goes for _id with =, a range or prefix, which needs no index of its own.

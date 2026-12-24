@@ -201,3 +201,48 @@ fn parentheses_around_an_and_do_not_hide_a_condition() {
         "full scan"
     );
 }
+
+#[test]
+fn a_prefix_reads_its_strings_from_the_index() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("s.sdb")).unwrap();
+    db.set_sync_on_write(false);
+    let words = [
+        "",
+        "a",
+        "ab",
+        "abc",
+        "ac",
+        "b",
+        "é",
+        "ê",
+        "\u{10ffff}",
+        "\u{10ffff}b",
+    ];
+    for n in 0..400usize {
+        let word = words[n % words.len()].repeat(1 + n % 3);
+        let value = match n % 7 {
+            0 => Bson::Symbol(word),
+            1 => Bson::Int32(n as i32),
+            2 => Bson::Document(doc! { "a": word }),
+            _ => Bson::String(word),
+        };
+        db.put(doc! { "_id": format!("d{n:03}"), "s": value, "n": n as i32 })
+            .unwrap();
+    }
+    db.create_index("by_s", IndexSpec::field("s")).unwrap();
+    let mut used = 0;
+    for word in words {
+        for more in ["", " and s > \"a\"", " and n < 200", " and s prefix \"a\""] {
+            let cond = format!("s prefix {}{more}", serde_json::to_string(word).unwrap());
+            assert_eq!(
+                run(&db, &format!("select * where {cond}")),
+                run(&db, &format!("select * where ({cond}) or _id = 1")),
+                "{cond}"
+            );
+            let said = run(&db, &format!("explain count where {cond}"));
+            used += usize::from(said.starts_with("index by_s, prefix "));
+        }
+    }
+    assert!(used >= 20, "the index was used only {used} times");
+}

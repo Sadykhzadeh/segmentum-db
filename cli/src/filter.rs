@@ -952,7 +952,7 @@ impl Query {
                 }
                 Some(path) => match range_of(&on(path)) {
                     Some((bounds, shown)) => {
-                        what.push(format!("range {shown}"));
+                        what.push(shown);
                         bounds
                     }
                     None if fixed.is_empty() => continue,
@@ -972,11 +972,24 @@ impl Query {
     }
 }
 
-/// The range that the order tests among `conditions`, all on one field, leave
-/// of its values, and the tests as `explain` shows them. It is kept to the
-/// kind of the first test's value, since an index orders every kind and a test
-/// matches only the same one.
+/// The range that a `prefix` or the order tests among `conditions`, all on one
+/// field, leave of its values, and the tests as `explain` shows them. It is
+/// kept to the kind of the first test's value, since an index orders every
+/// kind and a test matches only the same one.
 fn range_of(conditions: &[&Condition]) -> Option<((Bound<Bson>, Bound<Bson>), String)> {
+    let prefixed = conditions.iter().find_map(|c| match (&c.op, &c.value) {
+        (Op::Prefix, Bson::String(prefix)) => Some((prefix, &c.value)),
+        _ => None,
+    });
+    if let Some((prefix, value)) = prefixed {
+        let (_, end_of_strings) = kind_range(value)?;
+        let high = match prefix_end(prefix) {
+            Bound::Excluded(end) => Bound::Excluded(Bson::String(end)),
+            _ => end_of_strings,
+        };
+        let range = (Bound::Included(value.clone()), high);
+        return Some((range, format!("prefix {value}")));
+    }
     let ranged = |c: &&&Condition| {
         matches!(c.op, Op::Lt | Op::Le | Op::Gt | Op::Ge) && kind_range(&c.value).is_some()
     };
@@ -1018,7 +1031,7 @@ fn range_of(conditions: &[&Condition]) -> Option<((Bound<Bson>, Bound<Bson>), St
             _ => {}
         }
     }
-    Some(((low, high), shown.join(" and ")))
+    Some(((low, high), format!("range {}", shown.join(" and "))))
 }
 
 /// What a document is ordered by: see [`Query::compare_keys`]. Kinds are
