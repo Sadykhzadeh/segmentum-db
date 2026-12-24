@@ -142,3 +142,33 @@ fn explain_says_what_a_line_would_use() {
     assert_eq!(run(&db, "explain select"), "full scan");
     assert!(run(&db, "explain insert {}").contains("Usage"));
 }
+
+#[test]
+fn the_index_with_the_fewest_documents_in_its_range_is_read() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("f.sdb")).unwrap();
+    db.set_sync_on_write(false);
+    for n in 0..200 {
+        db.put(doc! { "_id": format!("p{n:03}"), "city": n % 10, "age": n })
+            .unwrap();
+    }
+    db.create_index("by_city", IndexSpec::field("city"))
+        .unwrap();
+    db.create_index("by_age", IndexSpec::field("age")).unwrap();
+    // 20 documents of the city, 5 of the age.
+    for cond in ["city = 9 and age >= 195", "age >= 195 and city = 9"] {
+        assert!(
+            run(&db, &format!("explain select where {cond}"))
+                .starts_with("index by_age, range >= 195 (on age): 5 of 200"),
+            "{cond}"
+        );
+        assert_eq!(
+            run(&db, &format!("count where {cond}")),
+            "1 matching document"
+        );
+    }
+    assert!(
+        run(&db, "explain select where age >= 170 and city = 9")
+            .starts_with("index by_city, = 9 (on city): 20 of 200")
+    );
+}

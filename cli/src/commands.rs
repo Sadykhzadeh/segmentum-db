@@ -1609,9 +1609,10 @@ fn count_ids(db: &Database, ids: &IdRange) -> usize {
     }
 }
 
-/// The index a `where` on the documents of `ids` can start from, if there is one and its range is small enough to pay: an equality is preferred to a
-/// range. Gives the index and the number of documents in its range, which is
-/// counted in the index and not copied out of it.
+/// The index a `where` on the documents of `ids` can start from, if there is
+/// one whose range is small enough to pay: the one with the fewest documents
+/// in its range. Gives the index and that number, which is counted in the
+/// index: no document is read for it.
 fn pick_index(
     db: &Database,
     ids: &IdRange,
@@ -1621,17 +1622,15 @@ fn pick_index(
     if choices.is_empty() {
         return Ok(None);
     }
-    let first = choices.iter().position(|c| c.what.starts_with('='));
-    let order = first.into_iter().chain(0..choices.len());
     let total = count_ids(db, ids);
-    for at in order {
-        let choice = &choices[at];
+    let mut best: Option<(IndexChoice, usize)> = None;
+    for choice in choices {
         let count = db.count_index(&choice.name, choice.bounds.clone())?;
-        if count * INDEX_SHARE <= total {
-            return Ok(Some((choice.clone(), count)));
+        if count * INDEX_SHARE <= total && best.as_ref().is_none_or(|(_, least)| count < *least) {
+            best = Some((choice, count));
         }
     }
-    Ok(None)
+    Ok(best)
 }
 
 /// The documents `where` has to look at, in key order: those whose id has the
