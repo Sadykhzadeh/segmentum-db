@@ -114,3 +114,33 @@ fn a_prefix_with_where_gives_the_same_rows_with_and_without_indexes() {
     }
     assert!(used > 100, "the index was used only {used} times");
 }
+
+#[test]
+fn an_index_is_not_used_for_a_prefix_that_holds_fewer_documents() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("p.sdb")).unwrap();
+    db.set_sync_on_write(false);
+    for n in 0..400 {
+        db.put(doc! { "_id": format!("p{n:03}"), "n": n }).unwrap();
+    }
+    db.create_index("by_n", IndexSpec::field("n")).unwrap();
+    // 50 documents in the range: a good start for all 400, a bad one for the
+    // 10 that begin with p00.
+    for command in ["scan p00", "count p00"] {
+        let out = run(&db, &format!("explain {command} where n < 50"));
+        assert_eq!(out, "full scan", "{command}");
+    }
+    for command in ["scan p", "count p", "count"] {
+        let out = run(&db, &format!("explain {command} where n < 50"));
+        assert!(
+            out.starts_with("index by_n, range < 50 (on n): 50 of 400"),
+            "{out}"
+        );
+    }
+    let out = run(&db, "explain scan p00 where n = 3");
+    assert!(out.starts_with("index by_n, = 3 (on n): 1 of 400"), "{out}");
+    assert_eq!(
+        run(&db, "count p00 where n < 50"),
+        "10 matching documents with prefix 'p00'"
+    );
+}

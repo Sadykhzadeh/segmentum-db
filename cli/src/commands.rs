@@ -1593,20 +1593,31 @@ fn handle_group(db: &Database, args: &str, counts: bool) -> Result<String, Comma
 type Source = Box<dyn Iterator<Item = Result<(String, bson::RawDocumentBuf), DbError>>>;
 
 /// An index is used only when its range holds at most this share of the
-/// documents (1 in 5). Reading a document through an index is a seek, and a
-/// range that holds half of them is slower to read than the file from the
-/// start, which is read in one sweep.
+/// documents that would be read without it (1 in 5). Reading a document
+/// through an index is a seek, and a range that holds half of them is slower
+/// to read than the file from the start, which is read in one sweep.
 const INDEX_SHARE: usize = 5;
 
-/// The index a `where` can start from, if there is one and its range is small
-/// enough to pay: an equality is preferred to a range. Gives the index and its
-/// number of documents in its range, which is counted in the index and not
-/// copied out of it.
-fn pick_index(db: &Database, query: &Query) -> Result<Option<(IndexChoice, usize)>, DbError> {
+/// The index a `where` on the documents with a prefix can start from, if there
+/// is one and its range is small enough to pay: an equality is preferred to a
+/// range. Gives the index and the number of documents in its range, which is
+/// counted in the index and not copied out of it.
+fn pick_index(
+    db: &Database,
+    prefix: &str,
+    query: &Query,
+) -> Result<Option<(IndexChoice, usize)>, DbError> {
     let choices = query.index_choices(&db.indexes());
+    if choices.is_empty() {
+        return Ok(None);
+    }
     let first = choices.iter().position(|c| c.what.starts_with('='));
     let order = first.into_iter().chain(0..choices.len());
-    let total = db.count();
+    let total = if prefix.is_empty() {
+        db.count()
+    } else {
+        db.count_prefix(prefix)
+    };
     for at in order {
         let choice = &choices[at];
         let count = db.count_index(&choice.name, choice.bounds.clone())?;
@@ -1622,7 +1633,7 @@ fn pick_index(db: &Database, query: &Query) -> Result<Option<(IndexChoice, usize
 /// the result is the one a full scan gives.
 fn candidates(db: &Database, prefix: Option<&str>, query: &Query) -> Result<Source, CommandError> {
     let prefix = prefix.unwrap_or("");
-    if let Some((choice, _)) = pick_index(db, query)? {
+    if let Some((choice, _)) = pick_index(db, prefix, query)? {
         let mut docs = db
             .scan_index(&choice.name, choice.bounds.clone())?
             .raw()
@@ -1648,8 +1659,9 @@ fn handle_explain(db: &Database, args: &str) -> Result<String, CommandError> {
     let (head, clauses) = split_clauses(rest);
     // Each command's own checks, in its own order, so that `explain` refuses
     // what the command refuses.
+    let mut prefix = std::borrow::Cow::Borrowed("");
     if cmd == "scan" {
-        scan_prefix_argument(head)?;
+        prefix = scan_prefix_argument(head)?.0;
     }
     let query = Query::parse(clauses)?;
     if cmd == "select" && !matches!(head, "" | "*") && query.restricts() {
@@ -1660,7 +1672,7 @@ fn handle_explain(db: &Database, args: &str) -> Result<String, CommandError> {
             return Err(CommandError::Usage(COUNT_CLAUSES_USAGE));
         }
         if !head.is_empty() {
-            unquote_id(head)?;
+            prefix = unquote_id(head)?;
         }
     }
     if clauses.is_empty() || (cmd == "select" && !matches!(head, "" | "*")) {
@@ -1681,7 +1693,7 @@ fn handle_explain(db: &Database, args: &str) -> Result<String, CommandError> {
             ));
         }
     }
-    Ok(match pick_index(db, &query)? {
+    Ok(match pick_index(db, &prefix, &query)? {
         Some((choice, count)) => format!(
             "index {}, {} (on {}): {} of {} documents are read, and the other conditions are tested on each",
             one_line(&choice.name),
