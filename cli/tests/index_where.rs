@@ -172,3 +172,32 @@ fn the_index_with_the_fewest_documents_in_its_range_is_read() {
             .starts_with("index by_city, = 9 (on city): 20 of 200")
     );
 }
+
+#[test]
+fn parentheses_around_an_and_do_not_hide_a_condition() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("n.sdb")).unwrap();
+    db.set_sync_on_write(false);
+    for n in 0..50 {
+        db.put(doc! { "_id": format!("p{n:03}"), "a": n, "b": 1 })
+            .unwrap();
+    }
+    db.create_index("ia", IndexSpec::field("a")).unwrap();
+    for cond in [
+        "(a = 7 and b = 1) and b exists",
+        "b exists and (b = 1 and (a = 7))",
+    ] {
+        assert!(
+            run(&db, &format!("explain count where {cond}")).starts_with("index ia, = 7"),
+            "{cond}"
+        );
+        assert_eq!(
+            run(&db, &format!("count where {cond}")),
+            "1 matching document"
+        );
+    }
+    assert_eq!(
+        run(&db, "explain count where (a = 7 or b = 1) and b exists"),
+        "full scan"
+    );
+}

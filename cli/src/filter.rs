@@ -840,19 +840,20 @@ fn same_kind(a: &Bson, b: &Bson) -> bool {
 
 impl Query {
     /// The conditions that every matching document satisfies: those that are
-    /// `and`ed at the top level.
+    /// `and`ed at the top level, in parentheses or not.
     fn required(&self) -> Vec<&Condition> {
-        match &self.expr {
-            Some(Expr::Cond(c)) => vec![c],
-            Some(Expr::And(parts)) => parts
-                .iter()
-                .filter_map(|p| match p {
-                    Expr::Cond(c) => Some(c),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
+        fn add<'a>(expr: &'a Expr, found: &mut Vec<&'a Condition>) {
+            match expr {
+                Expr::Cond(c) => found.push(c),
+                Expr::And(parts) => parts.iter().for_each(|part| add(part, found)),
+                Expr::Or(_) | Expr::Not(_) | Expr::Any(..) => {}
+            }
         }
+        let mut found = Vec::new();
+        if let Some(expr) = &self.expr {
+            add(expr, &mut found);
+        }
+        found
     }
 
     /// The ids that start with `prefix` and that the required conditions on
