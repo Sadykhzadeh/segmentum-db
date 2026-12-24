@@ -88,3 +88,27 @@ fn an_empty_distinct_value_is_not_a_blank_line() {
         "value,documents\n,1\n,1\n,2"
     );
 }
+
+#[test]
+fn doubles_are_written_as_in_json() {
+    let (db, _dir) = open();
+    for (i, n) in [
+        1e300,
+        30.0,
+        -0.5,
+        1e-7,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        db.put(doc! { "_id": format!("n/{i}"), "n": n }).unwrap();
+    }
+    assert_eq!(
+        run(&db, "csv scan n/ fields n"),
+        "_id,n\nn/0,1e300\nn/1,30.0\nn/2,-0.5\nn/3,1e-7\n\
+         n/4,Infinity\nn/5,-Infinity\nn/6,NaN"
+    );
+}

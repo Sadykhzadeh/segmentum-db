@@ -1404,7 +1404,8 @@ fn csv_cell(text: &str) -> String {
 }
 
 /// The text of a value in a CSV cell: a string as it is, null as nothing, a
-/// number or a boolean as written, anything else as relaxed extended JSON.
+/// number or a boolean as JSON writes it (a double that JSON has no number for
+/// by its name in extended JSON), anything else as relaxed extended JSON.
 fn csv_value(value: &bson::Bson) -> String {
     match value {
         bson::Bson::String(s) => s.clone(),
@@ -1412,7 +1413,12 @@ fn csv_value(value: &bson::Bson) -> String {
         bson::Bson::Boolean(b) => b.to_string(),
         bson::Bson::Int32(n) => n.to_string(),
         bson::Bson::Int64(n) => n.to_string(),
-        bson::Bson::Double(n) => n.to_string(),
+        bson::Bson::Double(n) if n.is_nan() => "NaN".to_string(),
+        bson::Bson::Double(n) if n.is_infinite() => {
+            if *n > 0.0 { "Infinity" } else { "-Infinity" }.to_string()
+        }
+        // Not `Display`, which writes 1e300 as a 1 and 300 zeros.
+        bson::Bson::Double(n) => format!("{n:?}"),
         bson::Bson::ObjectId(id) => id.to_hex(),
         other => relaxed_json(other.clone()).to_string(),
     }
