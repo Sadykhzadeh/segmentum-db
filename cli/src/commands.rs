@@ -7,7 +7,7 @@ use std::path::Path;
 use tabled::{Table, Tabled, settings::Style};
 
 use crate::filter::{
-    Groups, IdRange, IndexChoice, Query, SortKey, parse_by, same_value, split_clauses,
+    Groups, IdRange, IndexChoice, Query, SortKey, ValueRange, parse_by, same_value, split_clauses,
 };
 
 /// Why a command line was not carried out. New kinds of failure may be added
@@ -1754,14 +1754,14 @@ fn handle_explain(db: &Database, args: &str) -> Result<String, CommandError> {
         let cap = query
             .limit
             .unwrap_or(if head == "*" { usize::MAX } else { 50 });
-        if let Some((name, desc)) = order_index(db, &query, cap)? {
-            let field = query.order_field().map_or(String::new(), |(f, _)| f);
+        if let Some(order) = order_index(db, &query, cap)? {
             return Ok(format!(
-                "index {}, order by {}{} (on {}): the first documents are read from the index in order, without sorting",
-                one_line(&name),
-                one_line(&field),
-                if desc { " desc" } else { "" },
-                one_line(&field)
+                "index {}, order by {}{}{} (on {}): the first documents are read from the index in order, without sorting",
+                one_line(&order.name),
+                one_line(&order.field),
+                if order.desc { " desc" } else { "" },
+                one_line(&order.what),
+                one_line(&order.field)
             ));
         }
     }
@@ -1785,26 +1785,49 @@ fn handle_explain(db: &Database, args: &str) -> Result<String, CommandError> {
     })
 }
 
-/// The index an `order by` with nothing to filter can be read from, if the
-/// documents come out in the order the sort would give them: an index on that
-/// one field, not multikey, not compound, with at least `cap` entries (the
+/// An index whose range holds the documents that match, in the order of the
+/// `order by`.
+struct OrderedIndex {
+    name: String,
+    field: String,
+    desc: bool,
+    bounds: ValueRange,
+    /// The conditions the range is of, as `explain` shows them; empty without
+    /// a `where`.
+    what: String,
+    /// How many documents match.
+    total: usize,
+}
+
+/// The index an `order by` can be read from, if the documents come out in the
+/// order the sort would give them: an index on that one field, not multikey,
+/// not compound. With a `where` it is used when that is a range of the same
+/// field and nothing else ([`Query::order_range`]): the documents that match
+/// are then those in the range, which are counted without being read, and they
+/// are of one kind.
+///
+/// With nothing to filter the index has to have at least `cap` entries (the
 /// documents without the field are last in the sort and not in the index, so
-/// they are never among the first `cap`), and holding no value of a kind
+/// they are never among the first `cap`), and to hold no value of a kind
 /// whose order differs. The index puts documents, arrays and binary data
 /// between strings and ObjectIds, and the kinds from timestamps up (and
 /// MinKey) where the sort ties them after the dates, so the index is used only
-/// if it has none of those. Gives its name and whether the order is `desc`.
+/// if it has none of those.
 fn order_index(
     db: &Database,
     query: &Query,
     cap: usize,
-) -> Result<Option<(String, bool)>, CommandError> {
-    use std::ops::Bound::{Excluded, Included};
+) -> Result<Option<OrderedIndex>, CommandError> {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
 
     let Some((field, desc)) = query.order_field() else {
         return Ok(None);
     };
-    if cap == usize::MAX || query.is_filtering() {
+    if cap == usize::MAX {
+        return Ok(None);
+    }
+    let range = query.order_range();
+    if query.is_filtering() && range.is_none() {
         return Ok(None);
     }
     let Some(index) = db
@@ -1814,10 +1837,26 @@ fn order_index(
     else {
         return Ok(None);
     };
+    let name = &index.name;
+    if let Some((bounds, what)) = range {
+        let total = db.count_index(name, bounds.clone())?;
+        // Reading in the order of the index costs more for each document than
+        // reading all of them, as in `pick_index`.
+        if cap.min(total).saturating_mul(INDEX_SHARE) > db.count() {
+            return Ok(None);
+        }
+        return Ok(Some(OrderedIndex {
+            name: index.name,
+            field,
+            desc,
+            bounds,
+            what: format!(", {what}"),
+            total,
+        }));
+    }
     if index.entries < cap {
         return Ok(None);
     }
-    let name = &index.name;
     let first_oid = bson::Bson::ObjectId(bson::oid::ObjectId::from_bytes([0; 12]));
     let others = [
         db.count_index(name, bson::Bson::MinKey..=bson::Bson::MinKey)?,
@@ -1839,11 +1878,18 @@ fn order_index(
     if others.iter().any(|&n| n > 0) {
         return Ok(None);
     }
-    Ok(Some((index.name, desc)))
+    Ok(Some(OrderedIndex {
+        name: index.name,
+        field,
+        desc,
+        bounds: (Unbounded, Unbounded),
+        what: String::new(),
+        total: db.count(),
+    }))
 }
 
 /// The first `cap` documents of an `order by` read from the index that
-/// `order_index` found, as the sort would list them. Ascending, the index
+/// [`order_index`] found, as the sort would list them. Ascending, the index
 /// order (value, then id) is the sort order. Descending, the last `cap`
 /// entries have the ids of equal values backwards, and the group of equal
 /// values at the cut may go on past them, so the documents above the cut
@@ -1851,13 +1897,14 @@ fn order_index(
 fn ordered_from_index(
     db: &Database,
     query: &Query,
-    name: &str,
-    desc: bool,
+    order: &OrderedIndex,
     cap: usize,
 ) -> Result<Vec<(SortKey, bson::RawDocumentBuf)>, CommandError> {
+    let name = &order.name;
+    let bounds = order.bounds.clone();
     let mut rows: Vec<(String, SortKey, bson::RawDocumentBuf)> = Vec::new();
-    if desc {
-        for item in db.scan_index_last(name, .., cap)?.raw().rev() {
+    if order.desc {
+        for item in db.scan_index_last(name, bounds, cap)?.raw().rev() {
             let (id, doc) = item?;
             rows.push((id, query.sort_key(&doc), doc));
         }
@@ -1878,7 +1925,7 @@ fn ordered_from_index(
             }
         }
     } else {
-        for item in db.scan_index_first(name, .., cap)?.raw() {
+        for item in db.scan_index_first(name, bounds, cap)?.raw() {
             let (id, doc) = item?;
             rows.push((id, query.sort_key(&doc), doc));
         }
@@ -1909,17 +1956,20 @@ fn list_matching(
         .unwrap_or(if show_all { usize::MAX } else { DEFAULT_LIMIT });
     let mut rows: Vec<(SortKey, bson::RawDocumentBuf)> = Vec::new();
     let mut total = 0usize;
-    // `order by` an indexed field with nothing to filter: the first rows are
-    // read from the index, and every document is a match.
-    let from_index = match order_index(db, query, cap)? {
-        Some((name, desc)) if prefix.is_none() => ordered_from_index(db, query, &name, desc, cap)?,
-        _ => Vec::new(),
+    // `order by` an indexed field: the first rows are read from the index, and
+    // how many documents match is known without reading them.
+    let order = match prefix {
+        None => order_index(db, query, cap)?,
+        Some(_) => None,
     };
-    let walk = if from_index.is_empty() {
+    if let Some(order) = order {
+        rows = ordered_from_index(db, query, &order, cap)?;
+        total = order.total;
+    }
+    let walk = if rows.is_empty() {
+        total = 0;
         Some(candidates(db, prefix, query)?)
     } else {
-        rows = from_index;
-        total = db.count();
         None
     };
     for item in walk.into_iter().flatten() {

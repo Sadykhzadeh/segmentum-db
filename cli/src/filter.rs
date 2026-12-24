@@ -527,6 +527,54 @@ impl Query {
         Some((index_path(&order.path)?, order.desc))
     }
 
+    /// The range that the `where` leaves of the values of the `order by` field,
+    /// with its conditions as `explain` shows them, if it is an `=` or a range
+    /// on that field and nothing else, so that the documents in this range of
+    /// an index on the field are the ones that match, no more and no fewer.
+    /// That is so for numbers, booleans, dates and ObjectIds; among the
+    /// strings an index has Symbols too, which no condition matches, and a NaN
+    /// is a place in the index and compares with nothing.
+    pub fn order_range(&self) -> Option<(ValueRange, String)> {
+        fn only_and(expr: &Expr) -> bool {
+            match expr {
+                Expr::Cond(_) => true,
+                Expr::And(parts) => parts.iter().all(only_and),
+                Expr::Or(_) | Expr::Not(_) | Expr::Any(..) => false,
+            }
+        }
+        let (field, _) = self.order_field()?;
+        if !only_and(self.expr.as_ref()?) {
+            return None;
+        }
+        let conditions = self.required();
+        let exact = |c: &&Condition| {
+            c.is_on(&field)
+                && match c.value {
+                    Bson::Double(n) => !n.is_nan(),
+                    Bson::Int32(_) | Bson::Int64(_) => true,
+                    Bson::Boolean(_) | Bson::DateTime(_) | Bson::ObjectId(_) => true,
+                    _ => false,
+                }
+        };
+        if !conditions.iter().all(exact) {
+            return None;
+        }
+        let from = |c: &Condition| matches!(c.op, Op::Gt | Op::Ge);
+        let to = |c: &Condition| matches!(c.op, Op::Lt | Op::Le);
+        match conditions.as_slice() {
+            [c] if c.op == Op::Eq => {
+                let only = Bound::Included(c.value.clone());
+                Some(((only.clone(), only), format!("= {}", c.value)))
+            }
+            [c] if from(c) || to(c) => range_of(&conditions),
+            // A third condition would be one that the range does not have.
+            [a, b] if (from(a) && to(b) || to(a) && from(b)) && same_kind(&a.value, &b.value) => {
+                range_of(&conditions)
+            }
+            _ => None,
+        }
+    }
+
     /// The value the document has in the field of the `order by`.
     pub fn order_value(&self, doc: &RawDocument) -> Option<Bson> {
         lookup(doc, &self.order.as_ref()?.path).and_then(to_bson)
@@ -709,6 +757,9 @@ pub fn same_value(path: &[String], a: &RawDocument, b: &RawDocument) -> bool {
     }
 }
 
+/// A range of the values of an index.
+pub type ValueRange = (Bound<Bson>, Bound<Bson>);
+
 /// An index that can give a superset of the documents a `where` matches: the
 /// documents whose indexed value is within `bounds`. In a compound index the
 /// fields before that value have the values `fixed`.
@@ -717,7 +768,7 @@ pub struct IndexChoice {
     pub name: String,
     pub field: String,
     pub fixed: Vec<Bson>,
-    pub bounds: (Bound<Bson>, Bound<Bson>),
+    pub bounds: ValueRange,
     /// `=` or the range, as it is shown by `explain`.
     pub what: String,
     /// Whether every document in the range has the same key in the index,
@@ -808,7 +859,7 @@ fn prefix_end(prefix: &str) -> Bound<String> {
 
 /// The kinds the index and the conditions order alike, each with the lowest and
 /// highest key of the kind (an end that is not a key of the kind is excluded).
-fn kind_range(value: &Bson) -> Option<(Bound<Bson>, Bound<Bson>)> {
+fn kind_range(value: &Bson) -> Option<ValueRange> {
     use bson::oid::ObjectId;
     Some(match value {
         Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) => (
@@ -976,7 +1027,7 @@ impl Query {
 /// field, leave of its values, and the tests as `explain` shows them. It is
 /// kept to the kind of the first test's value, since an index orders every
 /// kind and a test matches only the same one.
-fn range_of(conditions: &[&Condition]) -> Option<((Bound<Bson>, Bound<Bson>), String)> {
+fn range_of(conditions: &[&Condition]) -> Option<(ValueRange, String)> {
     let prefixed = conditions.iter().find_map(|c| match (&c.op, &c.value) {
         (Op::Prefix, Bson::String(prefix)) => Some((prefix, &c.value)),
         _ => None,
