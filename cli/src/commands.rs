@@ -119,7 +119,7 @@ impl std::fmt::Display for Plain<'_> {
     }
 }
 
-const COMMAND_NAMES: [&str; 21] = [
+const COMMAND_NAMES: [&str; 22] = [
     "insert",
     "put",
     "update",
@@ -141,12 +141,16 @@ const COMMAND_NAMES: [&str; 21] = [
     "info",
     "verify",
     "help",
+    "exit",
 ];
 
 /// The command that a mistyped word is nearest to, if it is one or two edits
 /// away, no other command is as near, and the word is long enough to be a typo
-/// and not another word.
+/// and not another word. The words that leave other prompts mean `exit`.
 fn closest_command(word: &str) -> Option<&'static str> {
+    if matches!(word, "quit" | "q" | "\\q" | ":q") {
+        return Some("exit");
+    }
     fn distance(a: &str, b: &str) -> usize {
         let b: Vec<char> = b.chars().collect();
         let mut row: Vec<usize> = (0..=b.len()).collect();
@@ -246,6 +250,8 @@ pub fn execute_command(db: &Database, line: &str) -> Result<String, CommandError
             handle_verify(db)
         }
         "help" => handle_help(),
+        // The prompt and a script take a lone `exit` before it gets here.
+        "exit" => Err(CommandError::Usage("exit")),
         _ => Err(CommandError::Unknown(cmd.clone())),
     }
 }
