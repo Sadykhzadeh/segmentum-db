@@ -1592,7 +1592,7 @@ fn handle_group(db: &Database, args: &str, counts: bool) -> Result<String, Comma
     Ok(format!("{table}\n\n{footer}"))
 }
 
-type Source = Box<dyn Iterator<Item = Result<(String, bson::RawDocumentBuf), DbError>>>;
+type Source<'a> = Box<dyn Iterator<Item = Result<(String, bson::RawDocumentBuf), DbError>> + 'a>;
 
 /// An index is used only when its range holds at most this share of the
 /// documents that would be read without it (1 in 5). Reading a document
@@ -1634,21 +1634,76 @@ fn pick_index(
 }
 
 /// The documents `where` has to look at, in key order: those whose id has the
-/// prefix and is in the range that the conditions on `_id` leave. Through an
-/// index only the documents in its range are read, and they are put in key
-/// order so that the result is the one a full scan gives.
-fn candidates(db: &Database, prefix: Option<&str>, query: &Query) -> Result<Source, CommandError> {
+/// prefix and is in the range that the conditions on `_id` leave. Of the
+/// documents in the range of an index only those are read, a few at a time and
+/// in key order, so that the result is the one a full scan gives.
+fn candidates<'a>(
+    db: &'a Database,
+    prefix: Option<&str>,
+    query: &Query,
+) -> Result<Source<'a>, CommandError> {
     let ids = query.id_range(prefix.unwrap_or(""));
     if let Some((choice, _)) = pick_index(db, &ids, query)? {
-        let mut docs = db
-            .scan_index(&choice.name, choice.bounds.clone())?
-            .raw()
-            .filter(|item| item.as_ref().map_or(true, |(id, _)| ids.contains(id)))
-            .collect::<Result<Vec<_>, DbError>>()?;
-        docs.sort_by(|a, b| a.0.cmp(&b.0));
-        return Ok(Box::new(docs.into_iter().map(Ok)));
+        let range = db.scan_index(&choice.name, choice.bounds)?;
+        if choice.one_value && ids.is_all() {
+            // The documents of one value are in key order in the index.
+            return Ok(Box::new(range.raw()));
+        }
+        let mut found: Vec<(String, u32)> = range
+            .ids_and_sizes()
+            .filter(|(id, _)| ids.contains(id))
+            .collect();
+        found.sort_unstable();
+        return Ok(Box::new(read_in_groups(db, found)));
     }
     Ok(Box::new(db.range(ids.bounds()).raw()))
+}
+
+/// The documents with these ids, whose sizes are given, in this order. They
+/// are read in groups, each in the order of the file: one document first, so
+/// that a `limit` that is soon reached reads little, and then twice as many
+/// each time, up to a number and a size that are cheap to hold.
+fn read_in_groups(
+    db: &Database,
+    ids: Vec<(String, u32)>,
+) -> impl Iterator<Item = Result<(String, bson::RawDocumentBuf), DbError>> {
+    const MOST: usize = 1024;
+    const MOST_BYTES: u64 = 4 * 1024 * 1024;
+
+    let mut ids = ids.into_iter().peekable();
+    let mut want = 1;
+    let mut read = Vec::new().into_iter();
+    std::iter::from_fn(move || {
+        loop {
+            if let Some(item) = read.next() {
+                return Some(Ok(item));
+            }
+            let mut group = Vec::new();
+            let mut bytes = 0;
+            while group.len() < want
+                && let Some((id, size)) = ids
+                    .next_if(|(_, size)| group.is_empty() || bytes + u64::from(*size) <= MOST_BYTES)
+            {
+                bytes += u64::from(size);
+                group.push(id);
+            }
+            if group.is_empty() {
+                return None;
+            }
+            want = (want * 2).min(MOST);
+            match db.get_many_raw(&group) {
+                Ok(docs) => {
+                    let found: Vec<_> = group
+                        .into_iter()
+                        .zip(docs)
+                        .filter_map(|(id, doc)| Some((id, doc?)))
+                        .collect();
+                    read = found.into_iter();
+                }
+                Err(e) => return Some(Err(e)),
+            }
+        }
+    })
 }
 
 /// `explain select|scan|count ...`: how the line would find its documents.

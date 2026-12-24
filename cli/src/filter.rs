@@ -718,6 +718,9 @@ pub struct IndexChoice {
     pub bounds: (Bound<Bson>, Bound<Bson>),
     /// `=` or the range, as it is shown by `explain`.
     pub what: String,
+    /// Whether every document in the range has the same key in the index,
+    /// which has them in the order of their ids then.
+    pub one_value: bool,
 }
 
 /// The ids a line has to look at. Ids are ordered by their bytes, and the
@@ -926,6 +929,7 @@ impl Query {
                         Bound::Included(eq.value.clone()),
                     ),
                     what: format!("= {}", eq.value),
+                    one_value: true,
                 });
                 continue;
             }
@@ -979,6 +983,7 @@ impl Query {
                 field: index.spec.path().to_string(),
                 bounds: (low, high),
                 what: format!("range {}", shown.join(" and ")),
+                one_value: false,
             });
         }
         choices
