@@ -505,10 +505,8 @@ fn merge_arguments(args: &str) -> Option<(&str, &str)> {
     (head.is_empty() && !clauses.is_empty()).then(|| (&json[..end], clauses))
 }
 
-/// `update merge <JSON> where <conditions> [limit N]`: the fields of the
-/// document are set in every document that `select * where` shows, the other
-/// fields stay, in one batch (all or none), and how many there were is said.
-fn update_matching(db: &Database, json: &str, clauses: &str) -> Result<String, CommandError> {
+/// The document and the clauses of an `update merge`, or why it is refused.
+fn merge_query(json: &str, clauses: &str) -> Result<(bson::Document, Query), CommandError> {
     let merge = parse_document(json)?;
     let query = Query::parse(clauses)?;
     if merge.is_empty()
@@ -518,6 +516,14 @@ fn update_matching(db: &Database, json: &str, clauses: &str) -> Result<String, C
     {
         return Err(CommandError::Usage(UPDATE_MERGE_USAGE));
     }
+    Ok((merge, query))
+}
+
+/// `update merge <JSON> where <conditions> [limit N]`: the fields of the
+/// document are set in every document that `select * where` shows, the other
+/// fields stay, in one batch (all or none), and how many there were is said.
+fn update_matching(db: &Database, json: &str, clauses: &str) -> Result<String, CommandError> {
+    let (merge, query) = merge_query(json, clauses)?;
     let mut batch = WriteBatch::new();
     for item in candidates(db, None, &query)? {
         let (_, raw) = item?;
@@ -639,7 +645,7 @@ fn handle_delete(db: &Database, args: &str) -> Result<String, CommandError> {
     // line is a clause.
     let (head, clauses) = split_clauses(args);
     if head.is_empty() && !clauses.is_empty() {
-        return delete_matching(db, &Query::parse(clauses)?);
+        return delete_matching(db, &delete_query(clauses)?);
     }
     let id = unquote_id(args)?;
 
@@ -677,13 +683,19 @@ fn commit_matching(db: &Database, batch: WriteBatch, count: usize) -> Result<(),
     })
 }
 
-/// `delete where <conditions> [limit N]`: the documents that `select * where`
-/// shows, deleted in one batch (all or none), and how many there were. A line
-/// without a `where` that parses is refused, never read as "every document".
-fn delete_matching(db: &Database, query: &Query) -> Result<String, CommandError> {
+/// The clauses of a `delete`. A line without a `where` that parses is refused,
+/// never read as "every document".
+fn delete_query(clauses: &str) -> Result<Query, CommandError> {
+    let query = Query::parse(clauses)?;
     if !query.is_filtering() || query.shapes_output() {
         return Err(CommandError::Usage(DELETE_WHERE_USAGE));
     }
+    Ok(query)
+}
+
+/// `delete where <conditions> [limit N]`: the documents that `select * where`
+/// shows, deleted in one batch (all or none), and how many there were.
+fn delete_matching(db: &Database, query: &Query) -> Result<String, CommandError> {
     let mut batch = WriteBatch::new();
     for item in candidates(db, None, query)? {
         let (id, doc) = item?;
@@ -1755,53 +1767,82 @@ fn read_in_groups(
     })
 }
 
-/// `explain select|scan|count ...`: how the line would find its documents.
+/// The first word of `args`, in lower case, and what follows it.
+fn first_word(args: &str) -> (String, &str) {
+    let args = args.trim();
+    let (word, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+    (word.to_lowercase(), rest.trim())
+}
+
+/// `explain <a line with clauses>`: how the line would find its documents.
+/// Nothing is read or changed for it. Each command's own checks are made, in
+/// its own order, so that `explain` refuses what the command refuses.
 fn handle_explain(db: &Database, args: &str) -> Result<String, CommandError> {
-    const USAGE: &str = "explain select|scan|count [...] where <conditions>";
-    let (cmd, rest) = args
-        .trim()
-        .split_once(char::is_whitespace)
-        .map_or((args.trim(), ""), |(c, r)| (c, r.trim()));
-    let cmd = cmd.to_lowercase();
-    if !matches!(cmd.as_str(), "select" | "scan" | "count") {
-        return Err(CommandError::Usage(USAGE));
+    const USAGE: &str = "explain <line>, a select, scan, count, group by, distinct by, csv, delete where or update merge with its clauses";
+    let (cmd, rest) = first_word(args);
+    let csv = cmd == "csv";
+    let (cmd, rest) = if csv { first_word(rest) } else { (cmd, rest) };
+    if csv && !matches!(cmd.as_str(), "select" | "scan" | "group" | "distinct") {
+        return Err(CommandError::Usage(CSV_USAGE));
     }
     let (head, clauses) = split_clauses(rest);
-    // Each command's own checks, in its own order, so that `explain` refuses
-    // what the command refuses.
     let mut prefix = std::borrow::Cow::Borrowed("");
-    if cmd == "scan" {
-        prefix = scan_prefix_argument(head)?.0;
-    }
-    let query = Query::parse(clauses)?;
-    if cmd == "select" && !matches!(head, "" | "*") && query.restricts() {
-        return Err(CommandError::Usage(SELECT_CLAUSES_USAGE));
-    }
-    if cmd == "count" {
-        if !clauses.is_empty() && query.shapes_output() {
-            return Err(CommandError::Usage(COUNT_CLAUSES_USAGE));
+    // How many rows an `order by` keeps, where one can be read from an index.
+    let mut cap = usize::MAX;
+    let query = match cmd.as_str() {
+        "select" if csv => {
+            if !matches!(head, "" | "*") {
+                return Err(CommandError::Usage(CSV_USAGE));
+            }
+            let query = Query::parse(clauses)?;
+            cap = query.limit.unwrap_or(usize::MAX);
+            query
         }
-        if !head.is_empty() {
-            prefix = unquote_id(head)?;
+        "select" => {
+            let query = Query::parse(clauses)?;
+            if !matches!(head, "" | "*") {
+                if query.restricts() {
+                    return Err(CommandError::Usage(SELECT_CLAUSES_USAGE));
+                }
+                unquote_id(head)?;
+                return Ok("one document, by its id".to_string());
+            }
+            let shown = if head == "*" { usize::MAX } else { 50 };
+            cap = query.limit.unwrap_or(shown);
+            query
         }
-    }
-    if clauses.is_empty() || (cmd == "select" && !matches!(head, "" | "*")) {
-        return Ok("full scan".to_string());
-    }
-    if cmd == "select" {
-        let cap = query
-            .limit
-            .unwrap_or(if head == "*" { usize::MAX } else { 50 });
-        if let Some(order) = order_index(db, &query, cap)? {
-            return Ok(format!(
-                "index {}, order by {}{}{} (on {}): the first documents are read from the index in order, without sorting",
-                one_line(&order.name),
-                one_line(&order.field),
-                if order.desc { " desc" } else { "" },
-                one_line(&order.what),
-                one_line(&order.field)
-            ));
+        "scan" => {
+            prefix = scan_prefix_argument(head)?.0;
+            Query::parse(clauses)?
         }
+        "count" => {
+            let query = Query::parse(clauses)?;
+            if query.shapes_output() {
+                return Err(CommandError::Usage(COUNT_CLAUSES_USAGE));
+            }
+            if !head.is_empty() {
+                prefix = unquote_id(head)?;
+            }
+            query
+        }
+        "group" => parse_by(rest, GROUP_USAGE)?.1,
+        "distinct" => parse_by(rest, DISTINCT_USAGE)?.1,
+        "delete" if head.is_empty() && !clauses.is_empty() => delete_query(clauses)?,
+        "update" => match merge_arguments(rest) {
+            Some((json, clauses)) => merge_query(json, clauses)?.1,
+            None => return Err(CommandError::Usage(USAGE)),
+        },
+        _ => return Err(CommandError::Usage(USAGE)),
+    };
+    if let Some(order) = order_index(db, &query, cap)? {
+        return Ok(format!(
+            "index {}, order by {}{}{} (on {}): the first documents are read from the index in order, without sorting",
+            one_line(&order.name),
+            one_line(&order.field),
+            if order.desc { " desc" } else { "" },
+            one_line(&order.what),
+            one_line(&order.field)
+        ));
     }
     let ids = query.id_range(&prefix);
     Ok(match pick_index(db, &ids, &query)? {
@@ -2593,8 +2634,10 @@ const HELP: &str = r#"Available commands:
                          a document. A name or a field with a space is in quotes.
                          Example: index create by_age on age
 
-  explain <select|scan|count ...>
-                         Say which index a line with where would read, or full scan
+  explain <line>         Say which index a line with where would read, or full scan;
+                         changes nothing. It takes a select, scan, count, group by,
+                         distinct by, csv, delete where or update merge
+                         Example: explain delete where age < 18
 
   indexes                Show the indexes: name, field, unique, how many documents
 
