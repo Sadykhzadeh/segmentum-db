@@ -1436,6 +1436,59 @@ fn csv_value(value: &bson::Bson) -> String {
     }
 }
 
+/// The CSV of a listing. The columns are `_id` and then the fields in the order
+/// they are first seen, so a row is written with the columns there are when it
+/// comes, and those found after it are empty cells at its end.
+struct CsvTable {
+    columns: Vec<String>,
+    known: std::collections::HashSet<String>,
+    rows: String,
+    /// Where each row ends in `rows`, and how many columns it has.
+    ends: Vec<(usize, usize)>,
+}
+
+impl CsvTable {
+    fn new() -> CsvTable {
+        CsvTable {
+            columns: vec!["_id".to_string()],
+            known: ["_id".to_string()].into(),
+            rows: String::new(),
+            ends: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, doc: &bson::Document) {
+        for key in doc.keys() {
+            if !self.known.contains(key) {
+                self.known.insert(key.clone());
+                self.columns.push(key.clone());
+            }
+        }
+        for (i, column) in self.columns.iter().enumerate() {
+            if i > 0 {
+                self.rows.push(',');
+            }
+            if let Some(value) = doc.get(column) {
+                self.rows.push_str(&csv_cell(&csv_value(value)));
+            }
+        }
+        self.ends.push((self.rows.len(), self.columns.len()));
+    }
+
+    fn finish(self) -> String {
+        let header: Vec<String> = self.columns.iter().map(|c| csv_cell(c)).collect();
+        let mut out = header.join(",");
+        let mut start = 0;
+        for (end, columns) in self.ends {
+            out.push('\n');
+            out.push_str(&self.rows[start..end]);
+            out.extend(std::iter::repeat_n(',', self.columns.len() - columns));
+            start = end;
+        }
+        out
+    }
+}
+
 /// `csv select|scan|group|distinct ...`: what the command shows, as CSV with
 /// a header line, all of it (the 50 rows of the table do not apply; `limit`
 /// does). The columns of a document listing are `_id` and then the fields in
@@ -1476,52 +1529,37 @@ fn handle_csv(db: &Database, args: &str) -> Result<String, CommandError> {
                 Some(scan_prefix_argument(head)?.0.into_owned())
             };
             let query = Query::parse(clauses)?;
-            let mut rows: Vec<(SortKey, bson::RawDocumentBuf)> = Vec::new();
-            for item in candidates(db, prefix.as_deref(), &query)? {
-                let (_, doc) = item?;
-                if query.matches(&doc) {
-                    rows.push((query.sort_key(&doc), doc));
-                    if !query.is_ordered() && query.limit == Some(rows.len()) {
-                        break;
+            let mut table = CsvTable::new();
+            if !query.is_ordered() {
+                let mut left = query.limit.unwrap_or(usize::MAX);
+                for item in candidates(db, prefix.as_deref(), &query)? {
+                    let (_, doc) = item?;
+                    if query.matches(&doc) {
+                        table.add(&query.render(&doc)?);
+                        left -= 1;
+                        if left == 0 {
+                            break;
+                        }
                     }
                 }
-            }
-            if query.is_ordered() {
-                rows.sort_by(|a, b| query.compare_keys(&a.0, &b.0));
-            }
-            rows.truncate(query.limit.unwrap_or(usize::MAX));
-            let docs = rows
-                .iter()
-                .map(|(_, doc)| query.render(doc))
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut columns: Vec<String> = vec!["_id".to_string()];
-            for doc in &docs {
-                for key in doc.keys() {
-                    if !columns.contains(key) {
-                        columns.push(key.clone());
-                    }
+            } else if let Some(limit) = query.limit {
+                let (rows, _) = first_in_order(db, prefix.as_deref(), &query, limit, Ok)?;
+                for doc in rows {
+                    table.add(&query.render(&doc)?);
+                }
+            } else {
+                // Every match is held until the last one is found, but only
+                // what is shown of it.
+                let shown = |doc: bson::RawDocumentBuf| -> Result<_, CommandError> {
+                    let shown = query.render(&doc)?;
+                    Ok(bson::RawDocumentBuf::try_from(&shown).map_err(DbError::from)?)
+                };
+                let (rows, _) = first_in_order(db, prefix.as_deref(), &query, usize::MAX, shown)?;
+                for doc in rows {
+                    table.add(&bson::Document::try_from(&doc).map_err(DbError::from)?);
                 }
             }
-            let mut lines = vec![
-                columns
-                    .iter()
-                    .map(|c| csv_cell(c))
-                    .collect::<Vec<_>>()
-                    .join(","),
-            ];
-            for doc in &docs {
-                lines.push(
-                    columns
-                        .iter()
-                        .map(|c| {
-                            doc.get(c)
-                                .map_or_else(String::new, |v| csv_cell(&csv_value(v)))
-                        })
-                        .collect::<Vec<_>>()
-                        .join(","),
-                );
-            }
-            Ok(lines.join("\n"))
+            Ok(table.finish())
         }
         _ => Err(usage()),
     }
@@ -1935,6 +1973,51 @@ fn ordered_from_index(
     Ok(rows.into_iter().map(|(_, k, d)| (k, d)).collect())
 }
 
+/// The first `cap` of the matching documents in the order of the `order by`,
+/// each as `keep` makes it, and how many match. Only about twice as many as
+/// that are held at a time.
+fn first_in_order<T>(
+    db: &Database,
+    prefix: Option<&str>,
+    query: &Query,
+    cap: usize,
+    keep: impl Fn(bson::RawDocumentBuf) -> Result<T, CommandError>,
+) -> Result<(Vec<T>, usize), CommandError> {
+    // An indexed field: the first rows are read from the index, and how many
+    // documents match is known without reading them.
+    if prefix.is_none()
+        && let Some(order) = order_index(db, query, cap)?
+    {
+        let rows = ordered_from_index(db, query, &order, cap)?;
+        if !rows.is_empty() {
+            let rows = rows.into_iter().map(|(_, doc)| keep(doc));
+            return Ok((rows.collect::<Result<_, _>>()?, order.total));
+        }
+    }
+    let mut rows: Vec<(SortKey, T)> = Vec::new();
+    let mut total = 0usize;
+    // Stable: documents with equal keys stay in key order.
+    let cut = |rows: &mut Vec<(SortKey, T)>| {
+        rows.sort_by(|a, b| query.compare_keys(&a.0, &b.0));
+        rows.truncate(cap);
+    };
+    for item in candidates(db, prefix, query)? {
+        let (_, doc) = item?;
+        if !query.matches(&doc) {
+            continue;
+        }
+        total += 1;
+        rows.push((query.sort_key(&doc), keep(doc)?));
+        // Only the first `cap` are ever shown: sorted now and then, the rest
+        // are dropped, so the buffer stays about `cap` long.
+        if rows.len() >= cap.saturating_mul(2).max(64) {
+            cut(&mut rows);
+        }
+    }
+    cut(&mut rows);
+    Ok((rows.into_iter().map(|(_, doc)| doc).collect(), total))
+}
+
 /// The listing of `select` and `scan` when the line has clauses: the table of
 /// the documents that match, the first 50 unless the line has a `*` or a
 /// limit. The conditions are tested on the stored bytes, and only the
@@ -1954,55 +2037,28 @@ fn list_matching(
     let cap = query
         .limit
         .unwrap_or(if show_all { usize::MAX } else { DEFAULT_LIMIT });
-    let mut rows: Vec<(SortKey, bson::RawDocumentBuf)> = Vec::new();
-    let mut total = 0usize;
-    // `order by` an indexed field: the first rows are read from the index, and
-    // how many documents match is known without reading them.
-    let order = match prefix {
-        None => order_index(db, query, cap)?,
-        Some(_) => None,
-    };
-    if let Some(order) = order {
-        rows = ordered_from_index(db, query, &order, cap)?;
-        total = order.total;
-    }
-    let walk = if rows.is_empty() {
-        total = 0;
-        Some(candidates(db, prefix, query)?)
+    let (rows, total) = if ordered {
+        first_in_order(db, prefix, query, cap, Ok)?
     } else {
-        None
+        let mut rows = Vec::new();
+        let mut total = 0usize;
+        for item in candidates(db, prefix, query)? {
+            let (_, doc) = item?;
+            if query.matches(&doc) {
+                total += 1;
+                if rows.len() < cap {
+                    rows.push(doc);
+                }
+                if query.limit == Some(total) {
+                    break;
+                }
+            }
+        }
+        (rows, total)
     };
-    for item in walk.into_iter().flatten() {
-        let (_, doc) = item?;
-        if !query.matches(&doc) {
-            continue;
-        }
-        total += 1;
-        if ordered {
-            rows.push((query.sort_key(&doc), doc));
-            // Only the first `cap` are ever shown: sorted now and then, the
-            // rest are dropped, so the buffer stays about `cap` long.
-            if rows.len() >= cap.saturating_mul(2).max(64) {
-                rows.sort_by(|a, b| query.compare_keys(&a.0, &b.0));
-                rows.truncate(cap);
-            }
-        } else {
-            if rows.len() < cap {
-                rows.push((SortKey::Missing, doc));
-            }
-            if query.limit == Some(total) {
-                break;
-            }
-        }
-    }
-    if ordered {
-        // Stable: documents with equal keys stay in key order.
-        rows.sort_by(|a, b| query.compare_keys(&a.0, &b.0));
-        rows.truncate(cap);
-    }
     let shown = rows
         .iter()
-        .map(|(_, doc)| query.render(doc))
+        .map(|doc| query.render(doc))
         .collect::<Result<Vec<_>, _>>()?;
 
     let matching = if query.is_filtering() {
