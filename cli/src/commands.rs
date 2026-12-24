@@ -249,7 +249,7 @@ pub fn execute_command(db: &Database, line: &str) -> Result<String, CommandError
             no_arguments(rest, "verify")?;
             handle_verify(db)
         }
-        "help" => handle_help(),
+        "help" => handle_help(rest),
         // The prompt and a script take a lone `exit` before it gets here.
         "exit" => Err(CommandError::Usage("exit")),
         _ => Err(CommandError::Unknown(cmd.clone())),
@@ -2247,8 +2247,35 @@ fn describe_report(report: VerifyReport) -> Result<String, CommandError> {
     ))
 }
 
-fn handle_help() -> Result<String, CommandError> {
-    Ok(r#"Available commands:
+/// `help`: every command; `help <command>`: what the list says about that one.
+/// The entries of the list are its paragraphs, and each starts with the word
+/// it is about; the one on the clauses is found by their words.
+fn handle_help(topic: &str) -> Result<String, CommandError> {
+    let Some(word) = topic.split_whitespace().next() else {
+        return Ok(HELP.to_string());
+    };
+    let word = word.to_lowercase();
+    let heading = match word.as_str() {
+        "where" | "order" | "fields" | "limit" | "any" | "clauses" => "Clauses",
+        word => word,
+    };
+    let mut entries = HELP
+        .trim_start_matches("Available commands:\n")
+        .split("\n\n");
+    let entry = entries
+        .find(|entry| entry.starts_with("  ") && entry.split_whitespace().next() == Some(heading))
+        .ok_or_else(|| CommandError::Unknown(word.clone()))?;
+    let more = if heading != "Clauses"
+        && (entry.contains("where <conditions>") || entry.contains("clauses"))
+    {
+        "\n\nType 'help where' for the clauses."
+    } else {
+        ""
+    };
+    Ok(format!("{entry}{more}"))
+}
+
+const HELP: &str = r#"Available commands:
   insert <JSON>          Insert a new document
                          Example: insert {"name": "Alice", "age": 30}
 
@@ -2392,7 +2419,8 @@ fn handle_help() -> Result<String, CommandError> {
                          same without opening the file, so it also works on
                          a file that cannot be opened)
 
-  help                   Show this help message
+  help [<command>]       Show this help message, or only what it says about one
+                         command (help where: the clauses)
 
   exit                   Leave the REPL (or press Ctrl-D); in a script, stop
                          there without an error
@@ -2401,9 +2429,7 @@ Started with --read-only, the database is read, never written: insert, put, upda
 delete, import, compact, checkpoint, index create and index drop fail, the other
 commands work as usual.
 
-Note: Database files are created automatically when you specify --file <path>"#
-        .to_string())
-}
+Note: Database files are created automatically when you specify --file <path>"#;
 
 #[cfg(test)]
 mod tests {
