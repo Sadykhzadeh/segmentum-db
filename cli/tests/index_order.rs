@@ -68,15 +68,28 @@ fn compare(wild: bool, seed: u64, docs: u64) -> usize {
             d.insert("a", value(&mut rng, wild));
         }
         d.insert("j", n as i32);
+        // The same value, or none, in an embedded document; and a field that
+        // has no document in it to look into.
+        match d.get("a").cloned() {
+            Some(a) => d.insert("in", doc! { "a": a }),
+            None => d.insert("in", rng.below(2) as i32),
+        };
         with.put(d.clone()).unwrap();
         without.put(d).unwrap();
     }
     with.create_index("ia", IndexSpec::field("a")).unwrap();
+    with.create_index("inner", IndexSpec::field("in.a"))
+        .unwrap();
     if !wild {
         // Without arrays, documents and binary data the index gives the order,
         // so the comparison below is of the index path and not of two sorts.
         let said = run(&with, "explain select * order by a limit 5");
         assert!(said.starts_with("index ia, order by a"), "{said}");
+        let said = run(&with, "explain select * order by in.a desc limit 5");
+        assert!(
+            said.starts_with("index inner, order by in.a desc"),
+            "{said}"
+        );
     }
     let mut from_index = 0;
     for limit in [1, 2, 3, 5, 9, 20, 60, 1000] {
@@ -85,8 +98,12 @@ fn compare(wild: bool, seed: u64, docs: u64) -> usize {
                 let line = format!("{head} order by a{dir} limit {limit}");
                 assert_eq!(run(&with, &line), run(&without, &line), "{line}");
             }
-            let line = format!("select order by a{dir}");
-            assert_eq!(run(&with, &line), run(&without, &line), "{line}");
+            for line in [
+                format!("select order by a{dir}"),
+                format!("select * order by in.a{dir} limit {limit}"),
+            ] {
+                assert_eq!(run(&with, &line), run(&without, &line), "{line}");
+            }
             from_index += 1;
         }
     }

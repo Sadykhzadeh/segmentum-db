@@ -1755,13 +1755,13 @@ fn handle_explain(db: &Database, args: &str) -> Result<String, CommandError> {
             .limit
             .unwrap_or(if head == "*" { usize::MAX } else { 50 });
         if let Some((name, desc)) = order_index(db, &query, cap)? {
-            let field = query.order_field().map_or("", |(f, _)| f);
+            let field = query.order_field().map_or(String::new(), |(f, _)| f);
             return Ok(format!(
                 "index {}, order by {}{} (on {}): the first documents are read from the index in order, without sorting",
                 one_line(&name),
-                one_line(field),
+                one_line(&field),
                 if desc { " desc" } else { "" },
-                one_line(field)
+                one_line(&field)
             ));
         }
     }
@@ -1865,14 +1865,8 @@ fn ordered_from_index(
         if let Some((cut, sample)) = cut {
             rows.retain(|r| query.compare_keys(&r.1, &cut) != std::cmp::Ordering::Equal);
             let more = cap - rows.len();
-            // The value of the group at the cut, named as the index has it.
-            let field = query.order_field().map_or("", |(f, _)| f);
-            let value = sample
-                .get(field)
-                .ok()
-                .flatten()
-                .and_then(|v| bson::Bson::try_from(v).ok());
-            let Some(value) = value else {
+            // The value of the group at the cut.
+            let Some(value) = query.order_value(&sample) else {
                 return Ok(Vec::new());
             };
             for item in db

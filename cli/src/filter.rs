@@ -520,16 +520,16 @@ impl Query {
         self.expr.is_some()
     }
 
-    /// The field of the `order by` and whether it is `desc`, if it is the
-    /// name of one top-level field (the only kind an index can order).
-    pub fn order_field(&self) -> Option<(&str, bool)> {
+    /// The field of the `order by` as an index names it and whether it is
+    /// `desc`, if an index finds the same value there (see [`index_path`]).
+    pub fn order_field(&self) -> Option<(String, bool)> {
         let order = self.order.as_ref()?;
-        match order.path.as_slice() {
-            [name] if !name.contains('.') && name.parse::<usize>().is_err() => {
-                Some((name.as_str(), order.desc))
-            }
-            _ => None,
-        }
+        Some((index_path(&order.path)?, order.desc))
+    }
+
+    /// The value the document has in the field of the `order by`.
+    pub fn order_value(&self, doc: &RawDocument) -> Option<Bson> {
+        lookup(doc, &self.order.as_ref()?.path).and_then(to_bson)
     }
 
     /// Whether the matches have to be ordered, and so all kept.
@@ -1124,10 +1124,7 @@ impl Condition {
     /// Whether this is a condition on the field that an index calls `path`,
     /// and both find the same value there.
     fn is_on(&self, path: &str) -> bool {
-        self.path
-            .iter()
-            .all(|name| !name.contains('.') && name.parse::<usize>().is_err())
-            && self.path.join(".") == path
+        index_path(&self.path).is_some_and(|mine| mine == path)
     }
 
     /// The value the field has if this is an `=` with one that an index finds.
@@ -1171,6 +1168,13 @@ impl Condition {
             Op::Ge => ordering(found, &self.value).is_some_and(Ordering::is_ge),
         }
     }
+}
+
+/// The path as an index on the field names it, if there can be one: an index
+/// does not follow a position in an array, and does not find a name with a dot.
+fn index_path(path: &[String]) -> Option<String> {
+    let plain = |name: &String| !name.contains('.') && name.parse::<usize>().is_err();
+    path.iter().all(plain).then(|| path.join("."))
 }
 
 /// The value at a path: a name is a field of a document, or a position
