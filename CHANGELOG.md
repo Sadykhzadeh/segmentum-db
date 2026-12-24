@@ -44,6 +44,7 @@ The library's changes are additions, one of them a new `DbError` variant (the en
 - `info` says how many bytes this open cut off the end of the file and where they were saved, and no longer that the database is in good shape then; the only trace was a warning in the log, which `SEGMENTUM_LOG` can turn off.
 - `quit` and `q`, and a mistyped `exit`, are answered with `did you mean 'exit'?`, where `quit` was answered with `put` and `exti` with nothing; `exit` with an argument says how it is written.
 - `help <command>` prints the part of the help about that command, and `help where` the one on the clauses; the word was ignored and the whole help of more than a hundred lines printed.
+- `csv distinct by` writes `""` for null, a missing field and an empty string, where it wrote a blank line, which many CSV readers skip and the value with it.
 
 - `index create <name> on <field> [unique]`, `index drop <name>` and `indexes` manage the library's secondary indexes. A unique index that cannot be created names the two documents that have the same value; both commands that change an index are refused under `--read-only`.
 - `where` takes `<field> any (<conditions>)`, true when an item of the array in the field is a document that the conditions match, all on the same item (`items any (sku = "a" and qty >= 5)`); it nests, and items that are not documents never match.

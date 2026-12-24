@@ -1438,6 +1438,9 @@ fn handle_csv(db: &Database, args: &str) -> Result<String, CommandError> {
                 let value = value.map_or_else(String::new, |v| csv_cell(&csv_value(&v)));
                 lines.push(if counts {
                     format!("{value},{n}")
+                } else if value.is_empty() {
+                    // Many readers skip a blank line, and the value with it.
+                    "\"\"".to_string()
                 } else {
                     value
                 });

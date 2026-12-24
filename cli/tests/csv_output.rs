@@ -73,3 +73,18 @@ fn it_refuses_what_it_cannot_list() {
         assert!(execute_command(&db, line).is_err(), "{line}");
     }
 }
+
+#[test]
+fn an_empty_distinct_value_is_not_a_blank_line() {
+    let (db, _dir) = open();
+    db.put(doc! { "_id": "c/1", "nothing": "" }).unwrap();
+    assert_eq!(
+        run(&db, "csv distinct by nothing"),
+        "value\n\"\"\n\"\"\n\"\""
+    );
+    // Beside a count the empty cell is not alone on its line.
+    assert_eq!(
+        run(&db, "csv group by nothing"),
+        "value,documents\n,1\n,1\n,2"
+    );
+}
