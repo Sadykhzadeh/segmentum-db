@@ -1,6 +1,6 @@
 use segmentum::{
     Database, DbError, IndexSpec, MAX_BATCH_BYTES, MAX_DOCUMENT_SIZE, MAX_ID_LENGTH, ProblemKind,
-    VerifyReport, WriteBatch,
+    SnapshotStatus, VerifyReport, WriteBatch,
 };
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
@@ -52,6 +52,10 @@ pub enum CommandError {
     /// A `delete where` or `update merge` matches more documents than one
     /// commit takes; nothing was changed.
     TooMany(String),
+    /// `verify` found the log sound and an index snapshot beside it that
+    /// `open` would use and that is not the state of the log; this is where
+    /// they differ.
+    Snapshot(String),
 }
 
 /// What an error says, with control characters in it (an id, a path, a word of
@@ -107,6 +111,10 @@ impl std::fmt::Display for Plain<'_> {
             CommandError::Condition(reason) => write!(f, "Invalid condition: {reason}"),
             CommandError::Index(reason) => f.write_str(reason),
             CommandError::TooMany(reason) => f.write_str(reason),
+            CommandError::Snapshot(reason) => write!(
+                f,
+                "the index snapshot does not agree with the log, and a database opened with it has the wrong documents: {reason}. Every checksum of the log verified, so nothing is lost: close the database, delete the .index file beside it and open it again, and do not compact before that"
+            ),
         }
     }
 }
@@ -2176,11 +2184,21 @@ fn describe_report(report: VerifyReport) -> Result<String, CommandError> {
         }
         .into());
     }
+    let snapshot = match report.snapshot {
+        SnapshotStatus::Disagrees { reason } => return Err(CommandError::Snapshot(reason)),
+        SnapshotStatus::Agrees { entries, .. } => format!(
+            "agrees with the log ({entries} {})",
+            if entries == 1 { "id" } else { "ids" }
+        ),
+        SnapshotStatus::Ignored { reason } => format!("not one that open uses: {reason}"),
+        _ => "none".to_string(),
+    };
     Ok(format!(
         "Verification:\n\
          ├─ Format version: {}\n\
          ├─ Frames: {} ({} operations: {} puts, {} deletes)\n\
          ├─ Verified: {} of {} bytes\n\
+         ├─ Index snapshot: {snapshot}\n\
          └─ ✓ Every checksum verified",
         report.format_version,
         report.frames,
@@ -2330,7 +2348,8 @@ fn handle_help() -> Result<String, CommandError> {
                          file of one JSON document per line, not a pipe); an _id replaces
                          the document stored under it. A bad line imports nothing
 
-  verify                 Check the header and every checksum in the file
+  verify                 Check the header and every checksum in the file, and that
+                         the index snapshot beside it agrees with the log
                          Reports the first problem found; changes nothing
                          (From the shell, `--file <path> --verify` does the
                          same without opening the file, so it also works on
