@@ -720,6 +720,87 @@ pub struct IndexChoice {
     pub what: String,
 }
 
+/// The ids a line has to look at. Ids are ordered by their bytes, and the
+/// primary index of the database has them in that order.
+#[derive(Debug, Clone)]
+pub struct IdRange {
+    low: Bound<String>,
+    high: Bound<String>,
+    /// The conditions on `_id` that narrowed it, as `explain` shows them.
+    pub what: Vec<String>,
+}
+
+impl IdRange {
+    /// The ids that start with `prefix`; every id for an empty one.
+    fn prefixed(prefix: &str) -> IdRange {
+        let mut range = IdRange {
+            low: Bound::Unbounded,
+            high: Bound::Unbounded,
+            what: Vec::new(),
+        };
+        if !prefix.is_empty() {
+            range.narrow(Bound::Included(prefix.to_string()), prefix_end(prefix));
+        }
+        range
+    }
+
+    /// Keeps the ids that are within these bounds too.
+    fn narrow(&mut self, low: Bound<String>, high: Bound<String>) {
+        fn start(bound: &Bound<String>) -> Option<(&str, bool)> {
+            match bound {
+                Bound::Included(id) => Some((id, false)),
+                Bound::Excluded(id) => Some((id, true)),
+                Bound::Unbounded => None,
+            }
+        }
+        if start(&low) > start(&self.low) {
+            self.low = low;
+        }
+        let ends_earlier = match (&high, &self.high) {
+            (Bound::Unbounded, _) => false,
+            (_, Bound::Unbounded) => true,
+            (Bound::Included(new), Bound::Included(old) | Bound::Excluded(old)) => new < old,
+            (Bound::Excluded(new), Bound::Included(old) | Bound::Excluded(old)) => new <= old,
+        };
+        if ends_earlier {
+            self.high = high;
+        }
+    }
+
+    /// Whether no id is outside it.
+    pub fn is_all(&self) -> bool {
+        matches!(
+            (&self.low, &self.high),
+            (Bound::Unbounded, Bound::Unbounded)
+        )
+    }
+
+    pub fn bounds(&self) -> (Bound<&str>, Bound<&str>) {
+        (
+            self.low.as_ref().map(String::as_str),
+            self.high.as_ref().map(String::as_str),
+        )
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        std::ops::RangeBounds::<str>::contains(&self.bounds(), id)
+    }
+}
+
+/// The end of the strings that start with `prefix`: the prefix with its last
+/// character replaced by the next one, without the characters that have none.
+fn prefix_end(prefix: &str) -> Bound<String> {
+    let mut end = prefix.to_string();
+    while let Some(last) = end.pop() {
+        // The range steps over the surrogates, which are not characters.
+        if let Some(next) = (last..=char::MAX).nth(1) {
+            end.push(next);
+            return Bound::Excluded(end);
+        }
+    }
+    Bound::Unbounded
+}
+
 /// The kinds the index and the conditions order alike, each with the lowest and
 /// highest key of the kind (an end that is not a key of the kind is excluded).
 fn kind_range(value: &Bson) -> Option<(Bound<Bson>, Bound<Bson>)> {
@@ -758,6 +839,53 @@ fn same_kind(a: &Bson, b: &Bson) -> bool {
 }
 
 impl Query {
+    /// The conditions that every matching document satisfies: those that are
+    /// `and`ed at the top level.
+    fn required(&self) -> Vec<&Condition> {
+        match &self.expr {
+            Some(Expr::Cond(c)) => vec![c],
+            Some(Expr::And(parts)) => parts
+                .iter()
+                .filter_map(|p| match p {
+                    Expr::Cond(c) => Some(c),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The ids that start with `prefix` and that the required conditions on
+    /// `_id` leave. A document whose `_id` is an ObjectId is stored under its
+    /// hex digits, which are in the order of its bytes. The string of the same
+    /// digits is stored there too and is not equal to it, but that is for the
+    /// `where` to say, which is tested on every document of the range.
+    pub fn id_range(&self, prefix: &str) -> IdRange {
+        let mut range = IdRange::prefixed(prefix);
+        for c in self.required() {
+            if c.path != ["_id"] {
+                continue;
+            }
+            let id = match &c.value {
+                Bson::String(id) => id.clone(),
+                Bson::ObjectId(id) => id.to_hex(),
+                _ => continue,
+            };
+            let (op, low, high) = match c.op {
+                Op::Eq => ("=", Bound::Included(id.clone()), Bound::Included(id)),
+                Op::Lt => ("<", Bound::Unbounded, Bound::Excluded(id)),
+                Op::Le => ("<=", Bound::Unbounded, Bound::Included(id)),
+                Op::Gt => (">", Bound::Excluded(id), Bound::Unbounded),
+                Op::Ge => (">=", Bound::Included(id), Bound::Unbounded),
+                Op::Prefix => ("prefix", Bound::Included(id.clone()), prefix_end(&id)),
+                Op::Ne | Op::Exists | Op::Contains => continue,
+            };
+            range.narrow(low, high);
+            range.what.push(format!("{op} {}", c.value));
+        }
+        range
+    }
+
     /// The indexes that can narrow the `where`, with the range of each.
     ///
     /// Only the tests that are `and`ed at the top level are looked at (`a = 1
@@ -771,17 +899,7 @@ impl Query {
     /// value's own kind, since the index orders every kind and the test
     /// matches only the same one.
     pub fn index_choices(&self, indexes: &[IndexInfo]) -> Vec<IndexChoice> {
-        let conditions: Vec<&Condition> = match &self.expr {
-            Some(Expr::Cond(c)) => vec![c],
-            Some(Expr::And(parts)) => parts
-                .iter()
-                .filter_map(|p| match p {
-                    Expr::Cond(c) => Some(c),
-                    _ => None,
-                })
-                .collect(),
-            _ => return Vec::new(),
-        };
+        let conditions = self.required();
         let mut choices = Vec::new();
         for index in indexes {
             // A compound index holds only the documents that have every one of

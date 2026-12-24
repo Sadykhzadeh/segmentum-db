@@ -6,7 +6,9 @@ use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use tabled::{Table, Tabled, settings::Style};
 
-use crate::filter::{Groups, IndexChoice, Query, SortKey, parse_by, same_value, split_clauses};
+use crate::filter::{
+    Groups, IdRange, IndexChoice, Query, SortKey, parse_by, same_value, split_clauses,
+};
 
 /// Why a command line was not carried out. New kinds of failure may be added
 /// in a minor release.
@@ -1598,13 +1600,21 @@ type Source = Box<dyn Iterator<Item = Result<(String, bson::RawDocumentBuf), DbE
 /// to read than the file from the start, which is read in one sweep.
 const INDEX_SHARE: usize = 5;
 
-/// The index a `where` on the documents with a prefix can start from, if there
-/// is one and its range is small enough to pay: an equality is preferred to a
+/// How many documents have an id in the range.
+fn count_ids(db: &Database, ids: &IdRange) -> usize {
+    if ids.is_all() {
+        db.count()
+    } else {
+        db.range(ids.bounds()).len()
+    }
+}
+
+/// The index a `where` on the documents of `ids` can start from, if there is one and its range is small enough to pay: an equality is preferred to a
 /// range. Gives the index and the number of documents in its range, which is
 /// counted in the index and not copied out of it.
 fn pick_index(
     db: &Database,
-    prefix: &str,
+    ids: &IdRange,
     query: &Query,
 ) -> Result<Option<(IndexChoice, usize)>, DbError> {
     let choices = query.index_choices(&db.indexes());
@@ -1613,11 +1623,7 @@ fn pick_index(
     }
     let first = choices.iter().position(|c| c.what.starts_with('='));
     let order = first.into_iter().chain(0..choices.len());
-    let total = if prefix.is_empty() {
-        db.count()
-    } else {
-        db.count_prefix(prefix)
-    };
+    let total = count_ids(db, ids);
     for at in order {
         let choice = &choices[at];
         let count = db.count_index(&choice.name, choice.bounds.clone())?;
@@ -1628,21 +1634,22 @@ fn pick_index(
     Ok(None)
 }
 
-/// The documents `where` has to look at, in key order. Through an index only
-/// the documents in its range are read, and they are put in key order so that
-/// the result is the one a full scan gives.
+/// The documents `where` has to look at, in key order: those whose id has the
+/// prefix and is in the range that the conditions on `_id` leave. Through an
+/// index only the documents in its range are read, and they are put in key
+/// order so that the result is the one a full scan gives.
 fn candidates(db: &Database, prefix: Option<&str>, query: &Query) -> Result<Source, CommandError> {
-    let prefix = prefix.unwrap_or("");
-    if let Some((choice, _)) = pick_index(db, prefix, query)? {
+    let ids = query.id_range(prefix.unwrap_or(""));
+    if let Some((choice, _)) = pick_index(db, &ids, query)? {
         let mut docs = db
             .scan_index(&choice.name, choice.bounds.clone())?
             .raw()
-            .filter(|item| item.as_ref().map_or(true, |(id, _)| id.starts_with(prefix)))
+            .filter(|item| item.as_ref().map_or(true, |(id, _)| ids.contains(id)))
             .collect::<Result<Vec<_>, DbError>>()?;
         docs.sort_by(|a, b| a.0.cmp(&b.0));
         return Ok(Box::new(docs.into_iter().map(Ok)));
     }
-    Ok(Box::new(db.scan_prefix(prefix).raw()))
+    Ok(Box::new(db.range(ids.bounds()).raw()))
 }
 
 /// `explain select|scan|count ...`: how the line would find its documents.
@@ -1693,13 +1700,20 @@ fn handle_explain(db: &Database, args: &str) -> Result<String, CommandError> {
             ));
         }
     }
-    Ok(match pick_index(db, &prefix, &query)? {
+    let ids = query.id_range(&prefix);
+    Ok(match pick_index(db, &ids, &query)? {
         Some((choice, count)) => format!(
             "index {}, {} (on {}): {} of {} documents are read, and the other conditions are tested on each",
             one_line(&choice.name),
             one_line(&choice.what),
             one_line(&choice.field),
             count,
+            db.count()
+        ),
+        None if !ids.what.is_empty() => format!(
+            "primary index, {} (on _id): {} of {} documents are read, and the other conditions are tested on each",
+            one_line(&ids.what.join(" and ")),
+            count_ids(db, &ids),
             db.count()
         ),
         None => "full scan".to_string(),
@@ -2391,7 +2405,8 @@ const HELP: &str = r#"Available commands:
   (the first 50, or N with a limit); with * and no limit, every match is.
   A where that is and-ed at the top level and holds field = value or a range on a
   field with an index reads only that range of the index (explain select where ...
-  says which index, or full scan); the result is the one a full scan gives.
+  says which index, or full scan); the result is the one a full scan gives. The
+  same goes for _id with =, a range or prefix, which needs no index of its own.
   fields shows only _id and the fields listed, each under the name you wrote
   (select <id> fields a, b.c shows one document so). limit N stops after N matches,
   or, with order by, keeps the first N after the ordering; it replaces the default
