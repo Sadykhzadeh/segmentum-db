@@ -1609,6 +1609,17 @@ fn count_ids(db: &Database, ids: &IdRange) -> usize {
     }
 }
 
+/// How many documents are in the range of the index.
+fn count_range(db: &Database, choice: &IndexChoice) -> Result<usize, DbError> {
+    if choice.fixed.is_empty() {
+        db.count_index(&choice.name, choice.bounds.clone())
+    } else {
+        let bounds = choice.bounds.clone();
+        let range = db.scan_index_prefixed(&choice.name, &choice.fixed, bounds)?;
+        Ok(range.len())
+    }
+}
+
 /// The index a `where` on the documents of `ids` can start from, if there is
 /// one whose range is small enough to pay: the one with the fewest documents
 /// in its range. Gives the index and that number, which is counted in the
@@ -1625,7 +1636,7 @@ fn pick_index(
     let total = count_ids(db, ids);
     let mut best: Option<(IndexChoice, usize)> = None;
     for choice in choices {
-        let count = db.count_index(&choice.name, choice.bounds.clone())?;
+        let count = count_range(db, &choice)?;
         if count * INDEX_SHARE <= total && best.as_ref().is_none_or(|(_, least)| count < *least) {
             best = Some((choice, count));
         }
@@ -1644,7 +1655,7 @@ fn candidates<'a>(
 ) -> Result<Source<'a>, CommandError> {
     let ids = query.id_range(prefix.unwrap_or(""));
     if let Some((choice, _)) = pick_index(db, &ids, query)? {
-        let range = db.scan_index(&choice.name, choice.bounds)?;
+        let range = db.scan_index_prefixed(&choice.name, &choice.fixed, choice.bounds)?;
         if choice.one_value && ids.is_all() {
             // The documents of one value are in key order in the index.
             return Ok(Box::new(range.raw()));

@@ -710,11 +710,13 @@ pub fn same_value(path: &[String], a: &RawDocument, b: &RawDocument) -> bool {
 }
 
 /// An index that can give a superset of the documents a `where` matches: the
-/// documents whose indexed value is within `bounds`.
+/// documents whose indexed value is within `bounds`. In a compound index the
+/// fields before that value have the values `fixed`.
 #[derive(Debug, Clone)]
 pub struct IndexChoice {
     pub name: String,
     pub field: String,
+    pub fixed: Vec<Bson>,
     pub bounds: (Bound<Bson>, Bound<Bson>),
     /// `=` or the range, as it is shown by `explain`.
     pub what: String,
@@ -892,102 +894,117 @@ impl Query {
 
     /// The indexes that can narrow the `where`, with the range of each.
     ///
-    /// Only the tests that are `and`ed at the top level are looked at (`a = 1
-    /// and (b = 2 or c = 3)` can use an index on `a`), and the whole `where`
-    /// is tested again on every document the index returns, so a range only
-    /// has to hold every document that matches: it may hold others. A field is
-    /// matched with an index only if both read it alike: a path of document
-    /// fields (not a position in an array, which the index does not follow,
-    /// and no name with a dot), compared with a number, string, boolean, date,
-    /// ObjectId or, for `=`, null. For an order test the range is kept to the
-    /// value's own kind, since the index orders every kind and the test
-    /// matches only the same one.
+    /// Only the required conditions are looked at (`a = 1 and (b = 2 or c =
+    /// 3)` can use an index on `a`), and the whole `where` is tested again on
+    /// every document the index returns, so a range only has to hold every
+    /// document that matches: it may hold others. A field is matched with an
+    /// index only if both read it alike: a path of document fields (not a
+    /// position in an array, which the index does not follow, and no name with
+    /// a dot), compared with a number, string, boolean, date, ObjectId or, for
+    /// `=`, null.
+    ///
+    /// A compound index is ordered by its first field, then by the second and
+    /// so on: the fields that have an `=`, from the first on, and a range on
+    /// the one after them are one run of it. It holds only the documents that
+    /// have every one of its fields, so each of the others must have a
+    /// condition that a document without the field does not satisfy.
     pub fn index_choices(&self, indexes: &[IndexInfo]) -> Vec<IndexChoice> {
-        let conditions = self.required();
+        let required = self.required();
+        let on = |path: &str| -> Vec<&Condition> {
+            let mine = required.iter().filter(|c| c.is_on(path));
+            mine.copied().collect()
+        };
         let mut choices = Vec::new();
         for index in indexes {
-            // A compound index holds only the documents that have every one of
-            // its fields, so its first field alone does not find them all.
-            if index.spec.paths().len() != 1 {
+            let paths = index.spec.paths();
+            let mut fixed: Vec<Bson> = paths
+                .iter()
+                .map_while(|path| on(path).into_iter().find_map(Condition::fixed))
+                .collect();
+            let rest = &paths[fixed.len()..];
+            let present = |path: &String| on(path).iter().any(|c| c.op != Op::Ne);
+            if paths.len() > 1 && !rest.iter().all(present) {
                 continue;
             }
-            let on = |c: &Condition| {
-                c.path
-                    .iter()
-                    .all(|name| !name.contains('.') && name.parse::<usize>().is_err())
-                    && c.path.join(".") == index.spec.path()
-            };
-            let mine: Vec<&Condition> = conditions.iter().copied().filter(|c| on(c)).collect();
-            if let Some(eq) = mine.iter().find(|c| {
-                c.op == Op::Eq && (c.value == Bson::Null || kind_range(&c.value).is_some())
-            }) {
-                choices.push(IndexChoice {
-                    name: index.name.clone(),
-                    field: index.spec.path().to_string(),
-                    bounds: (
-                        Bound::Included(eq.value.clone()),
-                        Bound::Included(eq.value.clone()),
-                    ),
-                    what: format!("= {}", eq.value),
-                    one_value: true,
-                });
-                continue;
+            let equal: Vec<String> = fixed.iter().map(Bson::to_string).collect();
+            let mut what = Vec::new();
+            if !equal.is_empty() {
+                what.push(format!("= {}", equal.join(", ")));
             }
-            let ranged = |c: &&&Condition| {
-                matches!(c.op, Op::Lt | Op::Le | Op::Gt | Op::Ge) && kind_range(&c.value).is_some()
-            };
-            let Some(first) = mine.iter().find(ranged) else {
-                continue;
-            };
-            let Some((mut low, mut high)) = kind_range(&first.value) else {
-                continue;
-            };
-            let (mut has_low, mut has_high) = (false, false);
-            let mut shown = Vec::new();
-            for c in mine.iter().filter(ranged) {
-                if !same_kind(&c.value, &first.value) {
-                    continue;
+            let bounds = match rest.first() {
+                None => {
+                    let last = fixed.pop().unwrap_or(Bson::Null);
+                    (Bound::Included(last.clone()), Bound::Included(last))
                 }
-                match c.op {
-                    Op::Gt | Op::Ge if !has_low => {
-                        has_low = true;
-                        shown.push(format!(
-                            "{} {}",
-                            if c.op == Op::Gt { ">" } else { ">=" },
-                            c.value
-                        ));
-                        low = if c.op == Op::Gt {
-                            Bound::Excluded(c.value.clone())
-                        } else {
-                            Bound::Included(c.value.clone())
-                        };
+                Some(path) => match range_of(&on(path)) {
+                    Some((bounds, shown)) => {
+                        what.push(format!("range {shown}"));
+                        bounds
                     }
-                    Op::Lt | Op::Le if !has_high => {
-                        has_high = true;
-                        shown.push(format!(
-                            "{} {}",
-                            if c.op == Op::Lt { "<" } else { "<=" },
-                            c.value
-                        ));
-                        high = if c.op == Op::Lt {
-                            Bound::Excluded(c.value.clone())
-                        } else {
-                            Bound::Included(c.value.clone())
-                        };
-                    }
-                    _ => {}
-                }
-            }
+                    None if fixed.is_empty() => continue,
+                    None => (Bound::Unbounded, Bound::Unbounded),
+                },
+            };
             choices.push(IndexChoice {
                 name: index.name.clone(),
-                field: index.spec.path().to_string(),
-                bounds: (low, high),
-                what: format!("range {}", shown.join(" and ")),
-                one_value: false,
+                field: paths.join(", "),
+                fixed,
+                bounds,
+                what: what.join(" and "),
+                one_value: rest.is_empty(),
             });
         }
         choices
     }
+}
+
+/// The range that the order tests among `conditions`, all on one field, leave
+/// of its values, and the tests as `explain` shows them. It is kept to the
+/// kind of the first test's value, since an index orders every kind and a test
+/// matches only the same one.
+fn range_of(conditions: &[&Condition]) -> Option<((Bound<Bson>, Bound<Bson>), String)> {
+    let ranged = |c: &&&Condition| {
+        matches!(c.op, Op::Lt | Op::Le | Op::Gt | Op::Ge) && kind_range(&c.value).is_some()
+    };
+    let first = conditions.iter().find(ranged)?;
+    let (mut low, mut high) = kind_range(&first.value)?;
+    let (mut has_low, mut has_high) = (false, false);
+    let mut shown = Vec::new();
+    for c in conditions.iter().filter(ranged) {
+        if !same_kind(&c.value, &first.value) {
+            continue;
+        }
+        match c.op {
+            Op::Gt | Op::Ge if !has_low => {
+                has_low = true;
+                shown.push(format!(
+                    "{} {}",
+                    if c.op == Op::Gt { ">" } else { ">=" },
+                    c.value
+                ));
+                low = if c.op == Op::Gt {
+                    Bound::Excluded(c.value.clone())
+                } else {
+                    Bound::Included(c.value.clone())
+                };
+            }
+            Op::Lt | Op::Le if !has_high => {
+                has_high = true;
+                shown.push(format!(
+                    "{} {}",
+                    if c.op == Op::Lt { "<" } else { "<=" },
+                    c.value
+                ));
+                high = if c.op == Op::Lt {
+                    Bound::Excluded(c.value.clone())
+                } else {
+                    Bound::Included(c.value.clone())
+                };
+            }
+            _ => {}
+        }
+    }
+    Some(((low, high), shown.join(" and ")))
 }
 
 /// What a document is ordered by: see [`Query::compare_keys`]. Kinds are
@@ -1077,6 +1094,21 @@ fn is_ordered(value: &Bson) -> bool {
 }
 
 impl Condition {
+    /// Whether this is a condition on the field that an index calls `path`,
+    /// and both find the same value there.
+    fn is_on(&self, path: &str) -> bool {
+        self.path
+            .iter()
+            .all(|name| !name.contains('.') && name.parse::<usize>().is_err())
+            && self.path.join(".") == path
+    }
+
+    /// The value the field has if this is an `=` with one that an index finds.
+    fn fixed(&self) -> Option<Bson> {
+        let found = self.value == Bson::Null || kind_range(&self.value).is_some();
+        (self.op == Op::Eq && found).then(|| self.value.clone())
+    }
+
     fn matches(&self, doc: &RawDocument) -> bool {
         let found = lookup(doc, &self.path);
         match self.op {
