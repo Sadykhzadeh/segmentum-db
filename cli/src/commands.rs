@@ -1812,8 +1812,12 @@ fn handle_explain(db: &Database, args: &str) -> Result<String, CommandError> {
             query
         }
         "scan" => {
-            prefix = scan_prefix_argument(head)?.0;
-            Query::parse(clauses)?
+            let show_all;
+            (prefix, show_all) = scan_prefix_argument(head)?;
+            let query = Query::parse(clauses)?;
+            let shown = if csv || show_all { usize::MAX } else { 50 };
+            cap = query.limit.unwrap_or(shown);
+            query
         }
         "count" => {
             let query = Query::parse(clauses)?;
@@ -1834,7 +1838,15 @@ fn handle_explain(db: &Database, args: &str) -> Result<String, CommandError> {
         },
         _ => return Err(CommandError::Usage(USAGE)),
     };
-    if let Some(order) = order_index(db, &query, cap)? {
+    if let Some(ids) = order_ids(db, &prefix, &query, cap) {
+        return Ok(format!(
+            "primary index, order by _id{}: the first documents are read in the order of the ids, without sorting",
+            if ids.desc { " desc" } else { "" }
+        ));
+    }
+    if prefix.is_empty()
+        && let Some(order) = order_index(db, &query, cap)?
+    {
         return Ok(format!(
             "index {}, order by {}{}{} (on {}): the first documents are read from the index in order, without sorting",
             one_line(&order.name),
@@ -1862,6 +1874,74 @@ fn handle_explain(db: &Database, args: &str) -> Result<String, CommandError> {
         ),
         None => "full scan".to_string(),
     })
+}
+
+/// The ids of an `order by _id` whose first `cap` documents can be found
+/// without reading all of them.
+struct OrderedIds {
+    /// Every id of the line, in key order, with the size of its document.
+    all: Vec<(String, u32)>,
+    desc: bool,
+}
+
+/// Whether an `_id` stored under this key can be an ObjectId, which is stored
+/// under its hex digits. It can be the string of the same digits too.
+fn may_be_object_id(id: &str) -> bool {
+    id.len() == 24 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The ids to read an `order by _id` from, when nothing is filtered. The sort
+/// puts the strings before the ObjectIds, and the keys have them mixed, by
+/// their bytes. What a key of 24 hex digits is, only the document says: with
+/// `desc` those are read from the last one down until there are enough
+/// ObjectIds, and without it there have to be enough keys that are strings for
+/// sure, or everything would be read to find that there are no more.
+fn order_ids(db: &Database, prefix: &str, query: &Query, cap: usize) -> Option<OrderedIds> {
+    let desc = query.order_by_id()?;
+    if cap == usize::MAX || query.is_filtering() {
+        return None;
+    }
+    let ids = query.id_range(prefix);
+    let all: Vec<_> = db.range(ids.bounds()).ids_and_sizes().collect();
+    let strings = || all.iter().filter(|(id, _)| !may_be_object_id(id));
+    if !desc && strings().take(cap).count() < cap.min(all.len()) {
+        return None;
+    }
+    Some(OrderedIds { all, desc })
+}
+
+/// The first `cap` documents of the ids that [`order_ids`] found, as the sort
+/// would list them.
+fn ordered_by_id(
+    db: &Database,
+    ids: OrderedIds,
+    cap: usize,
+) -> Result<Vec<bson::RawDocumentBuf>, DbError> {
+    let is_object_id = |doc: &bson::RawDocumentBuf| {
+        matches!(doc.get("_id"), Ok(Some(bson::RawBsonRef::ObjectId(_))))
+    };
+    // Those of the two kinds that come first among `ids`, `most` of them.
+    let of_kind = |ids: Vec<(String, u32)>, object_ids: bool, most: usize| {
+        read_in_groups(db, ids)
+            .filter(|item| {
+                let kind = item.as_ref().map(|(_, doc)| is_object_id(doc));
+                kind.map_or(true, |kind| kind == object_ids)
+            })
+            .take(most)
+            .map(|item| item.map(|(_, doc)| doc))
+            .collect::<Result<Vec<_>, DbError>>()
+    };
+    let OrderedIds { mut all, desc } = ids;
+    if !desc {
+        return of_kind(all, false, cap);
+    }
+    all.reverse();
+    let hex = all.iter().filter(|(id, _)| may_be_object_id(id));
+    let mut rows = of_kind(hex.cloned().collect(), true, cap)?;
+    if rows.len() < cap {
+        rows.extend(of_kind(all, false, cap - rows.len())?);
+    }
+    Ok(rows)
 }
 
 /// An index whose range holds the documents that match, in the order of the
@@ -2024,6 +2104,11 @@ fn first_in_order<T>(
     cap: usize,
     keep: impl Fn(bson::RawDocumentBuf) -> Result<T, CommandError>,
 ) -> Result<(Vec<T>, usize), CommandError> {
+    if let Some(ids) = order_ids(db, prefix.unwrap_or(""), query, cap) {
+        let total = ids.all.len();
+        let rows = ordered_by_id(db, ids, cap)?.into_iter().map(keep);
+        return Ok((rows.collect::<Result<_, _>>()?, total));
+    }
     // An indexed field: the first rows are read from the index, and how many
     // documents match is known without reading them.
     if prefix.is_none()

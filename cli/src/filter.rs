@@ -527,6 +527,12 @@ impl Query {
         Some((index_path(&order.path)?, order.desc))
     }
 
+    /// Whether the `order by` is `desc`, if it is by `_id`.
+    pub fn order_by_id(&self) -> Option<bool> {
+        let order = self.order.as_ref()?;
+        (order.path == ["_id"]).then_some(order.desc)
+    }
+
     /// The range that the `where` leaves of the values of the `order by` field,
     /// with its conditions as `explain` shows them, if it is an `=` or a range
     /// on that field and nothing else, so that the documents in this range of
