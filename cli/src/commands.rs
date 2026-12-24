@@ -2165,6 +2165,13 @@ fn list_matching(
         .unwrap_or(if show_all { usize::MAX } else { DEFAULT_LIMIT });
     let (rows, total) = if ordered {
         first_in_order(db, prefix, query, cap, Ok)?
+    } else if !query.is_filtering() {
+        // Every document matches, and how many there are is known without
+        // reading them.
+        let scan = db.range(query.id_range(prefix.unwrap_or("")).bounds());
+        let total = scan.len().min(query.limit.unwrap_or(usize::MAX));
+        let rows = scan.raw().take(cap).map(|item| item.map(|(_, doc)| doc));
+        (rows.collect::<Result<Vec<_>, DbError>>()?, total)
     } else {
         let mut rows = Vec::new();
         let mut total = 0usize;
