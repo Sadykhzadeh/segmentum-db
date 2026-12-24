@@ -2130,12 +2130,43 @@ fn handle_info(db: &Database) -> Result<String, CommandError> {
             .push_str("\n├─ Open read-only: nothing is written, and the file is as it was at open");
     }
 
+    // What this open cut off the end of the log. Zeros are what a process
+    // that was killed leaves of the space it had reserved.
+    let mut lost = false;
+    if let Some(cut) = db.recovery() {
+        lost = !cut.all_zero;
+        output.push_str(&format!(
+            "\n├─ {} at the end of the file {}{}",
+            match (cut.bytes_cut, cut.all_zero) {
+                (1, false) => "1 byte".to_string(),
+                (n, false) => format!("{n} bytes"),
+                (1, true) => "1 zero byte".to_string(),
+                (n, true) => format!("{n} zero bytes"),
+            },
+            if db.is_read_only() {
+                "ignored by this open"
+            } else {
+                "cut off by this open"
+            },
+            cut.sidecar
+                .as_ref()
+                .map_or_else(String::new, |saved| format!(
+                    " and saved to {}",
+                    one_line(&saved.display().to_string())
+                ))
+        ));
+    }
+
     // Add recommendation if fragmentation is high
     if info.fragmentation_percent > 30.0 {
         output.push_str(&format!(
             "\n└─ 💡 Recommendation: Run 'compact' to reclaim {:.2} KB of space",
             wasted_kb
         ));
+    } else if lost {
+        output.push_str(
+            "\n└─ They are not a whole commit: a crash during a commit leaves such an end. Without one, the last commits may be damaged",
+        );
     } else {
         output.push_str("\n└─ ✓ Database is in good shape");
     }
