@@ -355,6 +355,16 @@ fn unique_clash(db: &Database, index: &str, field: &str, first: &str) -> String 
     }
 }
 
+/// The fields of an index as they are shown: all of them for a compound one,
+/// and a note for one whose entries are the elements of arrays.
+fn index_fields(spec: &IndexSpec) -> String {
+    let mut fields = one_line(&spec.paths().join(", "));
+    if spec.is_multikey() {
+        fields.push_str(" (each element)");
+    }
+    fields
+}
+
 /// `indexes`: the secondary indexes, as a table.
 fn handle_indexes(db: &Database) -> Result<String, CommandError> {
     #[derive(Tabled)]
@@ -369,7 +379,7 @@ fn handle_indexes(db: &Database) -> Result<String, CommandError> {
         .into_iter()
         .map(|i| Row {
             name: one_line(&i.name),
-            field: one_line(i.spec.path()),
+            field: index_fields(&i.spec),
             unique: if i.spec.is_unique() { "yes" } else { "no" },
             entries: i.entries,
         })

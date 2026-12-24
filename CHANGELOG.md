@@ -46,6 +46,7 @@ The library's changes are additions, one of them a new `DbError` variant (the en
 - `help <command>` prints the part of the help about that command, and `help where` the one on the clauses; the word was ignored and the whole help of more than a hundred lines printed.
 - `csv distinct by` writes `""` for null, a missing field and an empty string, where it wrote a blank line, which many CSV readers skip and the value with it.
 - `csv` writes a double as JSON and the table do, `1e300` and `30.0`, and `Infinity`, `-Infinity` and `NaN` as extended JSON names them, where it wrote a 1 and 300 zeros, `30` (the same as an Int32) and `inf`.
+- `indexes` shows every field of a compound index and marks a multikey one with `(each element)`, where a compound index looked like one on its first field and a multikey one like any other with too many entries.
 
 - `index create <name> on <field> [unique]`, `index drop <name>` and `indexes` manage the library's secondary indexes. A unique index that cannot be created names the two documents that have the same value; both commands that change an index are refused under `--read-only`.
 - `where` takes `<field> any (<conditions>)`, true when an item of the array in the field is a document that the conditions match, all on the same item (`items any (sku = "a" and qty >= 5)`); it nests, and items that are not documents never match.

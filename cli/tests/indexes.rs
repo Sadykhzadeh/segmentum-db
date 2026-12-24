@@ -1,7 +1,7 @@
 //! `index create`, `index drop` and `indexes`.
 
 use bson::doc;
-use segmentum::Database;
+use segmentum::{Database, IndexSpec};
 use segmentum_cli::commands::execute_command;
 use tempfile::tempdir;
 
@@ -96,4 +96,23 @@ fn a_read_only_session_lists_indexes_and_refuses_to_change_them() {
         assert!(error(&db, line).contains("open read-only"), "{line}");
     }
     assert!(run(&db, "indexes").ends_with("1 index"));
+}
+
+#[test]
+fn indexes_made_by_the_library_are_shown_as_what_they_are() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("i.sdb")).unwrap();
+    db.put(doc! { "_id": "a", "city": "Baku", "age": 30, "tags": ["x", "y"] })
+        .unwrap();
+    db.create_index("by_place", IndexSpec::fields(["city", "age"]))
+        .unwrap();
+    db.create_index("by_tag", IndexSpec::field("tags").multikey())
+        .unwrap();
+    let out = execute_command(&db, "indexes").unwrap();
+    let row = |name: &str| {
+        let line = out.lines().find(|l| l.contains(name)).unwrap();
+        line.split('│').map(str::trim).collect::<Vec<_>>().join("|")
+    };
+    assert_eq!(row("by_place"), "|by_place|city, age|no|1|");
+    assert_eq!(row("by_tag"), "|by_tag|tags (each element)|no|2|");
 }
