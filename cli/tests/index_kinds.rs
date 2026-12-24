@@ -451,3 +451,60 @@ fn a_compound_index_is_used_when_every_field_is_asked_for() {
         assert_eq!(out, "full scan", "{cond}");
     }
 }
+
+#[test]
+fn contains_reads_a_multikey_index() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("t.sdb")).unwrap();
+    db.set_sync_on_write(false);
+    let mut rng = Rng(0x1234_5678_9abc_def1);
+    // Arrays and documents among the items, and numbers inside those.
+    let item = |rng: &mut Rng| match rng.below(12) {
+        0 => Bson::Array(vec![scalar(rng)]),
+        1 => Bson::Document(doc! { "x": rng.below(3) as i32, "y": 1 }),
+        2 => Bson::Document(doc! { "y": 1, "x": rng.below(3) as i32 }),
+        3 => Bson::Int64(rng.below(6) as i64),
+        4 => Bson::Double(rng.below(6) as f64),
+        5 => Bson::Symbol(format!("s{}", rng.below(4))),
+        _ => scalar(rng),
+    };
+    for n in 0..600 {
+        let mut d = doc! { "_id": format!("d{:04}", (n * 7) % 600) };
+        match rng.below(12) {
+            0 => {}
+            1 => {
+                d.insert("m", scalar(&mut rng));
+            }
+            _ => {
+                let items: Vec<Bson> = (0..rng.below(4)).map(|_| item(&mut rng)).collect();
+                d.insert("m", items);
+            }
+        }
+        db.put(d).unwrap();
+    }
+    db.create_index("im", IndexSpec::field("m").multikey())
+        .unwrap();
+    let mut used = 0;
+    for _ in 0..200 {
+        let mut cond = format!("m contains {}", json(&item(&mut rng)));
+        if rng.below(3) == 0 {
+            cond = format!("{cond} and m contains {}", json(&item(&mut rng)));
+        }
+        for command in ["select *", "count"] {
+            assert_eq!(
+                run(&db, &format!("{command} where {cond}")),
+                run(&db, &format!("{command} where ({cond}) or _id = 1")),
+                "{cond}"
+            );
+        }
+        used += usize::from(run(&db, &format!("explain count where {cond}")).starts_with("index"));
+    }
+    assert!(used > 50, "the index was used only {used} times");
+
+    let out = run(&db, "explain select where m contains 5.5");
+    assert!(out.starts_with("index im, contains 5.5 (on m): "), "{out}");
+    // An index on the arrays themselves does not know their items.
+    db.drop_index("im").unwrap();
+    db.create_index("whole", IndexSpec::field("m")).unwrap();
+    assert_eq!(run(&db, "explain select where m contains 5.5"), "full scan");
+}

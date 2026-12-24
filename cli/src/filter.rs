@@ -917,6 +917,20 @@ impl Query {
         let mut choices = Vec::new();
         for index in indexes {
             let paths = index.spec.paths();
+            if index.spec.is_multikey() {
+                // One entry for each distinct item, so a document is there at
+                // most once for one value.
+                for item in on(index.spec.path()).iter().filter_map(|c| c.item()) {
+                    choices.push(IndexChoice {
+                        name: index.name.clone(),
+                        field: paths.join(", "),
+                        fixed: Vec::new(),
+                        what: format!("contains {item}"),
+                        bounds: (Bound::Included(item.clone()), Bound::Included(item)),
+                        one_value: true,
+                    });
+                }
+            }
             let mut fixed: Vec<Bson> = paths
                 .iter()
                 .map_while(|path| on(path).into_iter().find_map(Condition::fixed))
@@ -1105,8 +1119,20 @@ impl Condition {
 
     /// The value the field has if this is an `=` with one that an index finds.
     fn fixed(&self) -> Option<Bson> {
-        let found = self.value == Bson::Null || kind_range(&self.value).is_some();
-        (self.op == Op::Eq && found).then(|| self.value.clone())
+        (self.op == Op::Eq && self.is_found()).then(|| self.value.clone())
+    }
+
+    /// The value an array has among its items if this is a `contains` with one
+    /// that an index finds.
+    fn item(&self) -> Option<Bson> {
+        (self.op == Op::Contains && self.is_found()).then(|| self.value.clone())
+    }
+
+    /// Whether every value that is `equal` to this one has its key in an index.
+    /// Two documents that differ in the order of their fields are equal and
+    /// have different keys.
+    fn is_found(&self) -> bool {
+        self.value == Bson::Null || kind_range(&self.value).is_some()
     }
 
     fn matches(&self, doc: &RawDocument) -> bool {
