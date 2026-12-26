@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use bson::doc;
 use common::{TEST_ID, header_bytes};
-use segmentum::{Database, DbError, HEADER_SIZE, ProblemKind, VerifyReport, WriteBatch};
+use segmentum::{Database, DbError, HEADER_SIZE, IndexSpec, ProblemKind, VerifyReport, WriteBatch};
 use tempfile::tempdir;
 
 /// Builds a database with single writes, a batch, a delete and an update.
@@ -253,4 +253,76 @@ fn report_type_is_comparable_and_cloneable() {
     let (path, _) = build(dir.path());
     let a: VerifyReport = Database::verify_file(&path).unwrap();
     assert_eq!(a.clone(), a);
+}
+
+fn definitions_of(path: &Path) -> PathBuf {
+    path.with_file_name("db.sdb.secondary")
+}
+
+fn problem_with_the_definitions(report: &VerifyReport) -> &str {
+    assert!(!report.is_clean(), "{report:?}");
+    let problem = report.problem.as_ref().unwrap();
+    assert_eq!(problem.kind, ProblemKind::IndexDefinitions, "{report:?}");
+    &problem.reason
+}
+
+/// A damaged file of index definitions keeps the database from opening, so
+/// verification cannot call it clean.
+#[test]
+fn damaged_index_definitions_are_a_problem() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a", "n": 1 }).unwrap();
+    db.create_index("by_n", IndexSpec::field("n")).unwrap();
+    assert!(db.verify().unwrap().is_clean());
+    let good = fs::read(definitions_of(&path)).unwrap();
+    let mut bad = good.clone();
+    bad[10] ^= 1;
+
+    fs::write(definitions_of(&path), &bad).unwrap();
+    let report = db.verify().unwrap();
+    assert!(problem_with_the_definitions(&report).contains("db.sdb.secondary"));
+    drop(db);
+    let report = Database::verify_file(&path).unwrap();
+    assert!(problem_with_the_definitions(&report).contains("db.sdb.secondary"));
+    assert_eq!(report.puts, 1, "the log is reported all the same");
+    assert!(Database::open(&path).is_err());
+
+    fs::write(definitions_of(&path), &good).unwrap();
+    assert!(Database::verify_file(&path).unwrap().is_clean());
+    assert_eq!(Database::open(&path).unwrap().indexes().len(), 1);
+}
+
+/// So does a definition that is whole and does not fit the documents: that of
+/// a unique index beside a log in which two documents share a value.
+#[test]
+fn definitions_that_the_documents_break_are_a_problem() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a", "n": 1 }).unwrap();
+    db.insert(doc! { "_id": "b", "n": 2 }).unwrap();
+    db.create_index("u", IndexSpec::field("n").unique())
+        .unwrap();
+    let definitions = fs::read(definitions_of(&path)).unwrap();
+    assert!(db.drop_index("u").unwrap());
+    db.checkpoint().unwrap();
+    db.update(doc! { "_id": "b", "n": 1 }).unwrap();
+    drop(db);
+    fs::write(definitions_of(&path), definitions).unwrap();
+
+    let report = Database::verify_file(&path).unwrap();
+    let reason = problem_with_the_definitions(&report);
+    assert!(reason.contains("the documents break it"), "{reason}");
+    let error = Database::open(&path).map(drop).unwrap_err();
+    assert_eq!(error.to_string(), reason);
+
+    // Damage in the log comes first.
+    let mut log = fs::read(&path).unwrap();
+    let end = log.len();
+    log[end - 1] ^= 1;
+    fs::write(&path, log).unwrap();
+    let problem = Database::verify_file(&path).unwrap().problem.unwrap();
+    assert_eq!(problem.kind, ProblemKind::TornTail);
 }

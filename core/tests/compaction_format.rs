@@ -178,13 +178,15 @@ fn complete_temp_file_next_to_the_old_file_does_not_change_what_open_sees() {
     let mut old = Database::open(&path).unwrap();
     assert_eq!(state_of(&mut old), before);
     drop(old);
-    let mut new = Database::open(&tmp).unwrap();
+    assert!(!tmp.exists(), "the next writer removes the temp file");
+    let other = dir.path().join("other.sdb");
+    fs::write(&other, &compacted).unwrap();
+    let mut new = Database::open(&other).unwrap();
     assert_eq!(state_of(&mut new), before);
     assert!(new.verify().unwrap().is_clean());
     drop(new);
 
     // Crash after the rename: the new file is the database.
-    fs::remove_file(&tmp).unwrap();
     fs::write(&path, &compacted).unwrap();
     let mut db = Database::open(&path).unwrap();
     assert_eq!(state_of(&mut db), before);

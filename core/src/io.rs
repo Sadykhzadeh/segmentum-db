@@ -3,8 +3,8 @@
 //! In a normal build `Io` does nothing but call the operating system. In a
 //! test build every call is a numbered point at which a test can make the
 //! operation fail, and for a write also leave half of it behind, so that the
-//! fault-injection tests can walk every point of a commit and of a compaction
-//! and check what the file and the database look like afterwards.
+//! fault-injection tests can walk every point of an open, a commit or a
+//! compaction and check what the files and the database look like afterwards.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -15,7 +15,7 @@ use crate::fileio::write_all_at;
 #[cfg(test)]
 use std::collections::BTreeSet;
 #[cfg(test)]
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// What a test asks the next operations to do.
 #[cfg(test)]
@@ -29,12 +29,55 @@ pub(crate) struct Injection {
     pub partial: bool,
     /// The names of the operations seen, in order.
     pub log: Vec<&'static str>,
+    /// What the operations that succeeded did, in order, if a test asked for it.
+    #[cfg(unix)]
+    pub trace: Option<Vec<Traced>>,
 }
 
-#[derive(Default)]
+/// One operation that succeeded, as the power-loss tests need to know it. Files
+/// are told apart by their inode numbers.
+#[cfg(all(test, unix))]
+#[derive(Clone, Debug)]
+pub(crate) enum Traced {
+    /// The file was opened, or made, and is `len` bytes long now.
+    Open {
+        path: std::path::PathBuf,
+        inode: u64,
+        len: u64,
+    },
+    Write {
+        inode: u64,
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+    SetLen {
+        inode: u64,
+        len: u64,
+    },
+    Sync {
+        inode: u64,
+    },
+    Rename {
+        from: std::path::PathBuf,
+        to: std::path::PathBuf,
+    },
+    Remove {
+        path: std::path::PathBuf,
+    },
+    SyncDir,
+}
+
+#[cfg(all(test, unix))]
+fn inode(file: &File) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(&file.metadata().unwrap())
+}
+
+/// The clones of an `Io` share what a test asked of it, so that a test can keep
+/// one while a database that does not open drops the other.
+#[derive(Clone, Default)]
 pub(crate) struct Io {
     #[cfg(test)]
-    injection: Mutex<Injection>,
+    injection: Arc<Mutex<Injection>>,
 }
 
 /// The error an injected failure returns.
@@ -68,6 +111,18 @@ impl Io {
         Ok(())
     }
 
+    /// Adds an operation that succeeded to the trace, if a test wants one.
+    #[cfg(all(test, unix))]
+    fn trace(&self, operation: impl FnOnce() -> Traced) {
+        let mut inj = self
+            .injection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(trace) = &mut inj.trace {
+            trace.push(operation());
+        }
+    }
+
     /// A point that has no operation of its own: a test can fail it to stand
     /// for an error in code that is not worth wrapping (a read, say).
     pub fn check(&self, what: &'static str) -> io::Result<()> {
@@ -83,6 +138,16 @@ impl Io {
     /// Writes all of `buf` at `offset`. A failure can leave part of it behind.
     pub fn write_all_at(&self, file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
         self.write_named("write frame", file, buf, offset)
+    }
+
+    /// Writes the zeros a writer extends its file with ahead of the log.
+    pub fn preallocate(&self, file: &File, zeros: &[u8], offset: u64) -> io::Result<()> {
+        self.write_named("preallocate", file, zeros, offset)
+    }
+
+    /// Writes the header of a new database.
+    pub fn write_header(&self, file: &File, header: &[u8]) -> io::Result<()> {
+        self.write_named("write header", file, header, 0)
     }
 
     /// Writes a whole snapshot file from its start.
@@ -111,50 +176,155 @@ impl Io {
         }
         #[cfg(not(test))]
         let _ = self.point(what);
-        write_all_at(file, buf, offset)
+        write_all_at(file, buf, offset)?;
+        #[cfg(all(test, unix))]
+        self.trace(|| Traced::Write {
+            inode: inode(file),
+            offset,
+            bytes: buf.to_vec(),
+        });
+        Ok(())
     }
 
     pub fn set_len(&self, file: &File, len: u64) -> io::Result<()> {
         self.check("set_len")?;
-        file.set_len(len)
+        file.set_len(len)?;
+        #[cfg(all(test, unix))]
+        self.trace(|| Traced::SetLen {
+            inode: inode(file),
+            len,
+        });
+        Ok(())
     }
 
     pub fn sync_data(&self, file: &File) -> io::Result<()> {
         self.check("sync_data")?;
-        file.sync_data()
+        file.sync_data()?;
+        #[cfg(all(test, unix))]
+        self.trace(|| Traced::Sync { inode: inode(file) });
+        Ok(())
     }
 
     pub fn sync_all(&self, file: &File) -> io::Result<()> {
         self.check("sync_all")?;
-        file.sync_all()
+        file.sync_all()?;
+        #[cfg(all(test, unix))]
+        self.trace(|| Traced::Sync { inode: inode(file) });
+        Ok(())
     }
 
     pub fn open(&self, options: &OpenOptions, path: &Path) -> io::Result<File> {
         self.check("open")?;
-        options.open(path)
+        let file = options.open(path)?;
+        #[cfg(all(test, unix))]
+        self.trace(|| Traced::Open {
+            path: path.to_path_buf(),
+            inode: inode(&file),
+            len: file.metadata().unwrap().len(),
+        });
+        Ok(file)
+    }
+
+    /// Creates the file at `path`, in place of one that is there, for bytes
+    /// taken from the file behind `like`: whoever may not read that one cannot
+    /// read this one either, from the moment it exists. With `same_owner` it is
+    /// also given to the owner of that file, whose database it belongs to;
+    /// without, it is the caller's own, as a copy is.
+    pub fn create_like(&self, like: &File, path: &Path, same_owner: bool) -> io::Result<File> {
+        // An old file may belong to somebody else, who then decides who may read
+        // it, and handles that were opened when more was allowed still work.
+        if cfg!(unix) && path.is_file() {
+            self.remove(path)?;
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let like = like.metadata()?;
+            let file = self.open(options.mode(like.mode() & 0o777), path)?;
+            copy_access(&file, &like, same_owner)?;
+            Ok(file)
+        }
+        #[cfg(not(unix))]
+        {
+            // A new file takes its access rules from the directory.
+            let _ = (like, same_owner);
+            self.open(&options, path)
+        }
     }
 
     pub fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.check("rename")?;
-        std::fs::rename(from, to)
+        std::fs::rename(from, to)?;
+        #[cfg(all(test, unix))]
+        self.trace(|| Traced::Rename {
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+        });
+        Ok(())
+    }
+
+    pub fn remove(&self, path: &Path) -> io::Result<()> {
+        self.check("remove")?;
+        std::fs::remove_file(path)?;
+        #[cfg(all(test, unix))]
+        self.trace(|| Traced::Remove {
+            path: path.to_path_buf(),
+        });
+        Ok(())
     }
 
     pub fn sync_dir(&self, path: &Path) -> io::Result<()> {
         self.check("sync directory")?;
-        sync_parent_dir(path)
+        sync_parent_dir(path)?;
+        #[cfg(all(test, unix))]
+        self.trace(|| Traced::SyncDir);
+        Ok(())
     }
 
     /// A `Write` over `file` that writes from the start of the file
     /// sequentially, for a buffered writer; each write is a point.
     pub fn writer<'a>(&'a self, file: &'a File) -> FileWriter<'a> {
-        FileWriter { io: self, file }
+        FileWriter {
+            io: self,
+            file,
+            pos: 0,
+        }
     }
+}
+
+/// Gives `file` the permissions of the file `like` describes and, with
+/// `same_owner`, its owner and group as far as this process may. Another group
+/// than that file's gets what everybody has, and the owner can always read and
+/// write.
+#[cfg(unix)]
+fn copy_access(file: &File, like: &std::fs::Metadata, same_owner: bool) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+
+    let mut made = file.metadata()?;
+    if same_owner && (made.uid(), made.gid()) != (like.uid(), like.gid()) {
+        // Only root may give a file to another user, but its owner may give it
+        // to another group that he is in.
+        if fchown(file, Some(like.uid()), Some(like.gid())).is_err() {
+            let _ = fchown(file, None, Some(like.gid()));
+        }
+        made = file.metadata()?;
+    }
+    let mut mode = (like.mode() & 0o777) | 0o600;
+    if made.gid() != like.gid() {
+        mode = (mode & 0o707) | ((mode & 0o007) << 3);
+    }
+    if made.mode() & 0o777 != mode {
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
 }
 
 /// Flushes the directory entry of `path` so a rename into it survives a crash.
 /// Windows cannot open a directory as a file; NTFS journals the rename itself.
 #[cfg(unix)]
-pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -163,7 +333,7 @@ pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn sync_parent_dir(_path: &Path) -> io::Result<()> {
+fn sync_parent_dir(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -171,12 +341,14 @@ pub(crate) fn sync_parent_dir(_path: &Path) -> io::Result<()> {
 pub(crate) struct FileWriter<'a> {
     io: &'a Io,
     file: &'a File,
+    pos: u64,
 }
 
 impl Write for FileWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.io.check("write")?;
-        (&*self.file).write(buf)
+        self.io.write_named("write", self.file, buf, self.pos)?;
+        self.pos += buf.len() as u64;
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -212,6 +384,26 @@ impl Io {
             .unwrap_or_else(PoisonError::into_inner)
             .fail
             .clear();
+    }
+
+    /// Starts to record what every operation does.
+    #[cfg(unix)]
+    pub fn start_trace(&self) {
+        self.injection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .trace = Some(Vec::new());
+    }
+
+    /// What was done since [`Io::start_trace`].
+    #[cfg(unix)]
+    pub fn traced(&self) -> Vec<Traced> {
+        self.injection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .trace
+            .clone()
+            .unwrap_or_default()
     }
 
     pub fn seen(&self) -> usize {

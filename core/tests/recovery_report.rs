@@ -199,3 +199,50 @@ fn damage_in_the_middle_still_refuses_and_writes_no_sidecar() {
     assert!(!sidecar_of(&path).exists());
     assert_eq!(fs::read(&path).unwrap(), bytes);
 }
+
+/// The temporary files of a compaction, a snapshot or a change of the index
+/// definitions that a crash cut short go away at the next open for writing, and
+/// only then: not when the database is only read, and not when it does not open
+/// and a leftover may be the better copy.
+#[test]
+fn temporary_files_of_a_crash_are_removed_by_the_next_writer() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    committed(&path);
+    let leftovers = ["compact", "index.tmp", "secondary.tmp"]
+        .map(|name| dir.path().join(format!("db.sdb.{name}")));
+    for file in &leftovers {
+        fs::write(file, "half of something").unwrap();
+    }
+    let there = |what: &str, expected: bool| {
+        for file in &leftovers {
+            assert_eq!(file.exists(), expected, "{what}: {}", file.display());
+        }
+    };
+    drop(Database::open_read_only(&path).unwrap());
+    there("after a reader", true);
+
+    let good = fs::read(&path).unwrap();
+    let mut bad = good.clone();
+    bad[0] ^= 1;
+    fs::write(&path, bad).unwrap();
+    assert!(Database::open(&path).is_err());
+    there("after an open that failed", true);
+
+    fs::write(&path, good).unwrap();
+    // Files of the user's, and of a backup to this name, are left alone.
+    let others = ["partial", "bak"].map(|name| dir.path().join(format!("db.sdb.{name}")));
+    for file in &others {
+        fs::write(file, "mine").unwrap();
+    }
+    drop(Database::open(&path).unwrap());
+    there("after a writer", false);
+    assert!(others.iter().all(|file| file.exists()));
+
+    // A database that somebody gave such a name has a lock file.
+    let named = dir.path().join("db.sdb.compact");
+    fs::copy(&path, &named).unwrap();
+    drop(Database::open(&named).unwrap());
+    drop(Database::open(&path).unwrap());
+    assert!(named.exists());
+}
