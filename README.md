@@ -24,11 +24,11 @@ It does not provide:
 - **Writing from more than one process.** A lock file allows one writer at a time; any number of processes can read together with [`Database::open_read_only`](#reading-from-several-processes), but not while a writer has the database open. There is no server and no async API.
 - **Keys that do not fit in memory.** The index of every key and its offset is held in memory. Open reads only the log written since the last index snapshot, but it must read all of it when there is no snapshot.
 - **Transactions that read.** A `WriteBatch` commits its writes together, but nothing checks that what was read before it is still current. `update_with` ties the read and the write of one document together; there is nothing like it for several documents.
-- **Queries.** Documents are found by `_id` (or a prefix or a range of it), and by the value or a range of values of an indexed field, or of the leading fields of a compound index. There is no query on fields that have no index.
+- **Queries.** Documents are found by `_id` (or a prefix or a range of it), and by the value or a range of values of an indexed field, or of the leading fields of a compound index. The library has no query on a field that has no index; the command-line tool's `where`, `order by` and `group by` read every document and so work on any field.
 - **Large documents or other formats.** Documents are BSON, up to 16 MB, with an `_id` that is a string of at most 256 bytes or an ObjectId.
 - **Protection from tampering, encryption or repair.** Checksums detect accidental damage; damaged data is reported, not reconstructed.
 
-**Compared with SQLite.** On the same disk and the same 100,000 documents (SQLite in WAL mode with `synchronous = FULL`, storing the same BSON), Segmentum was faster at durable single-document commits (1.4x to 4.8x, depending on the run: fsync dominates), at loading in batches of 1,000 (1.5x to 7x, again with the disk), at random lookups by id (1.6x to 1.9x) and at counting a prefix (8x to 10x). SQLite was 1.2x to 1.4x faster at scanning a prefix whose ids were written in random order, because it keeps rows in key order and Segmentum's log is in write order; after a compaction, which writes documents in key order, the two were level. SQLite was 20x to 47x faster to open (about 3 ms against well under one for 100,000 documents), because it reads pages on demand and Segmentum loads its whole index. SQLite has queries, secondary indexes and access from many processes, which Segmentum does not. The program, the method and the full table are in [compare/](./compare/README.md).
+**Compared with SQLite.** On the same disk and the same 100,000 documents (SQLite in WAL mode with `synchronous = FULL`, storing the same BSON), Segmentum was faster at durable single-document commits (1.4x to 4.8x, depending on the run: fsync dominates), at loading in batches of 1,000 (1.5x to 7x, again with the disk), at random lookups by id (1.6x to 1.9x) and at counting a prefix (8x to 10x). SQLite was 1.2x to 1.4x faster at scanning a prefix whose ids were written in random order, because it keeps rows in key order and Segmentum's log is in write order; after a compaction, which writes documents in key order, the two were level. SQLite was 20x to 47x faster to open (about 3 ms against well under one for 100,000 documents), because it reads pages on demand and Segmentum loads its whole index. SQLite has a query language and lets several processes write at once, which Segmentum does not; Segmentum has [secondary indexes](#secondary-indexes) and [reading from several processes](#reading-from-several-processes), with one writer at a time. The program, the method and the full table are in [compare/](./compare/README.md).
 
 The sections below on [secondary indexes](#secondary-indexes), [durability](#durability-and-recovery), [concurrency](#concurrency), [snapshots](#index-snapshots-and-fast-open), [compaction](#automatic-compaction-and-trimming), [backups](#online-backup), the [lock file](#the-lock-file), the [file format](#file-format) and the [benchmark](#benchmark) say exactly what each of these means and what was measured.
 
@@ -92,12 +92,12 @@ The API reference is on [docs.rs](https://docs.rs/segmentum).
 
 ## Command line
 
-The `segmentum-cli` package installs a binary named `segmentum`, a REPL and script runner for a database file:
+The `segmentum-cli` package installs a binary named `segmentum`, a REPL and script runner for a database file. The scripts in `examples/` are in the repository, not in the installed package or the release archives, so the line that runs one needs a checkout of this repository:
 
 ```bash
 cargo install segmentum-cli --locked
 segmentum --file mydata.sdb                         # interactive
-segmentum --file shop.sdb --script examples/ecommerce.sdbl
+segmentum --file shop.sdb --script examples/ecommerce.sdbl   # from a checkout
 segmentum --file mydata.sdb --verify                # check every checksum and exit
 segmentum --file mydata.sdb --read-only             # read without writing, beside other readers
 ```
@@ -787,7 +787,10 @@ so other writers are held up for one frame at a time and no frame is large. The
 whole call is therefore not atomic: after a crash or an error the first frames
 (the lowest keys) are gone and the rest remain, and calling it again finishes
 the job. Readers see each frame appear whole. The disk space comes back at the
-next compaction, which the policy will run.
+next compaction, which the policy does not run on a trim's account: a deletion
+adds only a few bytes to the file, and the automatic rule counts growth (see
+[Automatic compaction and trimming](#automatic-compaction-and-trimming)). Call
+`compact()` after a trim that removed much of the database.
 
 ## Online backup
 
@@ -981,7 +984,7 @@ The tests cover:
 - Index snapshots: the format is implemented a second time in the tests, from FORMAT.md, and the library's snapshot has to match it byte for byte; every bit flip and every truncation of a snapshot gives the database a full walk gives; stale, foreign, later, past-the-end and mid-frame snapshots are ignored; a crash at every point of writing one leaves the old snapshot or none; every bit of a log with a snapshot next to it is flipped; the model tests checkpoint, close, reopen with and without the snapshot and compare with a `BTreeMap` after every step.
 - Automatic compaction (bounded file size under a hot document, the floor and the share, no thrashing, readers during compaction) and `delete_prefix` / `delete_range` against the model.
 
-The compiled programs in `core/examples/` are built by `cargo test`, and a test checks that the programs shown in this README are the files in `core/examples/`, word for word.
+The compiled programs in `core/examples/` are built by `cargo test`, and a test checks that the quickstart and the batch, scan and feed programs shown in this README are those files, word for word. The other code here is written to be read rather than run; `core/examples/` has longer runnable programs for secondary indexes, read-only opens and a job queue.
 
 ## Minimum supported Rust version
 

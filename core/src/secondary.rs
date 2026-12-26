@@ -13,8 +13,10 @@ use bson::raw::{RawBsonRef, RawDocument};
 use bson::{Bson, RawDocumentBuf};
 
 use crate::crc::crc32c;
+use crate::decode;
 use crate::error::{DbError, Result};
 use crate::keys;
+use crate::parallel;
 
 /// The longest name of an index, in bytes.
 pub const MAX_INDEX_NAME_LENGTH: usize = 128;
@@ -855,16 +857,18 @@ pub(crate) fn build(
         }
         if threads > 1 {
             let per_thread = building.len().div_ceil(threads);
-            std::thread::scope(|scope| {
-                for group in building.chunks_mut(per_thread) {
+            let jobs: Vec<_> = building
+                .chunks_mut(per_thread)
+                .map(|group| {
                     let chunk = &chunk;
-                    scope.spawn(move || {
+                    move || {
                         for one in group {
                             one.feed(chunk, base);
                         }
-                    });
-                }
-            });
+                    }
+                })
+                .collect();
+            parallel::map(jobs);
         } else {
             for one in &mut building {
                 one.feed(&chunk, base);
@@ -901,23 +905,18 @@ pub(crate) fn build(
             }
             groups.push(group);
         }
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = groups
-                .into_iter()
-                .map(|group| {
-                    scope.spawn(move || {
-                        group
-                            .into_iter()
-                            .map(|(name, one)| one.finish(name))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().expect("an index build thread panicked"))
-                .collect()
-        })
+        let jobs: Vec<_> = groups
+            .into_iter()
+            .map(|group| {
+                move || {
+                    group
+                        .into_iter()
+                        .map(|(name, one)| one.finish(name))
+                        .collect::<Vec<_>>()
+                }
+            })
+            .collect();
+        parallel::map(jobs).into_iter().flatten().collect()
     } else {
         defs.iter()
             .zip(building)
@@ -993,11 +992,7 @@ pub(crate) fn decode_definitions(
     if crc32c(body) != stored {
         return Err("the checksum does not match".into());
     }
-    let mut reader = body;
-    let doc = bson::Document::from_reader(&mut reader).map_err(|e| e.to_string())?;
-    if !reader.is_empty() {
-        return Err("there are bytes after the definitions".into());
-    }
+    let doc = decode::decode(body).map_err(|e| e.to_string())?;
     // A key this build does not know is something a different build wrote or
     // somebody edited: building the indexes without it would build other
     // indexes than the ones the file describes.

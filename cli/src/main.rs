@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use repl::{run_repl, run_script};
+use repl::{read_script, run_repl, run_text};
 
 const USAGE: &str = "\
 Command-line REPL and script runner for the Segmentum document database
@@ -133,13 +133,22 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Parsed, String> {
 /// Prints Segmentum's log records at or above the level in `SEGMENTUM_LOG`.
 struct StderrLog;
 
+/// Writes a line to standard error, and does nothing if it cannot be written.
+/// `eprintln!` panics then, which turned a warning into exit code 101 and
+/// stopped the command whenever the log disk was full or its reader had gone.
+macro_rules! to_stderr {
+    ($($arg:tt)*) => {
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    };
+}
+
 impl log::Log for StderrLog {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
         metadata.level() <= log::max_level() && metadata.target().starts_with("segmentum")
     }
     fn log(&self, record: &log::Record) {
         if self.enabled(record.metadata()) {
-            eprintln!("[{}] {}", record.level(), record.args());
+            to_stderr!("[{}] {}", record.level(), record.args());
         }
     }
     fn flush(&self) {}
@@ -162,7 +171,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(message) => {
-            eprintln!("error: {message}");
+            to_stderr!("error: {message}");
             return ExitCode::from(2);
         }
     };
@@ -182,23 +191,34 @@ fn main() -> ExitCode {
                 e => format!("{}: {e}", cli.file.display()).into(),
             })
     } else {
-        let opened = if cli.read_only {
-            Database::open_read_only(&cli.file)
-        } else {
-            Database::open(&cli.file)
-        };
-        match opened {
-            Ok(db) => match cli.script {
-                Some(script) => run_script(&db, &script),
-                None => run_repl(&db),
-            },
-            Err(e) => Err(format!("Failed to open database {}: {e}", cli.file.display()).into()),
+        // The script is read first: a name that is not there, or a file that
+        // is not text, left behind a new, empty database and its lock file,
+        // and took the lock of an existing one and cut a torn tail off it,
+        // for a run that did nothing.
+        match cli.script.as_ref().map(read_script).transpose() {
+            Err(e) => Err(e),
+            Ok(script) => {
+                let opened = if cli.read_only {
+                    Database::open_read_only(&cli.file)
+                } else {
+                    Database::open(&cli.file)
+                };
+                match opened {
+                    Ok(db) => match script {
+                        Some(text) => run_text(&db, &text),
+                        None => run_repl(&db),
+                    },
+                    Err(e) => {
+                        Err(format!("Failed to open database {}: {e}", cli.file.display()).into())
+                    }
+                }
+            }
         }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("Error: {e}");
+            to_stderr!("Error: {e}");
             ExitCode::FAILURE
         }
     }

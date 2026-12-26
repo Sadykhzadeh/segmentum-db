@@ -166,3 +166,44 @@ fn a_dollar_written_as_an_escape_is_extended_json_too() {
     let doc = db.find("a").unwrap().unwrap();
     assert_eq!(doc.get("at"), Some(&Bson::Int64(5)));
 }
+
+/// A number written with every digit of a double names exactly one double, and
+/// that is the one to store and the one a condition has to compare against.
+/// `_id`s say where each value came from: `plain` from a JSON number, `exact`
+/// from the same digits as `$numberDouble`, which `bson` reads with Rust's own
+/// parser.
+#[test]
+fn a_number_with_every_digit_of_a_double_keeps_its_value() {
+    const NUMBERS: [&str; 8] = [
+        "0.9452706955539223",
+        "0.42451918914251396",
+        "0.12380196114964559",
+        "0.22323896460701453",
+        "0.9762551055929201",
+        "0.060669427597219716",
+        "2.2250738585072011e-308",
+        "7.8459735791271921e65",
+    ];
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("numbers.jsonl");
+    for (i, text) in NUMBERS.iter().enumerate() {
+        let want = Bson::Double(text.parse().unwrap());
+        let lines = format!(
+            "{{\"_id\": \"plain\", \"x\": {text}}}\n\
+             {{\"_id\": \"exact\", \"x\": {{\"$numberDouble\": \"{text}\"}}}}\n"
+        );
+        std::fs::write(&file, lines).unwrap();
+        let db = Database::open(dir.path().join(format!("n{i}.sdb"))).unwrap();
+        execute_command(&db, &format!("import {}", file.display())).unwrap();
+        for id in ["plain", "exact"] {
+            let doc = db.find(id).unwrap().unwrap();
+            assert_eq!(doc.get("x"), Some(&want), "{text} imported as {id}");
+        }
+        // The same number typed into a command, and into a condition.
+        execute_command(&db, &format!("put {{\"_id\": \"typed\", \"x\": {text}}}")).unwrap();
+        let typed = db.find("typed").unwrap().unwrap();
+        assert_eq!(typed.get("x"), Some(&want), "{text} typed");
+        let count = execute_command(&db, &format!("count where x = {text}")).unwrap();
+        assert!(count.contains('3'), "{text}: {count}");
+    }
+}

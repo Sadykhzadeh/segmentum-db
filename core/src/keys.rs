@@ -37,9 +37,10 @@
 //!     `Undefined`
 //! 14. `MaxKey`
 
-use bson::raw::{RawBsonRef, RawDocument};
+use bson::raw::{RawArrayIter, RawBsonRef, RawDocument};
 use bson::{Bson, RawBson};
 
+use crate::decode;
 use crate::error::{DbError, Result};
 
 const MIN_KEY: u8 = 0x01;
@@ -75,6 +76,13 @@ const POSITIVE_INFINITY: u8 = 0x06;
 
 /// Encodes a value that a caller gives to a query.
 pub(crate) fn encode_bson(value: &Bson) -> Result<Vec<u8>> {
+    // The conversion below and the drop of what it makes recurse.
+    if !decode::value_fits(value) {
+        return Err(DbError::NestedTooDeeply {
+            id: None,
+            max: decode::MAX_DOCUMENT_DEPTH,
+        });
+    }
     let raw =
         RawBson::try_from(value.clone()).map_err(|e| DbError::InvalidDocument(e.to_string()))?;
     let mut out = Vec::new();
@@ -82,8 +90,66 @@ pub(crate) fn encode_bson(value: &Bson) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// A document or an array whose elements are being encoded.
+enum Open<'a> {
+    Document(<&'a RawDocument as IntoIterator>::IntoIter),
+    Array(RawArrayIter<'a>),
+}
+
+impl<'a> Open<'a> {
+    /// The next element, after appending what goes before its value; `None`
+    /// at the end.
+    fn next(&mut self, out: &mut Vec<u8>) -> Result<Option<RawBsonRef<'a>>> {
+        let value = match self {
+            Open::Document(elements) => match elements.next() {
+                Some(element) => {
+                    let (name, value) = element.map_err(invalid)?;
+                    out.push(MORE);
+                    escaped(name.as_str().as_bytes(), out);
+                    value
+                }
+                None => return Ok(None),
+            },
+            Open::Array(elements) => match elements.next() {
+                Some(element) => {
+                    out.push(MORE);
+                    element.map_err(invalid)?
+                }
+                None => return Ok(None),
+            },
+        };
+        Ok(Some(value))
+    }
+}
+
 /// Appends the key of `value`.
-pub(crate) fn encode(value: RawBsonRef<'_>, out: &mut Vec<u8>) -> Result<()> {
+///
+/// The documents and arrays it is inside of are kept in a list and not on the
+/// call stack, so a stored value has a key however deep it is nested: indexes
+/// are built when a database is opened, and one such document must not keep it
+/// from opening.
+pub(crate) fn encode(mut value: RawBsonRef<'_>, out: &mut Vec<u8>) -> Result<()> {
+    let mut open: Vec<Open<'_>> = Vec::new();
+    loop {
+        open.extend(start(value, out));
+        value = loop {
+            let Some(innermost) = open.last_mut() else {
+                return Ok(());
+            };
+            match innermost.next(out)? {
+                Some(element) => break element,
+                None => {
+                    out.push(END);
+                    open.pop();
+                }
+            }
+        };
+    }
+}
+
+/// Appends the whole key of a value that holds no others, or the start of the
+/// key of one that does, whose elements are to follow.
+fn start<'a>(value: RawBsonRef<'a>, out: &mut Vec<u8>) -> Option<Open<'a>> {
     match value {
         RawBsonRef::MinKey => out.push(MIN_KEY),
         RawBsonRef::Null => out.push(NULL),
@@ -94,14 +160,13 @@ pub(crate) fn encode(value: RawBsonRef<'_>, out: &mut Vec<u8>) -> Result<()> {
             out.push(STRING);
             escaped(s.as_bytes(), out);
         }
-        RawBsonRef::Document(doc) => document(doc, out)?,
+        RawBsonRef::Document(doc) => {
+            out.push(DOCUMENT);
+            return Some(Open::Document(doc.into_iter()));
+        }
         RawBsonRef::Array(array) => {
             out.push(ARRAY);
-            for element in array {
-                out.push(MORE);
-                encode(element.map_err(invalid)?, out)?;
-            }
-            out.push(END);
+            return Some(Open::Array(array.into_iter()));
         }
         RawBsonRef::Binary(binary) => {
             out.push(BINARY);
@@ -141,7 +206,8 @@ pub(crate) fn encode(value: RawBsonRef<'_>, out: &mut Vec<u8>) -> Result<()> {
         RawBsonRef::JavaScriptCodeWithScope(code) => {
             out.push(JAVASCRIPT_SCOPE);
             escaped(code.code.as_bytes(), out);
-            document(code.scope, out)?;
+            out.push(DOCUMENT);
+            return Some(Open::Document(code.scope.into_iter()));
         }
         // The namespace of a pointer cannot be read from outside the bson
         // crate, so its debug text stands for it: equal pointers give equal text.
@@ -152,23 +218,11 @@ pub(crate) fn encode(value: RawBsonRef<'_>, out: &mut Vec<u8>) -> Result<()> {
         RawBsonRef::Undefined => out.push(UNDEFINED),
         RawBsonRef::MaxKey => out.push(MAX_KEY),
     }
-    Ok(())
+    None
 }
 
 fn invalid(e: bson::error::Error) -> DbError {
     DbError::InvalidDocument(e.to_string())
-}
-
-fn document(doc: &RawDocument, out: &mut Vec<u8>) -> Result<()> {
-    out.push(DOCUMENT);
-    for element in doc {
-        let (name, value) = element.map_err(invalid)?;
-        out.push(MORE);
-        escaped(name.as_str().as_bytes(), out);
-        encode(value, out)?;
-    }
-    out.push(END);
-    Ok(())
 }
 
 /// Bytes that end in a terminator no byte string can contain, so that one is

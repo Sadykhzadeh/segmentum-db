@@ -6,7 +6,8 @@
 //! of the mode asks for the checksums that the bytes still allow to be
 //! recomputed first, so that a mutated file gets past them and reaches the
 //! checks behind (a fuzzer cannot guess a CRC-32C); without it the bytes are
-//! used as they are. Mode 3 makes the first target compact the database too.
+//! used as they are. Bit 1 makes the first target build indexes over the
+//! documents, and mode 3 compact the database too.
 #![allow(dead_code)]
 
 use std::fs;
@@ -14,8 +15,11 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use crc32c::crc32c;
-use segmentum::bson::{Document, doc};
-use segmentum::{Database, HEADER_SIZE, IndexSpec, Options, WriteBatch};
+use segmentum::bson::{Bson, Document, RawDocument, doc};
+use segmentum::{
+    Database, FORMAT_VERSION, HEADER_SIZE, IndexSpec, MAX_DOCUMENT_DEPTH, Options, WriteBatch,
+    decode_document,
+};
 use tempfile::TempDir;
 
 /// The database id of the file the second target starts from, so that a snapshot
@@ -104,7 +108,8 @@ fn split_mode(input: &[u8]) -> (u8, &[u8]) {
 /// Opening and verifying arbitrary bytes as a database file must end in `Ok` or
 /// `Err`, and where it says `Ok` the database must hold together: what
 /// `verify_file` calls clean opens, what opens verifies clean afterwards (a
-/// torn tail having been cut), and a second open finds the same ids.
+/// torn tail having been cut), and a second open finds the same ids and, where
+/// indexes were built, the same entries in them.
 pub fn check_database_file(input: &[u8]) {
     let (mode, bytes) = split_mode(input);
     let mut bytes = bytes.to_vec();
@@ -139,17 +144,28 @@ pub fn check_database_file(input: &[u8]) {
         let raw = db.find_raw(id);
         if let Ok(Some(doc)) = &decoded {
             let raw = raw.expect("find decodes the document and find_raw fails");
-            assert_eq!(&Document::try_from(raw.unwrap()).unwrap(), doc);
+            assert_same(&decode_document(&raw.unwrap()).unwrap(), doc);
         }
     }
     for (item, raw) in db.scan_prefix("").zip(db.scan_prefix("").raw()) {
         if let Ok((id, doc)) = item {
             let (raw_id, raw) = raw.expect("a scan decodes the document and the raw scan fails");
             assert_eq!(raw_id, id);
-            assert_eq!(Document::try_from(raw).unwrap(), doc);
+            assert_same(&decode_document(&raw).unwrap(), &doc);
         }
     }
     let _ = db.verify();
+    if mode & 2 == 2 {
+        for (name, spec) in [
+            ("by_n", IndexSpec::field("n")),
+            ("by_each", IndexSpec::field("a").multikey()),
+        ] {
+            // A document that is no BSON cannot be indexed, and leaves the
+            // database without the index.
+            let _ = db.create_index(name, spec);
+        }
+    }
+    let indexed = indexed_ids(&db);
     if mode == 3 && db.compact().is_ok() {
         assert_eq!(db.ids(), ids, "a compaction changed the ids");
     }
@@ -162,6 +178,95 @@ pub fn check_database_file(input: &[u8]) {
     );
     let db = Database::open(&path).expect("a file that opened once opens again");
     assert_eq!(db.ids(), ids, "the second open found other ids");
+    assert_eq!(indexed_ids(&db), indexed, "the second open built others");
+}
+
+/// Two decodings of the same bytes. A NaN is not equal to itself, so bytes are
+/// what is compared.
+fn assert_same(a: &Document, b: &Document) {
+    assert_eq!(a.to_vec().unwrap(), b.to_vec().unwrap());
+}
+
+/// The ids in each index, in its order.
+fn indexed_ids(db: &Database) -> Vec<(String, Vec<String>)> {
+    db.indexes()
+        .into_iter()
+        .map(|info| {
+            let ids = db.index_ids(&info.name, ..).unwrap();
+            (info.name, ids)
+        })
+        .collect()
+}
+
+/// The BSON of a document with an `_id` and a field `a` that make up `levels`
+/// levels, alternately of documents and arrays: written as bytes, since the
+/// library refuses the ones beyond its limit.
+fn nested_document(id: &str, levels: usize) -> Vec<u8> {
+    let id_element = 10 + id.len();
+    let inside = |level: usize| 5 + (levels - level) * 8;
+    let mut out = ((inside(1) + id_element) as i32).to_le_bytes().to_vec();
+    out.extend_from_slice(b"\x02_id\0");
+    out.extend_from_slice(&(id.len() as i32 + 1).to_le_bytes());
+    out.extend_from_slice(id.as_bytes());
+    out.push(0);
+    for level in 2..=levels {
+        out.push(3 + (level % 2) as u8);
+        out.extend_from_slice(b"a\0");
+        out.extend_from_slice(&(inside(level) as i32).to_le_bytes());
+    }
+    out.extend(std::iter::repeat_n(0, levels));
+    out
+}
+
+/// A valid log of documents nested up to the limit, one level beyond it and far
+/// beyond it, among others that are not: a seed of the first target.
+pub fn nested_log() -> Vec<u8> {
+    let mut log = fixture().log[..HEADER_SIZE].to_vec();
+    assert_eq!(log[8..12], FORMAT_VERSION.to_le_bytes());
+    for (id, levels) in [
+        ("1/flat", 2),
+        ("2/limit", MAX_DOCUMENT_DEPTH),
+        ("3/beyond", MAX_DOCUMENT_DEPTH + 1),
+        ("4/far", 5_000),
+        ("5/flat", 3),
+    ] {
+        let document = nested_document(id, levels);
+        let operation = 1 + 2 + id.len() + 4 + document.len() + 4;
+        log.extend_from_slice(&(operation as u32).to_le_bytes());
+        log.extend_from_slice(&1u32.to_le_bytes());
+        log.extend_from_slice(&[0; 4]);
+        log.push(1);
+        log.extend_from_slice(&(id.len() as u16).to_le_bytes());
+        log.extend_from_slice(id.as_bytes());
+        log.extend_from_slice(&(document.len() as u32).to_le_bytes());
+        log.extend_from_slice(&document);
+        log.extend_from_slice(&[0; 8]);
+    }
+    refresh_log_checksums(&mut log);
+    log
+}
+
+/// BSON documents whose fields are nested up to the limit and beyond it: a seed
+/// of the fourth target.
+pub fn nested_values_seed() -> Vec<u8> {
+    let mut out = Vec::new();
+    for levels in [
+        3,
+        MAX_DOCUMENT_DEPTH - 1,
+        MAX_DOCUMENT_DEPTH,
+        MAX_DOCUMENT_DEPTH + 1,
+    ] {
+        out.extend_from_slice(&nested_document("v", levels));
+    }
+    out
+}
+
+/// The first document of `bytes`, which are left at what follows it.
+fn next_document(bytes: &mut &[u8]) -> Option<Document> {
+    let length = u32::from_le_bytes(*bytes.first_chunk()?) as usize;
+    let (first, rest) = bytes.split_at_checked(length)?;
+    *bytes = rest;
+    decode_document(RawDocument::from_bytes(first).ok()?).ok()
 }
 
 /// A valid log with several frames (inserts, a batch, an update and deletes), the
@@ -347,7 +452,7 @@ pub fn check_definitions(input: &[u8]) {
 pub fn values_seed() -> Vec<u8> {
     use segmentum::bson::oid::ObjectId;
     use segmentum::bson::spec::BinarySubtype;
-    use segmentum::bson::{Binary, Bson, DateTime, JavaScriptCodeWithScope, Regex, Timestamp};
+    use segmentum::bson::{Binary, DateTime, JavaScriptCodeWithScope, Regex, Timestamp};
     let mut d = Document::new();
     let values = vec![
         Bson::MinKey,
@@ -437,15 +542,13 @@ fn range_clone<R: std::ops::RangeBounds<segmentum::bson::Bson>>(
 /// reversed, and an index built over the documents is the same as one that was
 /// there while they were written.
 pub fn check_index_order(input: &[u8]) {
-    use segmentum::bson::Bson;
     use std::ops::Bound::{Excluded, Included, Unbounded};
     let (_, bytes) = split_mode(input);
     let mut values: Vec<Bson> = Vec::new();
     let mut rest = bytes;
-    while values.len() < 40 && !rest.is_empty() {
-        let Ok(document) = Document::from_reader(&mut rest) else {
-            break;
-        };
+    while values.len() < 40
+        && let Some(document) = next_document(&mut rest)
+    {
         values.extend(document.into_iter().map(|(_, v)| v));
     }
     if values.is_empty() {
@@ -504,7 +607,7 @@ pub fn check_index_order(input: &[u8]) {
 fn values_from_bytes(bytes: &[u8]) -> Vec<segmentum::bson::Bson> {
     use segmentum::bson::oid::ObjectId;
     use segmentum::bson::spec::BinarySubtype;
-    use segmentum::bson::{Binary, Bson, DateTime, Decimal128, Timestamp};
+    use segmentum::bson::{Binary, DateTime, Decimal128, Timestamp};
     let mut values = Vec::new();
     let mut rest = bytes;
     while let [kind, len, tail @ ..] = rest {

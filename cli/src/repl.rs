@@ -4,25 +4,30 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
-use crate::commands::{execute_command, one_line};
+use crate::commands::{CommandError, execute_command, one_line};
 use crate::text::decode;
 
-/// Runs commands from a script file, or from standard input if the path is
-/// `-`. Stops execution on the first error, or without one at `exit`.
-pub fn run_script(db: &Database, path: &PathBuf) -> Result<(), Box<dyn Error>> {
+/// Reads a script file, or standard input for the path `-`, as text. It is
+/// read before the database is opened, so that a script that is not there,
+/// or not text, leaves no new database and does not touch an existing one.
+pub fn read_script(path: &PathBuf) -> Result<String, Box<dyn Error>> {
     // UTF-8 with or without a byte order mark, or UTF-16 as Windows
     // PowerShell 5.1 writes it; see `text::decode`.
-    let script_content = if path.as_os_str() == "-" {
+    if path.as_os_str() == "-" {
         let mut bytes = Vec::new();
         std::io::stdin()
             .read_to_end(&mut bytes)
             .and_then(|_| decode(bytes))
-            .map_err(|e| format!("standard input: {e}"))?
+            .map_err(|e| format!("standard input: {e}").into())
     } else {
         fs::read(path)
             .and_then(decode)
-            .map_err(|e| format!("{}: {e}", path.display()))?
-    };
+            .map_err(|e| format!("{}: {e}", path.display()).into())
+    }
+}
+
+/// Runs the lines of a script that has been read.
+pub fn run_text(db: &Database, script_content: &str) -> Result<(), Box<dyn Error>> {
     // Written with `writeln!`, not `println!`, which panics when the reader
     // of a pipe has gone (`segmentum -s dump.sdbl | head`): the script then
     // stops with an error like any other.
@@ -41,12 +46,31 @@ pub fn run_script(db: &Database, path: &PathBuf) -> Result<(), Box<dyn Error>> {
         let stopped = |e: &dyn std::fmt::Display| {
             format!("{e}\nScript execution stopped at line {}", number + 1)
         };
-        writeln!(out, "> {}", one_line(trimmed)).map_err(|e| stopped(&e))?;
+        // Which stream failed, and whether the line was carried out before it
+        // did: a bare "No space left on device" read as if the database had
+        // run out of room, and as if the line could be run again.
+        let unwritten = |error: std::io::Error, ran: bool| {
+            let what = if ran {
+                "; the command was carried out and its answer could not be written"
+            } else {
+                "; the command was not run"
+            };
+            format!("{}{what}", stopped(&output(error)))
+        };
+        writeln!(out, "> {}", one_line(trimmed)).map_err(|e| unwritten(e, false))?;
         let response = execute_command(db, trimmed).map_err(|e| stopped(&e))?;
-        writeln!(out, "{response}").map_err(|e| stopped(&e))?;
+        writeln!(out, "{response}").map_err(|e| unwritten(e, true))?;
     }
-    out.flush()?;
+    out.flush().map_err(output)?;
     Ok(())
+}
+
+/// A failure of standard output, which names it as the file it is.
+fn output(error: std::io::Error) -> CommandError {
+    CommandError::File {
+        path: "standard output".to_string(),
+        error,
+    }
 }
 
 /// Runs the interactive REPL mode. Ctrl-C drops the line being typed and
@@ -64,7 +88,7 @@ pub fn run_repl(db: &Database) -> Result<(), Box<dyn Error>> {
         match rl.readline(">> ") {
             Ok(line) => {
                 let _ = rl.add_history_entry(line.as_str());
-                if run_lines(db, &line) == Flow::Exit {
+                if run_lines(db, &line)? == Flow::Exit {
                     return Ok(());
                 }
             }
@@ -84,23 +108,36 @@ pub enum Flow {
 
 /// Runs what was typed or pasted at the prompt: each line a command, as in a
 /// script, with empty lines and `#` comments skipped. `exit` stops at once.
-pub fn run_lines(db: &Database, input: &str) -> Flow {
+///
+/// A response that cannot be written because its reader has gone
+/// (`segmentum -f shop.sdb < commands | head -1`) ends the session as the end
+/// of input does. Any other failure of standard output, a full disk above all,
+/// is returned: the lines after it never run, and a session that dropped them
+/// quietly and exited 0 looked like one that had carried them all out.
+pub fn run_lines(db: &Database, input: &str) -> Result<Flow, CommandError> {
     for line in input.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         if trimmed.eq_ignore_ascii_case("exit") {
-            return Flow::Exit;
+            return Ok(Flow::Exit);
         }
-        let shown = match execute_command(db, trimmed) {
-            Ok(response) => writeln!(std::io::stdout(), "{response}"),
-            Err(e) => writeln!(std::io::stderr(), "Error: {e}"),
-        };
-        // Nowhere left to show the results: leave as at the end of input.
-        if shown.is_err() {
-            return Flow::Exit;
+        match execute_command(db, trimmed) {
+            Ok(response) => {
+                if let Err(error) = writeln!(std::io::stdout(), "{response}") {
+                    return match error.kind() {
+                        std::io::ErrorKind::BrokenPipe => Ok(Flow::Exit),
+                        _ => Err(output(error)),
+                    };
+                }
+            }
+            // The command's own error is a line of the log, and a session
+            // whose log cannot be written still does its work.
+            Err(e) => {
+                let _ = writeln!(std::io::stderr(), "Error: {e}");
+            }
         }
     }
-    Flow::Continue
+    Ok(Flow::Continue)
 }

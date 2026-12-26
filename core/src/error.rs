@@ -30,6 +30,20 @@ pub enum DbError {
         max: u32,
     },
 
+    /// A document, or a value given to a search of an index, has more levels
+    /// of documents and arrays inside each other than
+    /// [`MAX_DOCUMENT_DEPTH`](crate::MAX_DOCUMENT_DEPTH). A write that is
+    /// refused with this has written nothing. A read gives it for a document
+    /// that something other than this version of the library wrote;
+    /// [`Database::find_raw`](crate::Database::find_raw) still returns its
+    /// bytes.
+    NestedTooDeeply {
+        /// The id of the document; `None` for a value that is searched for.
+        id: Option<String>,
+        /// The limit in levels.
+        max: usize,
+    },
+
     /// The id is longer than [`MAX_ID_LENGTH`](crate::MAX_ID_LENGTH) bytes.
     IdTooLong {
         /// The id, cut after its first 50 bytes (on a character boundary) with
@@ -153,6 +167,16 @@ impl fmt::Display for DbError {
                 f,
                 "Document size {size} bytes exceeds maximum allowed size of {max} bytes"
             ),
+            DbError::NestedTooDeeply { id, max } => {
+                match id {
+                    Some(id) => write!(f, "Document '{id}'")?,
+                    None => f.write_str("The value searched for")?,
+                }
+                write!(
+                    f,
+                    " is nested deeper than the maximum of {max} levels of documents and arrays"
+                )
+            }
             DbError::IdTooLong { id, length, max } => write!(
                 f,
                 "Document ID '{id}' is too long ({length} bytes). Maximum length is {max} bytes"

@@ -13,7 +13,7 @@ use bson::raw::CString;
 use bson::spec::BinarySubtype;
 use bson::{Binary, Bson, Decimal128, Document, Regex, Timestamp, doc, oid::ObjectId};
 use common::Rng;
-use segmentum::{Database, IndexSpec};
+use segmentum::{Database, IndexSpec, MAX_DOCUMENT_DEPTH};
 use tempfile::tempdir;
 
 fn rank(v: &Bson) -> u8 {
@@ -330,6 +330,22 @@ fn random_value(rng: &mut Rng, pool: &[Bson], depth: u32) -> Bson {
     }
 }
 
+/// A value in `levels` documents and arrays, each with something before or after
+/// the next one, so that two of these part at any of the levels or at none.
+fn nested_value(rng: &mut Rng, pool: &[Bson], levels: usize) -> Bson {
+    let mut value = pool[rng.below(pool.len() as u64) as usize].clone();
+    for _ in 0..levels {
+        value = match rng.below(12) {
+            0 => Bson::Array(vec![value, Bson::Int32(0)]),
+            1 => Bson::Document(doc! { "a": value, "b": 0 }),
+            2 => Bson::Document(doc! { "": value }),
+            n if n < 7 => Bson::Array(vec![value]),
+            _ => Bson::Document(doc! { "a": value }),
+        };
+    }
+    value
+}
+
 fn ids_of(scan: impl Iterator<Item = segmentum::Result<(String, Document)>>) -> Vec<String> {
     scan.map(|item| item.unwrap().0).collect()
 }
@@ -357,6 +373,16 @@ fn run(seed: u64) {
     let mut values: Vec<Bson> = pool.clone();
     for _ in 0..300 {
         values.push(random_value(&mut rng, &pool, 3));
+    }
+    // Some of the same shape but for the innermost value.
+    for levels in [5, 50, MAX_DOCUMENT_DEPTH - 1] {
+        for shape in 0..8 {
+            for _ in 0..3 {
+                let innermost = pool[rng.below(pool.len() as u64) as usize].clone();
+                let mut shape = Rng::new(seed.wrapping_add(shape));
+                values.push(nested_value(&mut shape, &[innermost], levels));
+            }
+        }
     }
     for (i, value) in values.into_iter().enumerate() {
         let id = id_for(i);

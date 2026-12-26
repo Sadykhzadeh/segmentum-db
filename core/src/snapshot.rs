@@ -278,21 +278,26 @@ fn decode_parallel(
         }
         pos += ENTRY_OVERHEAD + key_len;
     }
-    let runs: Vec<Result<Run, &'static str>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = starts
-            .iter()
-            .enumerate()
-            .map(|(k, &start)| {
-                let n = per.min(count - k * per);
-                scope.spawn(move || decode_run(bytes, body_end, covered, start, n))
-            })
-            .collect();
-        handles
+    let runs: Result<Vec<Result<Run, &'static str>>, &'static str> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(starts.len());
+        for (k, &start) in starts.iter().enumerate() {
+            let n = per.min(count - k * per);
+            // The system will give no more threads (a container's pids limit,
+            // `TasksMax`, `ulimit -u`). The caller then decodes the whole
+            // snapshot on one thread, where `Scope::spawn` ended the process.
+            let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, move || {
+                decode_run(bytes, body_end, covered, start, n)
+            }) else {
+                return Err("no thread to decode the snapshot on");
+            };
+            handles.push(handle);
+        }
+        Ok(handles
             .into_iter()
             .map(|h| h.join().unwrap_or(Err("snapshot decoding failed")))
-            .collect()
+            .collect())
     });
-    let runs = runs.into_iter().collect::<Result<Vec<Run>, _>>()?;
+    let runs = runs?.into_iter().collect::<Result<Vec<Run>, _>>()?;
     for pair in runs.windows(2) {
         let last = pair[0].0.last().map(|(key, _)| key);
         let first = pair[1].0.first().map(|(key, _)| key);

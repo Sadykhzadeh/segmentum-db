@@ -1,9 +1,17 @@
 //! Integration tests for script execution behavior.
 
 use segmentum::Database;
-use segmentum_cli::repl::run_script;
+use segmentum_cli::repl::{read_script, run_text};
+use std::error::Error;
 use std::fs;
+use std::path::PathBuf;
 use tempfile::tempdir;
+
+/// Reading a script and running it, which `main` does in two steps so that a
+/// script it cannot read leaves the database alone.
+fn run_script(db: &Database, path: &PathBuf) -> Result<(), Box<dyn Error>> {
+    run_text(db, &read_script(path)?)
+}
 
 #[test]
 fn test_script_stops_on_error() {
@@ -183,13 +191,13 @@ fn pasted_lines_run_like_a_script() {
     let db = Database::open(dir.path().join("paste.sdb")).unwrap();
     let pasted =
         "# setup\n\ninsert {\"_id\": \"a\"}\n  # indented comment\ninsert {\"_id\": \"b\"}\n";
-    assert_eq!(run_lines(&db, pasted), Flow::Continue);
+    assert_eq!(run_lines(&db, pasted).unwrap(), Flow::Continue);
     assert_eq!(db.count(), 2);
 
     // A failing line is reported and the rest still runs, as at the prompt.
     let pasted =
         "insert {\"_id\": \"a\"}\ninsert {\"_id\": \"c\"}\nEXIT\ninsert {\"_id\": \"d\"}\n";
-    assert_eq!(run_lines(&db, pasted), Flow::Exit);
+    assert_eq!(run_lines(&db, pasted).unwrap(), Flow::Exit);
     assert!(db.contains("c"));
     assert!(!db.contains("d"));
 }
@@ -358,4 +366,128 @@ fn a_script_that_is_not_utf8_names_the_line() {
     let err = run_script(&db, &path).unwrap_err().to_string();
     assert!(err.contains("line 3"), "{err}");
     assert_eq!(db.count(), 0);
+}
+
+/// With nobody reading standard error, a warning, a usage error and a command
+/// error are dropped and the documented exit code is returned: writing them
+/// panicked, so a full or closed log took the command down with exit code 101
+/// before it had run.
+#[test]
+fn a_closed_error_output_does_not_panic_the_tool() {
+    use std::process::{Command, Stdio};
+    let dir = tempdir().unwrap();
+    // A few zero bytes: open logs one warning and writes the header again.
+    let started = dir.path().join("started.sdb");
+    fs::write(&started, [0u8; 16]).unwrap();
+    let cases: [(&[&str], i32); 3] = [
+        (&["--file", "started.sdb", "--script", "-"], 0),
+        (&["--nosuch"], 2),
+        (&["--file", "started.sdb", "--script", "missing.sdbl"], 1),
+    ];
+    for (args, code) in cases {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_segmentum"))
+            .args(args)
+            .current_dir(dir.path())
+            .env("SEGMENTUM_LOG", "warn")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take());
+        drop(child.stdin.take());
+        let out = child.wait_with_output().unwrap();
+        let shown = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {shown}");
+    }
+}
+
+/// Commands piped into the prompt whose answers cannot be written: the ones
+/// after the failure never run, so the session must not end as a success.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_standard_output_stops_piped_commands_with_an_error() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let Ok(full) = fs::File::options().write(true).open("/dev/full") else {
+        return;
+    };
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("piped.sdb");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_segmentum"))
+        .arg("--file")
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(full))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for id in ["a", "b", "c"] {
+        let _ = writeln!(stdin, "put {{\"_id\": \"{id}\"}}");
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("standard output"), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
+    assert_eq!(Database::open(&path).unwrap().ids(), ["a"]);
+}
+
+/// A script whose answers cannot be written says which stream failed and
+/// whether the line it stopped at had been carried out.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_script_that_cannot_be_answered_names_standard_output() {
+    use std::process::{Command, Stdio};
+    if fs::File::options().write(true).open("/dev/full").is_err() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("script.sdb");
+    let script = dir.path().join("two.sdbl");
+    fs::write(&script, "put {\"_id\": \"a\"}\nput {\"_id\": \"b\"}\n").unwrap();
+    let full = fs::File::options().write(true).open("/dev/full").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_segmentum"))
+        .arg("--file")
+        .arg(&path)
+        .arg("--script")
+        .arg(&script)
+        .stdout(Stdio::from(full))
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("standard output"), "{err}");
+    assert!(err.contains("Script execution stopped at line 1"), "{err}");
+    assert!(err.contains("was not run"), "{err}");
+    assert_eq!(Database::open(&path).unwrap().count(), 0);
+}
+
+/// A script that is not there, or is not text, changes nothing: it left a new,
+/// empty database and its lock file behind, and an existing database was
+/// opened for writing, which takes its lock and cuts a torn tail off it.
+#[test]
+fn a_script_that_cannot_be_read_leaves_the_database_alone() {
+    use std::process::Command;
+    let dir = tempdir().unwrap();
+    let not_text = dir.path().join("latin1.sdbl");
+    fs::write(&not_text, b"put {\"_id\": \"caf\xe9\"}\n").unwrap();
+    let files = dir.path().join("files");
+    fs::create_dir(&files).unwrap();
+    for script in [dir.path().join("missing.sdbl"), not_text] {
+        let out = Command::new(env!("CARGO_BIN_EXE_segmentum"))
+            .arg("--file")
+            .arg(files.join("new.sdb"))
+            .arg("--script")
+            .arg(&script)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains("sdbl"), "{err}");
+        assert_eq!(fs::read_dir(&files).unwrap().count(), 0, "{err}");
+    }
 }

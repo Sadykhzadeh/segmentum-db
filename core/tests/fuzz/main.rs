@@ -101,7 +101,13 @@ fn database_file_target() {
     let fixture = harness::fixture();
     let header_only = fixture.log[..32].to_vec();
     let first_frames = fixture.log[..fixture.log.len() / 2].to_vec();
-    let seeds = [fixture.log.clone(), header_only, first_frames, Vec::new()];
+    let seeds = [
+        fixture.log.clone(),
+        header_only,
+        first_frames,
+        Vec::new(),
+        harness::nested_log(),
+    ];
     run(
         "open_file",
         0xF11E,
@@ -139,7 +145,7 @@ fn definitions_target() {
 #[test]
 fn index_order_target() {
     let mut rng = Rng::new(0x5EED5);
-    let mut seeds = vec![harness::values_seed()];
+    let mut seeds = vec![harness::values_seed(), harness::nested_values_seed()];
     for _ in 0..4 {
         let len = 20 + rng.below(160) as usize;
         seeds.push((0..len).map(|_| rng.next() as u8).collect());
@@ -153,10 +159,11 @@ fn index_order_target() {
     );
 }
 
-/// Writes the seeds of the targets (a valid log, a valid snapshot, a valid
-/// definitions file and a document of values of every type, each with the mode
-/// byte that recomputes checksums) to `$SEGMENTUM_FUZZ_SEEDS/<target>`, as a
-/// starting corpus for cargo-fuzz. Run with `--ignored`.
+/// Writes the seeds of the targets (a valid log, one of documents nested around
+/// the limit, a valid snapshot, a valid definitions file, a document of values of
+/// every type and documents nested around the limit, each with the mode bytes)
+/// to `$SEGMENTUM_FUZZ_SEEDS/<target>`, as a starting corpus for cargo-fuzz.
+/// Run with `--ignored`.
 #[test]
 #[ignore = "writes files; see CONTRIBUTING.md"]
 fn write_seed_corpus() {
@@ -164,18 +171,20 @@ fn write_seed_corpus() {
         std::env::var_os("SEGMENTUM_FUZZ_SEEDS").expect("set SEGMENTUM_FUZZ_SEEDS to a directory"),
     );
     let fixture = harness::fixture();
-    for (target, bytes) in [
-        ("open_file", fixture.log.clone()),
-        ("snapshot_index", fixture.snapshot.clone()),
-        ("definitions", harness::definitions_seed().to_vec()),
-        ("index_order", harness::values_seed()),
+    for (target, name, bytes) in [
+        ("open_file", "valid", fixture.log.clone()),
+        ("open_file", "nested", harness::nested_log()),
+        ("snapshot_index", "valid", fixture.snapshot.clone()),
+        ("definitions", "valid", harness::definitions_seed().to_vec()),
+        ("index_order", "valid", harness::values_seed()),
+        ("index_order", "nested", harness::nested_values_seed()),
     ] {
         let dir = root.join(target);
         std::fs::create_dir_all(&dir).unwrap();
         for mode in [0u8, 1, 3] {
             let mut seed = vec![mode];
             seed.extend_from_slice(&bytes);
-            std::fs::write(dir.join(format!("valid-mode-{mode}")), seed).unwrap();
+            std::fs::write(dir.join(format!("{name}-mode-{mode}")), seed).unwrap();
         }
     }
 }
@@ -199,23 +208,27 @@ fn inputs_that_crashed_a_target_are_replayed() {
     }
 }
 
-/// The unmutated seeds pass both targets, in both modes: a guard against a
+/// The unmutated seeds pass their targets, in every mode: a guard against a
 /// harness that fails everything, or that skips what it should check.
 #[test]
 fn seeds_pass() {
     let fixture = harness::fixture();
-    for mode in [0u8, 1] {
-        let mut input = vec![mode];
-        input.extend_from_slice(&fixture.log);
-        harness::check_database_file(&input);
+    for mode in [0u8, 1, 2, 3] {
+        for log in [&fixture.log, &harness::nested_log()] {
+            let mut input = vec![mode];
+            input.extend_from_slice(log);
+            harness::check_database_file(&input);
+        }
         let mut input = vec![mode];
         input.extend_from_slice(&fixture.snapshot);
         harness::check_snapshot(&input);
         let mut input = vec![mode];
         input.extend_from_slice(harness::definitions_seed());
         harness::check_definitions(&input);
-        let mut input = vec![mode];
-        input.extend_from_slice(&harness::values_seed());
-        harness::check_index_order(&input);
+        for values in [harness::values_seed(), harness::nested_values_seed()] {
+            let mut input = vec![mode];
+            input.extend_from_slice(&values);
+            harness::check_index_order(&input);
+        }
     }
 }
