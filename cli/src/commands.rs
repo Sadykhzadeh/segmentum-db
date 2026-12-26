@@ -1376,6 +1376,10 @@ fn handle_explain(db: &Database, args: &str) -> Result<String, CommandError> {
         ));
     }
     let ids = query.id_range(&prefix);
+    // What the line reads without an index: the documents of the prefix and of
+    // the conditions on `_id`, which is also what `pick_index` weighed the
+    // index against.
+    let without_index = count_ids(db, &ids);
     Ok(match pick_index(db, &ids, &query)? {
         Some((choice, count)) => format!(
             "index {}, {} (on {}): {} of {} documents are read, and the other conditions are tested on each",
@@ -1383,14 +1387,23 @@ fn handle_explain(db: &Database, args: &str) -> Result<String, CommandError> {
             one_line(&choice.what),
             one_line(&choice.field),
             count,
-            db.count()
+            without_index
         ),
-        None if !ids.what.is_empty() => format!(
-            "primary index, {} (on _id): {} of {} documents are read, and the other conditions are tested on each",
-            one_line(&ids.what.join(" and ")),
-            count_ids(db, &ids),
-            db.count()
-        ),
+        // A prefix or an `_id` condition that leaves every document is a full
+        // scan, whatever it is written as.
+        None if without_index < db.count() => {
+            let mut what: Vec<String> = Vec::new();
+            if !prefix.is_empty() {
+                what.push(format!("the ids that start with '{}'", one_line(&prefix)));
+            }
+            what.extend(ids.what.iter().cloned());
+            format!(
+                "primary index, {} (on _id): {} of {} documents are read, and the other conditions are tested on each",
+                one_line(&what.join(" and ")),
+                without_index,
+                db.count()
+            )
+        }
         None => "full scan".to_string(),
     })
 }

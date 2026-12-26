@@ -90,9 +90,15 @@ fn explain_takes_every_line_that_looks_for_documents() {
             "{command}"
         );
         assert_eq!(explain(&format!("{command} where m = 3")), "full scan");
+        // A prefix that every id has leaves nothing out, so it is not named;
+        // together with the condition on `_id` it is the range that is read.
+        let range = if command.contains("scan d") {
+            "primary index, the ids that start with 'd' and < \"d05\" (on _id): 5 of 20"
+        } else {
+            "primary index, < \"d05\" (on _id): 5 of 20"
+        };
         assert!(
-            explain(&format!("{command} where _id < \"d05\""))
-                .starts_with("primary index, < \"d05\" (on _id): 5 of 20"),
+            explain(&format!("{command} where _id < \"d05\"")).starts_with(range),
             "{command}"
         );
     }

@@ -125,10 +125,14 @@ fn an_index_is_not_used_for_a_prefix_that_holds_fewer_documents() {
     }
     db.create_index("by_n", IndexSpec::field("n")).unwrap();
     // 50 documents in the range: a good start for all 400, a bad one for the
-    // 10 that begin with p00.
+    // 10 that begin with p00, which are read through the ids instead.
     for command in ["scan p00", "count p00"] {
         let out = run(&db, &format!("explain {command} where n < 50"));
-        assert_eq!(out, "full scan", "{command}");
+        assert_eq!(
+            out,
+            "primary index, the ids that start with 'p00' (on _id): 10 of 400 documents are read, and the other conditions are tested on each",
+            "{command}"
+        );
     }
     for command in ["scan p", "count p", "count"] {
         let out = run(&db, &format!("explain {command} where n < 50"));
@@ -137,8 +141,10 @@ fn an_index_is_not_used_for_a_prefix_that_holds_fewer_documents() {
             "{out}"
         );
     }
+    // The index is weighed against the ten documents of the prefix, not the
+    // four hundred of the database.
     let out = run(&db, "explain scan p00 where n = 3");
-    assert!(out.starts_with("index by_n, = 3 (on n): 1 of 400"), "{out}");
+    assert!(out.starts_with("index by_n, = 3 (on n): 1 of 10"), "{out}");
     assert_eq!(
         run(&db, "count p00 where n < 50"),
         "10 matching documents with prefix 'p00'"
@@ -179,4 +185,32 @@ fn only_the_documents_that_are_asked_for_are_read_from_an_index() {
         run(&db, "count where n = 5 limit 3"),
         "3 matching documents (limit 3 reached; there may be more)"
     );
+}
+
+/// `explain` of a prefixed line that starts from no index says what the prefix
+/// leaves to read, and keeps `full scan` for a prefix that leaves everything.
+#[test]
+fn explain_says_what_a_prefix_leaves_to_read() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("p.sdb")).unwrap();
+    db.set_sync_on_write(false);
+    for n in 0..100u32 {
+        db.put(doc! { "_id": format!("log/{n:03}"), "n": n })
+            .unwrap();
+    }
+    let run = |line: &str| match execute_command(&db, line) {
+        Ok(out) => out,
+        Err(e) => format!("error: {e}"),
+    };
+    let ten = "primary index, the ids that start with 'log/00' (on _id): \
+10 of 100 documents are read, and the other conditions are tested on each";
+    assert_eq!(run("explain scan log/00 where n >= 5"), ten);
+    assert_eq!(run("explain count log/00 where n >= 5"), ten);
+    assert_eq!(
+        run("count log/00 where n >= 5"),
+        "5 matching documents with prefix 'log/00'"
+    );
+    // A prefix that every id has, and no prefix at all, leave a full scan.
+    assert_eq!(run("explain scan log/0 where n >= 5"), "full scan");
+    assert_eq!(run("explain select where n >= 5"), "full scan");
 }
