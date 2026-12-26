@@ -261,7 +261,8 @@ pub fn execute_command(db: &Database, line: &str) -> Result<String, CommandError
 fn handle_index(db: &Database, args: &str) -> Result<String, CommandError> {
     const USAGE: &str = "index create <name> on <field> [unique] | index drop <name>";
     let words = index_words(args)?;
-    let words: Vec<&str> = words.iter().map(|w| &**w).collect();
+    let quoted: Vec<bool> = words.iter().map(|w| w.quoted).collect();
+    let words: Vec<&str> = words.iter().map(|w| &*w.text).collect();
     match words.as_slice() {
         [sub, name, on, field, rest @ ..]
             if sub.eq_ignore_ascii_case("create")
@@ -269,6 +270,18 @@ fn handle_index(db: &Database, args: &str) -> Result<String, CommandError> {
                 && (rest.is_empty()
                     || (rest.len() == 1 && rest[0].eq_ignore_ascii_case("unique"))) =>
         {
+            // `IndexSpec::field` reads a dot as the step into an embedded
+            // document, so the name the quotes asked for cannot be indexed at
+            // all. It said the index had been created, on the path instead,
+            // and a unique one then enforced nothing on the field named.
+            if quoted[3] && field.contains('.') {
+                return Err(CommandError::Index(format!(
+                    "a field name with a dot in it cannot be indexed, and in quotes \"{}\" is one such name; without the quotes {} is the path to the field {} of an embedded document",
+                    one_line(field),
+                    one_line(field),
+                    one_line(field.rsplit('.').next().unwrap_or_default())
+                )));
+            }
             let mut spec = IndexSpec::field(*field);
             let unique = !rest.is_empty();
             if unique {
@@ -305,21 +318,35 @@ fn handle_index(db: &Database, args: &str) -> Result<String, CommandError> {
     }
 }
 
+/// A word of an `index` command, and whether it was written in quotes: for a
+/// field that decides whether a dot in it is a step into an embedded document
+/// or part of the name.
+struct Word<'a> {
+    text: std::borrow::Cow<'a, str>,
+    quoted: bool,
+}
+
 /// The words of an `index` command: split at spaces, except that a word that
 /// starts with a quote is a JSON string and ends at its closing quote, for a
 /// name or a field that has a space in it.
-fn index_words(args: &str) -> Result<Vec<std::borrow::Cow<'_, str>>, CommandError> {
+fn index_words(args: &str) -> Result<Vec<Word<'_>>, CommandError> {
     let mut words = Vec::new();
     let mut rest = args.trim_start();
     while !rest.is_empty() {
         if rest.starts_with('"') {
             let mut strings = serde_json::Deserializer::from_str(rest).into_iter::<String>();
             let Some(word) = strings.next() else { break };
-            words.push(word.map_err(CommandError::Quoted)?.into());
+            words.push(Word {
+                text: word.map_err(CommandError::Quoted)?.into(),
+                quoted: true,
+            });
             rest = &rest[strings.byte_offset()..];
         } else {
             let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            words.push(rest[..end].into());
+            words.push(Word {
+                text: rest[..end].into(),
+                quoted: false,
+            });
             rest = &rest[end..];
         }
         rest = rest.trim_start();
