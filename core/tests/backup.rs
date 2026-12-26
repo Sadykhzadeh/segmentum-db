@@ -413,7 +413,15 @@ fn files_of(dir: &Path) -> std::collections::BTreeMap<std::ffi::OsString, Vec<u8
         .filter(|path| path.is_file())
         .map(|path| {
             let name = path.file_name().unwrap().to_os_string();
-            (name, fs::read(path).unwrap())
+            // Windows lets nobody read a file another handle has locked, so
+            // there an open database's lock file counts by its name alone.
+            let locked = cfg!(windows) && path.extension().is_some_and(|e| e == "lock");
+            let bytes = if locked {
+                Vec::new()
+            } else {
+                fs::read(path).unwrap()
+            };
+            (name, bytes)
         })
         .collect()
 }
