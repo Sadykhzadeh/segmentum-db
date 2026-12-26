@@ -92,12 +92,12 @@ The API reference is on [docs.rs](https://docs.rs/segmentum).
 
 ## Command line
 
-The `segmentum-cli` package installs a binary named `segmentum`, a REPL and script runner for a database file:
+The `segmentum-cli` package installs a binary named `segmentum`, a REPL and script runner for a database file. The scripts in `examples/` are in the repository, not in the installed package or the release archives, so the line that runs one needs a checkout of this repository:
 
 ```bash
 cargo install segmentum-cli --locked
 segmentum --file mydata.sdb                         # interactive
-segmentum --file shop.sdb --script examples/ecommerce.sdbl
+segmentum --file shop.sdb --script examples/ecommerce.sdbl   # from a checkout
 segmentum --file mydata.sdb --verify                # check every checksum and exit
 segmentum --file mydata.sdb --read-only             # read without writing, beside other readers
 ```
