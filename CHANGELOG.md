@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0
+## 0.3.0 (2026-12-27)
 
 Secondary indexes in the library, a command-line tool that answers questions about any field, and no stored document that can overflow the stack of a process that reads it. The `segmentum` library's API only gains items; the breaking changes are in the `segmentum-cli` package's library and are named in the paragraph after this summary. The main points, each spelled out in the entries below:
 
