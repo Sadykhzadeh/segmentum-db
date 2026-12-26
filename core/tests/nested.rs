@@ -287,6 +287,24 @@ fn a_deeper_document_in_a_file_has_its_place_in_an_index() {
     }
 }
 
+#[test]
+fn a_search_for_a_value_beyond_the_limit_is_refused() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("search.sdb")).unwrap();
+    db.create_index("by_a", IndexSpec::field("a")).unwrap();
+    db.insert(doc! { "_id": "x", "a": 1 }).unwrap();
+    for holder in HOLDERS {
+        for levels in [MAX_DOCUMENT_DEPTH + 1, 2_000] {
+            let deep = nested_value(levels, holder);
+            assert_too_deep(db.find_by("by_a", &deep), None);
+            assert_too_deep(db.scan_index("by_a", ..=deep), None);
+        }
+        let limit = nested_value(MAX_DOCUMENT_DEPTH, holder);
+        assert_eq!(db.count_by("by_a", &limit).unwrap(), 0);
+        assert_eq!(db.count_index("by_a", ..limit).unwrap(), 1);
+    }
+}
+
 /// A record whose document says it is shorter than the record. The library does
 /// not write one, and `find` gave the part that the length covers for the whole.
 #[test]

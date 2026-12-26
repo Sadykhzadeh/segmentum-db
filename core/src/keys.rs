@@ -40,6 +40,7 @@
 use bson::raw::{RawArrayIter, RawBsonRef, RawDocument};
 use bson::{Bson, RawBson};
 
+use crate::decode;
 use crate::error::{DbError, Result};
 
 const MIN_KEY: u8 = 0x01;
@@ -75,6 +76,13 @@ const POSITIVE_INFINITY: u8 = 0x06;
 
 /// Encodes a value that a caller gives to a query.
 pub(crate) fn encode_bson(value: &Bson) -> Result<Vec<u8>> {
+    // The conversion below and the drop of what it makes recurse.
+    if !decode::value_fits(value) {
+        return Err(DbError::NestedTooDeeply {
+            id: None,
+            max: decode::MAX_DOCUMENT_DEPTH,
+        });
+    }
     let raw =
         RawBson::try_from(value.clone()).map_err(|e| DbError::InvalidDocument(e.to_string()))?;
     let mut out = Vec::new();

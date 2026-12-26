@@ -173,6 +173,11 @@ pub(crate) fn document_fits(doc: &Document) -> bool {
     fits_in(doc, MAX_DOCUMENT_DEPTH)
 }
 
+/// Whether `value` has at most [`MAX_DOCUMENT_DEPTH`] levels.
+pub(crate) fn value_fits(value: &Bson) -> bool {
+    value_fits_in(value, MAX_DOCUMENT_DEPTH)
+}
+
 fn fits_in(doc: &Document, levels: usize) -> bool {
     levels > 0 && doc.values().all(|v| value_fits_in(v, levels - 1))
 }
@@ -331,8 +336,10 @@ mod tests {
                 assert_eq!(document_fits(&doc), fits, "{levels} levels");
                 let read = decode(&doc.to_vec().unwrap());
                 assert_eq!(read.is_ok(), fits, "{levels} levels");
+                assert!(value_fits(&value));
                 value = wrap(value);
             }
+            assert!(!value_fits(&value));
         }
     }
 }
