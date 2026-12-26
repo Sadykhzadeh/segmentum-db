@@ -30,6 +30,16 @@ pub enum DbError {
         max: u32,
     },
 
+    /// A document has more levels of documents and arrays inside each other than
+    /// [`MAX_DOCUMENT_DEPTH`](crate::MAX_DOCUMENT_DEPTH). A write that is
+    /// refused with this has written nothing.
+    NestedTooDeeply {
+        /// The id of the document, if it has one.
+        id: Option<String>,
+        /// The limit in levels.
+        max: usize,
+    },
+
     /// The id is longer than [`MAX_ID_LENGTH`](crate::MAX_ID_LENGTH) bytes.
     IdTooLong {
         /// The id, cut after its first 50 bytes (on a character boundary) with
@@ -153,6 +163,16 @@ impl fmt::Display for DbError {
                 f,
                 "Document size {size} bytes exceeds maximum allowed size of {max} bytes"
             ),
+            DbError::NestedTooDeeply { id, max } => {
+                match id {
+                    Some(id) => write!(f, "Document '{id}'")?,
+                    None => f.write_str("Document")?,
+                }
+                write!(
+                    f,
+                    " is nested deeper than the maximum of {max} levels of documents and arrays"
+                )
+            }
             DbError::IdTooLong { id, length, max } => write!(
                 f,
                 "Document ID '{id}' is too long ({length} bytes). Maximum length is {max} bytes"

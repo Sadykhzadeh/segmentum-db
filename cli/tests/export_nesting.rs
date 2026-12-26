@@ -2,7 +2,7 @@
 //! says which document would have been one.
 
 use bson::{Bson, Document, JavaScriptCodeWithScope, doc};
-use segmentum::Database;
+use segmentum::{Database, MAX_DOCUMENT_DEPTH};
 use segmentum_cli::commands::execute_command;
 use std::path::Path;
 use tempfile::tempdir;
@@ -87,29 +87,19 @@ fn what_export_writes_import_reads_at_every_depth_near_the_limit() {
     }
 }
 
-/// Twenty thousand levels took the whole process down with its stack.
+/// A document as deep as the database takes, which is far deeper than a line
+/// of JSON may be: it has to be named, not take the process down.
 #[test]
-fn a_document_nested_without_end_is_an_error_that_names_it() {
-    const LEVELS: usize = 20_000;
+fn a_document_nested_to_the_limit_is_an_error_that_names_it() {
+    const LEVELS: usize = MAX_DOCUMENT_DEPTH - 3;
     let dir = tempdir().unwrap();
     let db = Database::open(dir.path().join("db.sdb")).unwrap();
-    // Building, storing and dropping the tree needs a large stack; reading
-    // the stored bytes must not.
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .stack_size(1 << 30)
-            .spawn_scoped(scope, || {
-                put(&db, "bottomless", nested(LEVELS, false, Bson::Null));
-                let code = Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope {
-                    code: "x".into(),
-                    scope: doc! { "d": nested(LEVELS, true, Bson::Null) },
-                });
-                put(&db, "code", code);
-            })
-            .unwrap()
-            .join()
-            .unwrap();
+    put(&db, "bottomless", nested(LEVELS, false, Bson::Null));
+    let code = Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope {
+        code: "x".into(),
+        scope: doc! { "d": nested(LEVELS - 1, true, Bson::Null) },
     });
+    put(&db, "code", code);
     put(&db, "flat", Bson::Null);
     let file = dir.path().join("out.jsonl");
     let e = export(&db, &file).unwrap_err();

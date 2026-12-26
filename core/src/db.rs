@@ -12,6 +12,7 @@ use std::sync::{
 use bson::{Bson, Document, RawDocumentBuf};
 
 use crate::batch::{BatchOp, WriteBatch};
+use crate::decode;
 use crate::error::{DbError, Result};
 use crate::fileio::{At, read_exact_at};
 use crate::format::{
@@ -4894,8 +4895,14 @@ fn write_frame(
     Ok(())
 }
 
-/// Serializes a document to BSON bytes.
+/// Serializes a document to BSON bytes, if it is one that can be read back.
 fn serialize(doc: &Document) -> Result<Vec<u8>> {
+    if !decode::document_fits(doc) {
+        return Err(DbError::NestedTooDeeply {
+            id: document_id(doc)?,
+            max: decode::MAX_DOCUMENT_DEPTH,
+        });
+    }
     doc.to_vec()
         .map_err(|e| DbError::InvalidDocument(e.to_string()))
 }

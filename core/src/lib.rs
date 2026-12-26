@@ -57,7 +57,10 @@
 //!   or a range of values of a field that has a secondary index
 //!   ([`Database::create_index`]). There are no other queries.
 //! - **Limits:** a document is at most [`MAX_DOCUMENT_SIZE`] bytes of BSON, and its
-//!   `_id` is a string of at most [`MAX_ID_LENGTH`] bytes or an ObjectId.
+//!   `_id` is a string of at most [`MAX_ID_LENGTH`] bytes or an ObjectId. Documents
+//!   and arrays nest at most [`MAX_DOCUMENT_DEPTH`] levels: a deeper document is
+//!   refused with [`DbError::NestedTooDeeply`], because decoding, cloning or
+//!   dropping one takes stack for every level.
 //! - **Durability:** by default a write is on stable storage when the call returns.
 //!   [`Database::set_sync_on_write`] turns that off for bulk loads.
 //! - **Damage is reported, not hidden.** A torn write at the end of the file is cut
@@ -80,6 +83,7 @@
 mod batch;
 mod crc;
 mod db;
+mod decode;
 mod error;
 mod fileio;
 mod format;
@@ -99,6 +103,7 @@ pub use db::{
     Changed, CompactionPolicy, DEFAULT_CHECKPOINT_EVERY_BYTES, Database, DbInfo, OpenReport,
     Options, ProblemKind, RawScan, Recovery, Scan, SnapshotStatus, VerifyProblem, VerifyReport,
 };
+pub use decode::MAX_DOCUMENT_DEPTH;
 pub use error::{DbError, Result};
 pub use format::{
     FORMAT_VERSION, HEADER_SIZE, MAX_FRAME_OPERATIONS as MAX_BATCH_OPERATIONS,
