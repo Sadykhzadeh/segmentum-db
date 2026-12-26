@@ -359,3 +359,37 @@ fn a_script_that_is_not_utf8_names_the_line() {
     assert!(err.contains("line 3"), "{err}");
     assert_eq!(db.count(), 0);
 }
+
+/// With nobody reading standard error, a warning, a usage error and a command
+/// error are dropped and the documented exit code is returned: writing them
+/// panicked, so a full or closed log took the command down with exit code 101
+/// before it had run.
+#[test]
+fn a_closed_error_output_does_not_panic_the_tool() {
+    use std::process::{Command, Stdio};
+    let dir = tempdir().unwrap();
+    // A few zero bytes: open logs one warning and writes the header again.
+    let started = dir.path().join("started.sdb");
+    fs::write(&started, [0u8; 16]).unwrap();
+    let cases: [(&[&str], i32); 3] = [
+        (&["--file", "started.sdb", "--script", "-"], 0),
+        (&["--nosuch"], 2),
+        (&["--file", "started.sdb", "--script", "missing.sdbl"], 1),
+    ];
+    for (args, code) in cases {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_segmentum"))
+            .args(args)
+            .current_dir(dir.path())
+            .env("SEGMENTUM_LOG", "warn")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take());
+        drop(child.stdin.take());
+        let out = child.wait_with_output().unwrap();
+        let shown = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {shown}");
+    }
+}

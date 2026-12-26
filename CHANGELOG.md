@@ -55,6 +55,7 @@ The library's changes are additions, one of them a new `DbError` variant (the en
 - A database whose lock file the process may read but not write can be opened for writing. The lock file belongs to the user who opened the database first (root, after one `sudo segmentum`), and every other user was refused with `PermissionDenied` even where they could write the database itself.
 
 ### Command-line tool
+- A log line or an error that cannot be written to standard error is dropped, and the command runs and ends with its documented exit code. Writing one panicked, so with a full log disk or a reader that had gone, a single warning at open ended the tool with exit code 101 before it had run the command, and an ordinary error exited 101 instead of 1.
 - `export <path> where ...` reads only the documents that `select` with the same `where` reads, where it read every document: the range of an index that covers the condition, or the range a condition on `_id` leaves. The file is the same, and the documents are read a few at a time, so an export of more than fits in memory still works.
 - A script or an import file in UTF-16 that is damaged is reported with the line of the damage (`stream did not contain valid UTF-16 at line 3`), as one in UTF-8 is.
 - `import` of a JSON array of documents, as `mongoexport --jsonArray` writes one, or of a document over several lines says that it takes one document on each line, where it repeated only the parser ("EOF while parsing a list at line 1 column 1").

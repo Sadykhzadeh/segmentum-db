@@ -133,13 +133,22 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Parsed, String> {
 /// Prints Segmentum's log records at or above the level in `SEGMENTUM_LOG`.
 struct StderrLog;
 
+/// Writes a line to standard error, and does nothing if it cannot be written.
+/// `eprintln!` panics then, which turned a warning into exit code 101 and
+/// stopped the command whenever the log disk was full or its reader had gone.
+macro_rules! to_stderr {
+    ($($arg:tt)*) => {
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    };
+}
+
 impl log::Log for StderrLog {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
         metadata.level() <= log::max_level() && metadata.target().starts_with("segmentum")
     }
     fn log(&self, record: &log::Record) {
         if self.enabled(record.metadata()) {
-            eprintln!("[{}] {}", record.level(), record.args());
+            to_stderr!("[{}] {}", record.level(), record.args());
         }
     }
     fn flush(&self) {}
@@ -162,7 +171,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(message) => {
-            eprintln!("error: {message}");
+            to_stderr!("error: {message}");
             return ExitCode::from(2);
         }
     };
@@ -198,7 +207,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("Error: {e}");
+            to_stderr!("Error: {e}");
             ExitCode::FAILURE
         }
     }
