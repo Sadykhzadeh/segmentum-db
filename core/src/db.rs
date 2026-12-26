@@ -814,8 +814,8 @@ pub struct Database {
     checkpoints: Mutex<Checkpoints>,
     /// Length of the newest snapshot file, 0 if none is known.
     snapshot_len: AtomicU64,
-    /// There is a snapshot file that open did not use: see
-    /// [`Database::discard_unused_snapshot`].
+    /// There is a snapshot file that does not belong to the log open found:
+    /// see [`Database::discard_unused_snapshot`].
     snapshot_unused: AtomicBool,
     /// Whether a failure to remove that snapshot has been logged, so that a
     /// commit that keeps retrying it says so once and not on every write.
@@ -1272,6 +1272,7 @@ impl Database {
             recovery,
             report,
             snapshot_len,
+            snapshot_stale,
         } = recover(&io, &write, &path, &options)?;
         let files = Arc::new(Files {
             readers: open_readers(&path, &write)?,
@@ -1292,8 +1293,7 @@ impl Database {
         if !read_only {
             remove_leftovers(&io, &path);
         }
-        let snapshot_unused =
-            report.snapshot_offset.is_none() && snapshot::path_of(&path).is_file();
+        let snapshot_unused = snapshot_stale && snapshot::path_of(&path).is_file();
         // The growth rule of automatic compaction counts from what a
         // compaction would leave of the file as it is now: a file opened full
         // of dead bytes can still be compacted at once, but one opened right
@@ -1926,13 +1926,20 @@ impl Database {
         Ok(start)
     }
 
-    /// Removes a snapshot that open did not use, before the log grows. A log
-    /// that was put back to an earlier state (the file restored from a copy,
-    /// its `.index` left where it was) carries the same id as the snapshot of
-    /// the later state, and once it has grown to the length that one covers,
-    /// only the last frame tells the two histories apart. Where that is the
-    /// same in both, open would take the index of the other history. A
-    /// snapshot written since open has replaced that file, and stays.
+    /// Removes a snapshot that does not belong to the log open found, before
+    /// the log grows. A log that was put back to an earlier state (the file
+    /// restored from a copy, its `.index` left where it was) carries the same
+    /// id as the snapshot of the later state, and once it has grown to the
+    /// length that one covers, only the last frame tells the two histories
+    /// apart. Where that is the same in both, open would take the index of the
+    /// other history. A snapshot written since open has replaced that file,
+    /// and stays.
+    ///
+    /// A snapshot that open only failed to read, because of an I/O error or a
+    /// permission it did not have, is not removed: it may be the snapshot of
+    /// this log, and the next open reads it again. One that
+    /// [`Options::full_walk`] kept open from looking at is removed, since
+    /// nothing then says which history it holds.
     ///
     /// A removal that fails leaves the mark set, so that the next commit tries
     /// again: until the file is gone, an open after the log has grown back to
@@ -4241,6 +4248,28 @@ struct Recovered {
     report: OpenReport,
     /// Length of the snapshot file that was used, 0 if none was.
     snapshot_len: u64,
+    /// The snapshot file beside the log does not belong to the log as it is
+    /// now, or was not looked at: see [`Database::discard_unused_snapshot`].
+    snapshot_stale: bool,
+}
+
+/// Why a snapshot that exists was not used.
+enum Unusable {
+    /// Its bytes, or the log that it had to be checked against, could not be
+    /// read. It may still be the snapshot of this log, so it is kept: the
+    /// next open reads it again.
+    Unread(String),
+    /// It was read, and belongs to another file or to a history this log no
+    /// longer has.
+    Stale(String),
+}
+
+impl Unusable {
+    fn reason(self) -> String {
+        match self {
+            Unusable::Unread(reason) | Unusable::Stale(reason) => reason,
+        }
+    }
 }
 
 /// The tail of a log that has a header and no frame.
@@ -4262,13 +4291,17 @@ fn load_snapshot(
     header: &[u8; HEADER_SIZE],
     id: u64,
     file_len: u64,
-) -> std::result::Result<Option<Snapshot>, String> {
+) -> std::result::Result<Option<Snapshot>, Unusable> {
     let bytes = match std::fs::read(snapshot::path_of(path)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("the snapshot file could not be read: {e}")),
+        Err(e) => {
+            return Err(Unusable::Unread(format!(
+                "the snapshot file could not be read: {e}"
+            )));
+        }
     };
-    let snap = snapshot::decode(&bytes).map_err(str::to_string)?;
+    let snap = snapshot::decode(&bytes).map_err(|e| Unusable::Stale(e.to_string()))?;
     drop(bytes);
     check_snapshot_against_log(&snap, file, header, id, file_len)?;
     Ok(Some(snap))
@@ -4280,34 +4313,41 @@ fn check_snapshot_against_log(
     header: &[u8; HEADER_SIZE],
     id: u64,
     file_len: u64,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), Unusable> {
+    let stale = |reason: &str| Err(Unusable::Stale(reason.to_string()));
     if snap.id != id {
-        return Err("the snapshot belongs to another database file (different id)".into());
+        return stale("the snapshot belongs to another database file (different id)");
     }
     if snap.covered > file_len {
-        return Err("the snapshot covers more than the file holds".into());
+        return stale("the snapshot covers more than the file holds");
     }
     if snap.covered == HEADER_SIZE as u64 {
         return if snap.tail == header_tail(header) {
             Ok(())
         } else {
-            Err("the snapshot's anchor is not the header's checksum".into())
+            stale("the snapshot's anchor is not the header's checksum")
         };
     }
-    let io = |e: std::io::Error| format!("the log could not be read to check the snapshot: {e}");
+    let io = |e: std::io::Error| {
+        Unusable::Unread(format!(
+            "the log could not be read to check the snapshot: {e}"
+        ))
+    };
     let mut head = [0u8; FRAME_HEADER_SIZE];
     read_exact_at(file, &mut head, snap.tail.frame_start).map_err(io)?;
-    let total = declared_frame_len(&head)
-        .map_err(|_| "no frame starts where the snapshot says its last frame does".to_string())?;
+    let Ok(total) = declared_frame_len(&head) else {
+        return stale("no frame starts where the snapshot says its last frame does");
+    };
     if snap.tail.frame_start + total as u64 != snap.covered {
-        return Err("the snapshot's covered end is not the end of a frame".into());
+        return stale("the snapshot's covered end is not the end of a frame");
     }
     let mut bytes = vec![0u8; total];
     read_exact_at(file, &mut bytes, snap.tail.frame_start).map_err(io)?;
-    let frame = Frame::parse(&bytes)
-        .map_err(|_| "the frame at the snapshot's covered end does not verify".to_string())?;
+    let Ok(frame) = Frame::parse(&bytes) else {
+        return stale("the frame at the snapshot's covered end does not verify");
+    };
     if frame.crc() != snap.tail.anchor {
-        return Err("the frame at the snapshot's covered end is not the one it recorded".into());
+        return stale("the frame at the snapshot's covered end is not the one it recorded");
     }
     Ok(())
 }
@@ -4333,6 +4373,7 @@ fn recover(io: &Io, file: &File, path: &Path, options: &Options) -> Result<Recov
         recovery: None,
         report: OpenReport::default(),
         snapshot_len: 0,
+        snapshot_stale: false,
     };
     let file_len = file.metadata()?.len();
     if options.read_only && file_len < HEADER_SIZE as u64 {
@@ -4373,6 +4414,9 @@ fn recover(io: &Io, file: &File, path: &Path, options: &Options) -> Result<Recov
     let mut start = HEADER_SIZE as u64;
     let mut tail = header_tail(&header);
     let mut snapshot_len = 0;
+    // A snapshot that was not looked at tells nothing about its history, so it
+    // is treated as stale; one that could not be read may still be this log's.
+    let mut snapshot_stale = options.full_walk;
     if !options.full_walk {
         match load_snapshot(file, path, &header, id, file_len) {
             Ok(Some(snap)) => {
@@ -4384,7 +4428,9 @@ fn recover(io: &Io, file: &File, path: &Path, options: &Options) -> Result<Recov
                 index = snap.index;
             }
             Ok(None) => {}
-            Err(reason) => {
+            Err(unusable) => {
+                snapshot_stale = matches!(unusable, Unusable::Stale(_));
+                let reason = unusable.reason();
                 log::debug!("Ignoring the snapshot: {reason}.");
                 report.snapshot_ignored = Some(reason);
             }
@@ -4450,6 +4496,7 @@ fn recover(io: &Io, file: &File, path: &Path, options: &Options) -> Result<Recov
         recovery,
         report,
         snapshot_len,
+        snapshot_stale,
     })
 }
 
