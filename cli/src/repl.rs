@@ -7,22 +7,27 @@ use std::path::PathBuf;
 use crate::commands::{CommandError, execute_command, one_line};
 use crate::text::decode;
 
-/// Runs commands from a script file, or from standard input if the path is
-/// `-`. Stops execution on the first error, or without one at `exit`.
-pub fn run_script(db: &Database, path: &PathBuf) -> Result<(), Box<dyn Error>> {
+/// Reads a script file, or standard input for the path `-`, as text. It is
+/// read before the database is opened, so that a script that is not there,
+/// or not text, leaves no new database and does not touch an existing one.
+pub fn read_script(path: &PathBuf) -> Result<String, Box<dyn Error>> {
     // UTF-8 with or without a byte order mark, or UTF-16 as Windows
     // PowerShell 5.1 writes it; see `text::decode`.
-    let script_content = if path.as_os_str() == "-" {
+    if path.as_os_str() == "-" {
         let mut bytes = Vec::new();
         std::io::stdin()
             .read_to_end(&mut bytes)
             .and_then(|_| decode(bytes))
-            .map_err(|e| format!("standard input: {e}"))?
+            .map_err(|e| format!("standard input: {e}").into())
     } else {
         fs::read(path)
             .and_then(decode)
-            .map_err(|e| format!("{}: {e}", path.display()))?
-    };
+            .map_err(|e| format!("{}: {e}", path.display()).into())
+    }
+}
+
+/// Runs the lines of a script that has been read.
+pub fn run_text(db: &Database, script_content: &str) -> Result<(), Box<dyn Error>> {
     // Written with `writeln!`, not `println!`, which panics when the reader
     // of a pipe has gone (`segmentum -s dump.sdbl | head`): the script then
     // stops with an error like any other.

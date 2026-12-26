@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use repl::{run_repl, run_script};
+use repl::{read_script, run_repl, run_text};
 
 const USAGE: &str = "\
 Command-line REPL and script runner for the Segmentum document database
@@ -191,17 +191,28 @@ fn main() -> ExitCode {
                 e => format!("{}: {e}", cli.file.display()).into(),
             })
     } else {
-        let opened = if cli.read_only {
-            Database::open_read_only(&cli.file)
-        } else {
-            Database::open(&cli.file)
-        };
-        match opened {
-            Ok(db) => match cli.script {
-                Some(script) => run_script(&db, &script),
-                None => run_repl(&db),
-            },
-            Err(e) => Err(format!("Failed to open database {}: {e}", cli.file.display()).into()),
+        // The script is read first: a name that is not there, or a file that
+        // is not text, left behind a new, empty database and its lock file,
+        // and took the lock of an existing one and cut a torn tail off it,
+        // for a run that did nothing.
+        match cli.script.as_ref().map(read_script).transpose() {
+            Err(e) => Err(e),
+            Ok(script) => {
+                let opened = if cli.read_only {
+                    Database::open_read_only(&cli.file)
+                } else {
+                    Database::open(&cli.file)
+                };
+                match opened {
+                    Ok(db) => match script {
+                        Some(text) => run_text(&db, &text),
+                        None => run_repl(&db),
+                    },
+                    Err(e) => {
+                        Err(format!("Failed to open database {}: {e}", cli.file.display()).into())
+                    }
+                }
+            }
         }
     };
     match result {

@@ -1,9 +1,17 @@
 //! Integration tests for script execution behavior.
 
 use segmentum::Database;
-use segmentum_cli::repl::run_script;
+use segmentum_cli::repl::{read_script, run_text};
+use std::error::Error;
 use std::fs;
+use std::path::PathBuf;
 use tempfile::tempdir;
+
+/// Reading a script and running it, which `main` does in two steps so that a
+/// script it cannot read leaves the database alone.
+fn run_script(db: &Database, path: &PathBuf) -> Result<(), Box<dyn Error>> {
+    run_text(db, &read_script(path)?)
+}
 
 #[test]
 fn test_script_stops_on_error() {
@@ -456,4 +464,30 @@ fn a_script_that_cannot_be_answered_names_standard_output() {
     assert!(err.contains("Script execution stopped at line 1"), "{err}");
     assert!(err.contains("was not run"), "{err}");
     assert_eq!(Database::open(&path).unwrap().count(), 0);
+}
+
+/// A script that is not there, or is not text, changes nothing: it left a new,
+/// empty database and its lock file behind, and an existing database was
+/// opened for writing, which takes its lock and cuts a torn tail off it.
+#[test]
+fn a_script_that_cannot_be_read_leaves_the_database_alone() {
+    use std::process::Command;
+    let dir = tempdir().unwrap();
+    let not_text = dir.path().join("latin1.sdbl");
+    fs::write(&not_text, b"put {\"_id\": \"caf\xe9\"}\n").unwrap();
+    let files = dir.path().join("files");
+    fs::create_dir(&files).unwrap();
+    for script in [dir.path().join("missing.sdbl"), not_text] {
+        let out = Command::new(env!("CARGO_BIN_EXE_segmentum"))
+            .arg("--file")
+            .arg(files.join("new.sdb"))
+            .arg("--script")
+            .arg(&script)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains("sdbl"), "{err}");
+        assert_eq!(fs::read_dir(&files).unwrap().count(), 0, "{err}");
+    }
 }
