@@ -27,7 +27,12 @@ segmentum = { version = "0.2.0", path = "../core" }
 log = { workspace = true }
 bson = { workspace = true, features = ["serde", "serde_json-1"] }
 serde = "1"
-serde_json = { workspace = true, features = ["preserve_order"] }
+# float_roundtrip reads a number with every digit of a double as the double it
+# names. Without it the parser does one rounded multiply or divide by a power
+# of ten, which lands on a neighbouring double for a few percent of such
+# numbers: the value stored, and a condition's own number, were then not the
+# one that was written.
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 
 # Dependencies for the CLI
 rustyline = "19.0"
