@@ -3481,6 +3481,19 @@ impl Database {
         self.read_state().secondary.count(name, &[], &bounds)
     }
 
+    /// How many entries [`Database::scan_index_prefixed`] would return for
+    /// `prefix` and `bounds`, without reading any document or copying the
+    /// range: a walk over the index, as [`Database::count_index`] is for an
+    /// index of one field.
+    pub fn count_index_prefixed<R: RangeBounds<Bson>>(
+        &self,
+        name: &str,
+        prefix: &[Bson],
+        bounds: R,
+    ) -> Result<usize> {
+        self.read_state().secondary.count(name, prefix, &bounds)
+    }
+
     /// The ids [`Database::find_by`] would return, without reading any
     /// document.
     pub fn ids_by(&self, name: &str, value: &Bson) -> Result<Vec<String>> {

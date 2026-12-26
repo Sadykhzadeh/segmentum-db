@@ -1186,13 +1186,7 @@ fn count_ids(db: &Database, ids: &IdRange) -> usize {
 
 /// How many documents are in the range of the index.
 fn count_range(db: &Database, choice: &IndexChoice) -> Result<usize, DbError> {
-    if choice.fixed.is_empty() {
-        db.count_index(&choice.name, choice.bounds.clone())
-    } else {
-        let bounds = choice.bounds.clone();
-        let range = db.scan_index_prefixed(&choice.name, &choice.fixed, bounds)?;
-        Ok(range.len())
-    }
+    db.count_index_prefixed(&choice.name, &choice.fixed, choice.bounds.clone())
 }
 
 /// The index a `where` on the documents of `ids` can start from, if there is
