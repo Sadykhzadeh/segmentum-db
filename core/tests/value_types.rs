@@ -12,6 +12,13 @@ use bson::{Binary, Bson, DateTime, Decimal128, Document, Regex, Timestamp, doc};
 use segmentum::{Database, Options};
 use tempfile::tempdir;
 
+/// A `DbPointer`, which `bson` makes only from bytes.
+fn db_pointer() -> Bson {
+    let bytes = b"\x1D\0\0\0\x0Cp\0\x05\0\0\0db.c\0twelve bytes\0";
+    let doc = Document::from_reader(&bytes[..]).unwrap();
+    doc.get("p").unwrap().clone()
+}
+
 fn sample() -> Document {
     let nan_with_payload = f64::from_bits(0x7ff8_0000_0000_1234);
     doc! {
@@ -42,6 +49,7 @@ fn sample() -> Document {
             code: "x + 1".into(),
             scope: doc! { "x": 41 },
         }),
+        "pointer": db_pointer(),
         "regex": Bson::RegularExpression(Regex { pattern: "^a.*z$".try_into().unwrap(), options: "im".try_into().unwrap() }),
         "timestamp": Bson::Timestamp(Timestamp { time: u32::MAX, increment: 7 }),
         "date": DateTime::from_millis(-62_135_596_800_000),

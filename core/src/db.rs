@@ -4172,45 +4172,58 @@ fn read_put_op(file: &File, id: &str, entry: IndexEntry) -> Result<Vec<u8>> {
 /// Reads and verifies the document `entry` points to, as a `T`.
 fn read_checked<T: Decode>(file: &File, id: &str, entry: IndexEntry) -> Result<T> {
     let buf = read_put_op(file, id, entry)?;
-    let doc = checked_document(&buf, id, entry)?;
-    let start = doc.as_ptr() as usize - buf.as_ptr() as usize;
-    let end = start + doc.len();
-    T::decode_owned(buf, start..end)
+    let bytes = checked_document(&buf, id, entry)?.bytes;
+    let start = bytes.as_ptr() as usize - buf.as_ptr() as usize;
+    let end = start + bytes.len();
+    T::decode_owned(id, buf, start..end)
+}
+
+/// The bytes of a document whose record has been verified, and its id, which
+/// an error of decoding them names.
+struct Checked<'a> {
+    id: &'a str,
+    bytes: &'a [u8],
 }
 
 /// Verifies the put operation `buf` (the bytes `entry` points to) and returns
-/// the bytes of its document.
-fn checked_document<'a>(buf: &'a [u8], id: &str, entry: IndexEntry) -> Result<&'a [u8]> {
-    check_put_op(buf, id, entry.size as usize).map_err(|reason| DbError::CorruptedData {
-        offset: entry.offset,
-        reason: format!("{reason} (document '{id}')"),
-    })
+/// the document in it.
+fn checked_document<'a>(buf: &'a [u8], id: &'a str, entry: IndexEntry) -> Result<Checked<'a>> {
+    match check_put_op(buf, id, entry.size as usize) {
+        Ok(bytes) => Ok(Checked { id, bytes }),
+        Err(reason) => Err(DbError::CorruptedData {
+            offset: entry.offset,
+            reason: format!("{reason} (document '{id}')"),
+        }),
+    }
 }
 
 /// What a read makes of a document's checked bytes: a [`Document`], or the
 /// bytes themselves as a [`RawDocumentBuf`].
 trait Decode: Sized {
-    fn decode(bytes: &[u8]) -> Result<Self>;
+    fn decode(doc: Checked<'_>) -> Result<Self>;
 
     /// The same from `buf[at]`, where `buf` was read for this document alone
     /// and can be reused.
-    fn decode_owned(buf: Vec<u8>, at: std::ops::Range<usize>) -> Result<Self> {
-        Self::decode(&buf[at])
+    fn decode_owned(id: &str, buf: Vec<u8>, at: std::ops::Range<usize>) -> Result<Self> {
+        Self::decode(Checked {
+            id,
+            bytes: &buf[at],
+        })
     }
 }
 
 impl Decode for Document {
-    fn decode(bytes: &[u8]) -> Result<Self> {
-        Ok(Document::from_reader(bytes)?)
+    fn decode(doc: Checked<'_>) -> Result<Self> {
+        decode::decode(doc.bytes).map_err(|e| e.of_document(Some(doc.id.to_string())))
     }
 }
 
 impl Decode for RawDocumentBuf {
-    fn decode(bytes: &[u8]) -> Result<Self> {
-        Ok(RawDocumentBuf::from_bytes(bytes.to_vec())?)
+    fn decode(doc: Checked<'_>) -> Result<Self> {
+        Ok(RawDocumentBuf::from_bytes(doc.bytes.to_vec())?)
     }
 
-    fn decode_owned(mut buf: Vec<u8>, at: std::ops::Range<usize>) -> Result<Self> {
+    fn decode_owned(_id: &str, mut buf: Vec<u8>, at: std::ops::Range<usize>) -> Result<Self> {
         buf.truncate(at.end);
         buf.drain(..at.start);
         Ok(RawDocumentBuf::from_bytes(buf)?)

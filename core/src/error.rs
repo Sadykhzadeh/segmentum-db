@@ -32,7 +32,10 @@ pub enum DbError {
 
     /// A document has more levels of documents and arrays inside each other than
     /// [`MAX_DOCUMENT_DEPTH`](crate::MAX_DOCUMENT_DEPTH). A write that is
-    /// refused with this has written nothing.
+    /// refused with this has written nothing. A read gives it for a document
+    /// that something other than this version of the library wrote;
+    /// [`Database::find_raw`](crate::Database::find_raw) still returns its
+    /// bytes.
     NestedTooDeeply {
         /// The id of the document, if it has one.
         id: Option<String>,
