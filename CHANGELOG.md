@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-The library's changes are additions, one of them a new `DbError` variant (the enum is `#[non_exhaustive]`). In the `segmentum-cli` package's library, `CommandError` has new variants and is now `#[non_exhaustive]`, which breaks a `match` on it that lists every variant. It also has a new module, `text`, with the decoding of scripts and import files, and `repl::run_lines` and `repl::Flow`. `run_script` reads standard input for the path `-` (a file of that name is `./-`), and `run_repl` returns an error for a failure of the line editor other than Ctrl-C and Ctrl-D, where it returned `Ok`. An argument of `select`, `delete`, `count` or `scan` that starts with `"` is read as a JSON string.
+The library's changes are additions, one of them a new `DbError` variant (the enum is `#[non_exhaustive]`). In the `segmentum-cli` package's library, `CommandError` has new variants and is now `#[non_exhaustive]`, which breaks a `match` on it that lists every variant. Two more of its items change: `filter::Query::order_field` gives the field as an owned `String`, because an index can now order by a dotted path, where it gave a `&str`; and `filter::IndexChoice` has two new fields, `fixed` and `one_value`, which breaks a struct literal of it. It also has a new module, `text`, with the decoding of scripts and import files, and `repl::run_lines` and `repl::Flow`. `run_script` reads standard input for the path `-` (a file of that name is `./-`), and `run_repl` returns an error for a failure of the line editor other than Ctrl-C and Ctrl-D, where it returned `Ok`. An argument of `select`, `delete`, `count` or `scan` that starts with `"` is read as a JSON string.
 
 ### Library
 
