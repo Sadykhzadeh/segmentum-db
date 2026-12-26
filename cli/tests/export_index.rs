@@ -55,3 +55,27 @@ fn an_index_changes_what_is_read_and_not_what_is_written() {
     assert!(export(&db, &file, "").is_err());
     assert_eq!(export(&db, &file, queries[0]).unwrap(), full[0]);
 }
+
+#[test]
+fn a_condition_on_the_id_reads_only_its_range() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("out.jsonl");
+    let path = dir.path().join("db.sdb");
+    let db = Database::open(&path).unwrap();
+    db.set_sync_on_write(false);
+    for i in 0..300 {
+        db.insert(doc! { "_id": format!("d{i:03}"), "n": i, "text": "x".repeat(300) })
+            .unwrap();
+    }
+    let whole = export(&db, &file, "where _id >= \"d150\"").unwrap();
+    assert_eq!(whole.lines().count(), 150);
+
+    // A damaged document before the range tells which documents are read: a
+    // read of the whole file is an error, the range is not.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = bytes.windows(4).rposition(|w| w == b"d100").unwrap();
+    bytes[at + 100] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    assert!(export(&db, &file, "").is_err());
+    assert_eq!(export(&db, &file, "where _id >= \"d150\"").unwrap(), whole);
+}

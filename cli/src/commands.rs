@@ -1167,8 +1167,7 @@ fn handle_group(db: &Database, args: &str, counts: bool) -> Result<String, Comma
     Ok(format!("{table}\n\n{footer}"))
 }
 
-pub(crate) type Source<'a> =
-    Box<dyn Iterator<Item = Result<(String, bson::RawDocumentBuf), DbError>> + 'a>;
+type Source<'a> = Box<dyn Iterator<Item = Result<(String, bson::RawDocumentBuf), DbError>> + 'a>;
 
 /// An index is used only when its range holds at most this share of the
 /// documents that would be read without it (1 in 5). Reading a document
@@ -1183,13 +1182,6 @@ fn count_ids(db: &Database, ids: &IdRange) -> usize {
     } else {
         db.range(ids.bounds()).len()
     }
-}
-
-/// How many bytes of documents are in the range of the index. An export reads
-/// them into memory to put them in key order, so it asks before it starts.
-pub(crate) fn range_bytes(db: &Database, choice: &IndexChoice) -> Result<u64, DbError> {
-    let range = db.scan_index_prefixed(&choice.name, &choice.fixed, choice.bounds.clone())?;
-    Ok(range.ids_and_sizes().map(|(_, size)| u64::from(size)).sum())
 }
 
 /// How many documents are in the range of the index.
@@ -1207,7 +1199,7 @@ fn count_range(db: &Database, choice: &IndexChoice) -> Result<usize, DbError> {
 /// one whose range is small enough to pay: the one with the fewest documents
 /// in its range. Gives the index and that number, which is counted in the
 /// index: no document is read for it.
-pub(crate) fn pick_index(
+fn pick_index(
     db: &Database,
     ids: &IdRange,
     query: &Query,
