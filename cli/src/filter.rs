@@ -521,7 +521,9 @@ impl Query {
     }
 
     /// The field of the `order by` as an index names it and whether it is
-    /// `desc`, if an index finds the same value there (see [`index_path`]).
+    /// `desc`, if an index finds the same value there: a plain path of
+    /// document fields, joined with dots, and nothing that an index does not
+    /// order (a position in an array, a name with a dot in it).
     pub fn order_field(&self) -> Option<(String, bool)> {
         let order = self.order.as_ref()?;
         Some((index_path(&order.path)?, order.desc))
