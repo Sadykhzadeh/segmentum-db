@@ -787,7 +787,10 @@ so other writers are held up for one frame at a time and no frame is large. The
 whole call is therefore not atomic: after a crash or an error the first frames
 (the lowest keys) are gone and the rest remain, and calling it again finishes
 the job. Readers see each frame appear whole. The disk space comes back at the
-next compaction, which the policy will run.
+next compaction, which the policy does not run on a trim's account: a deletion
+adds only a few bytes to the file, and the automatic rule counts growth (see
+[Automatic compaction and trimming](#automatic-compaction-and-trimming)). Call
+`compact()` after a trim that removed much of the database.
 
 ## Online backup
 
