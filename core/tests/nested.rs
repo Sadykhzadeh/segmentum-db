@@ -11,6 +11,7 @@ use bson::{Bson, Document, JavaScriptCodeWithScope, RawDocumentBuf, doc};
 use common::{TEST_ID, header_bytes};
 use segmentum::{
     Database, DbError, FORMAT_VERSION, IndexSpec, MAX_DOCUMENT_DEPTH, Options, WriteBatch,
+    decode_document,
 };
 use tempfile::tempdir;
 
@@ -183,6 +184,8 @@ fn a_document_at_the_limit_goes_through_every_operation_on_a_small_stack() {
             assert_eq!(format!("{found:?}"), format!("{expected:?}"));
             assert_eq!(format!("{found}"), format!("{expected}"));
             assert_eq!(db.scan_prefix("").map(Result::unwrap).count(), 2);
+            let raw = db.find_raw("x").unwrap().unwrap();
+            assert_eq!(decode_document(&raw).unwrap(), expected);
             assert_eq!(db.ids_by("by_a", &value).unwrap(), ["x", "y"]);
             assert!(db.verify().unwrap().is_clean());
         }
@@ -255,6 +258,7 @@ fn a_deeper_document_in_a_file_is_an_error_of_the_reads_that_decode_it() {
         let raw: RawDocumentBuf = db.find_raw("deep").unwrap().unwrap();
         assert_eq!(raw.as_bytes(), nested_bytes("deep", FAR, holder));
         assert_eq!(db.scan_prefix("").raw().filter(Result::is_ok).count(), 3);
+        assert_too_deep(decode_document(&raw), Some("deep"));
         db.compact().unwrap();
         assert_too_deep(db.find("deep"), Some("deep"));
         assert!(db.delete("deep").unwrap());

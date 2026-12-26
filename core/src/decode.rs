@@ -10,7 +10,7 @@
 use bson::raw::{RawArrayIter, RawBsonRef, RawDocument};
 use bson::{Bson, Document, JavaScriptCodeWithScope};
 
-use crate::error::DbError;
+use crate::error::{DbError, Result};
 
 /// The most levels of documents and arrays inside each other that a document
 /// may have, itself included: `{ "a": 1 }` has one level and `{ "a": [{}] }`
@@ -58,6 +58,48 @@ impl DecodeError {
             DecodeError::Bson(e) => DbError::Bson(e),
         }
     }
+}
+
+/// Decodes a document read as bytes, by [`Database::find_raw`] or
+/// [`Scan::raw`], into what [`Database::find`] gives for it: read raw, look at
+/// a few fields, and decode the documents that are wanted.
+///
+/// It gives the [`Document`] that `Document::try_from` of `bson` gives, except
+/// for a document of more than [`MAX_DOCUMENT_DEPTH`] levels, which a file from
+/// elsewhere may hold and which takes that conversion down with a stack
+/// overflow or for want of memory: that is [`DbError::NestedTooDeeply`].
+///
+/// ```
+/// # use bson::doc;
+/// # use segmentum::{Database, Result};
+/// # fn main() -> Result<()> {
+/// # let dir = tempfile::tempdir()?;
+/// # let db = Database::open(dir.path().join("example.sdb"))?;
+/// db.insert(doc! { "_id": "task/1", "state": "done", "log": ["a", "b"] })?;
+/// db.insert(doc! { "_id": "task/2", "state": "queued", "log": ["c"] })?;
+/// let mut queued = Vec::new();
+/// for item in db.scan_prefix("task/").raw() {
+///     let (_, raw) = item?;
+///     if raw.get_str("state")? == "queued" {
+///         queued.push(segmentum::decode_document(&raw)?);
+///     }
+/// }
+/// assert_eq!(queued, [doc! { "_id": "task/2", "state": "queued", "log": ["c"] }]);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// [`Database::find`]: crate::Database::find
+/// [`Database::find_raw`]: crate::Database::find_raw
+/// [`Scan::raw`]: crate::Scan::raw
+pub fn decode_document(raw: &RawDocument) -> Result<Document> {
+    walk(raw).map_err(|e| {
+        e.of_document(match raw.get("_id") {
+            Ok(Some(RawBsonRef::String(id))) => Some(id.to_string()),
+            Ok(Some(RawBsonRef::ObjectId(id))) => Some(id.to_hex()),
+            _ => None,
+        })
+    })
 }
 
 /// Decodes one document that fills `bytes`.

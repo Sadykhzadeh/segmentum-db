@@ -103,7 +103,7 @@ pub use db::{
     Changed, CompactionPolicy, DEFAULT_CHECKPOINT_EVERY_BYTES, Database, DbInfo, OpenReport,
     Options, ProblemKind, RawScan, Recovery, Scan, SnapshotStatus, VerifyProblem, VerifyReport,
 };
-pub use decode::MAX_DOCUMENT_DEPTH;
+pub use decode::{MAX_DOCUMENT_DEPTH, decode_document};
 pub use error::{DbError, Result};
 pub use format::{
     FORMAT_VERSION, HEADER_SIZE, MAX_FRAME_OPERATIONS as MAX_BATCH_OPERATIONS,
