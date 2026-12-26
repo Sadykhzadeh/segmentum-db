@@ -183,13 +183,13 @@ fn pasted_lines_run_like_a_script() {
     let db = Database::open(dir.path().join("paste.sdb")).unwrap();
     let pasted =
         "# setup\n\ninsert {\"_id\": \"a\"}\n  # indented comment\ninsert {\"_id\": \"b\"}\n";
-    assert_eq!(run_lines(&db, pasted), Flow::Continue);
+    assert_eq!(run_lines(&db, pasted).unwrap(), Flow::Continue);
     assert_eq!(db.count(), 2);
 
     // A failing line is reported and the rest still runs, as at the prompt.
     let pasted =
         "insert {\"_id\": \"a\"}\ninsert {\"_id\": \"c\"}\nEXIT\ninsert {\"_id\": \"d\"}\n";
-    assert_eq!(run_lines(&db, pasted), Flow::Exit);
+    assert_eq!(run_lines(&db, pasted).unwrap(), Flow::Exit);
     assert!(db.contains("c"));
     assert!(!db.contains("d"));
 }
@@ -392,4 +392,37 @@ fn a_closed_error_output_does_not_panic_the_tool() {
         let shown = String::from_utf8_lossy(&out.stdout);
         assert_eq!(out.status.code(), Some(code), "{args:?}: {shown}");
     }
+}
+
+/// Commands piped into the prompt whose answers cannot be written: the ones
+/// after the failure never run, so the session must not end as a success.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_standard_output_stops_piped_commands_with_an_error() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let Ok(full) = fs::File::options().write(true).open("/dev/full") else {
+        return;
+    };
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("piped.sdb");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_segmentum"))
+        .arg("--file")
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(full))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for id in ["a", "b", "c"] {
+        let _ = writeln!(stdin, "put {{\"_id\": \"{id}\"}}");
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("standard output"), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
+    assert_eq!(Database::open(&path).unwrap().ids(), ["a"]);
 }

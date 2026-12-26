@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
-use crate::commands::{execute_command, one_line};
+use crate::commands::{CommandError, execute_command, one_line};
 use crate::text::decode;
 
 /// Runs commands from a script file, or from standard input if the path is
@@ -64,7 +64,7 @@ pub fn run_repl(db: &Database) -> Result<(), Box<dyn Error>> {
         match rl.readline(">> ") {
             Ok(line) => {
                 let _ = rl.add_history_entry(line.as_str());
-                if run_lines(db, &line) == Flow::Exit {
+                if run_lines(db, &line)? == Flow::Exit {
                     return Ok(());
                 }
             }
@@ -84,23 +84,39 @@ pub enum Flow {
 
 /// Runs what was typed or pasted at the prompt: each line a command, as in a
 /// script, with empty lines and `#` comments skipped. `exit` stops at once.
-pub fn run_lines(db: &Database, input: &str) -> Flow {
+///
+/// A response that cannot be written because its reader has gone
+/// (`segmentum -f shop.sdb < commands | head -1`) ends the session as the end
+/// of input does. Any other failure of standard output, a full disk above all,
+/// is returned: the lines after it never run, and a session that dropped them
+/// quietly and exited 0 looked like one that had carried them all out.
+pub fn run_lines(db: &Database, input: &str) -> Result<Flow, CommandError> {
     for line in input.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         if trimmed.eq_ignore_ascii_case("exit") {
-            return Flow::Exit;
+            return Ok(Flow::Exit);
         }
-        let shown = match execute_command(db, trimmed) {
-            Ok(response) => writeln!(std::io::stdout(), "{response}"),
-            Err(e) => writeln!(std::io::stderr(), "Error: {e}"),
-        };
-        // Nowhere left to show the results: leave as at the end of input.
-        if shown.is_err() {
-            return Flow::Exit;
+        match execute_command(db, trimmed) {
+            Ok(response) => {
+                if let Err(error) = writeln!(std::io::stdout(), "{response}") {
+                    return match error.kind() {
+                        std::io::ErrorKind::BrokenPipe => Ok(Flow::Exit),
+                        _ => Err(CommandError::File {
+                            path: "standard output".to_string(),
+                            error,
+                        }),
+                    };
+                }
+            }
+            // The command's own error is a line of the log, and a session
+            // whose log cannot be written still does its work.
+            Err(e) => {
+                let _ = writeln!(std::io::stderr(), "Error: {e}");
+            }
         }
     }
-    Flow::Continue
+    Ok(Flow::Continue)
 }
