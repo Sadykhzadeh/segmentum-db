@@ -520,16 +520,70 @@ impl Query {
         self.expr.is_some()
     }
 
-    /// The field of the `order by` and whether it is `desc`, if it is the
-    /// name of one top-level field (the only kind an index can order).
-    pub fn order_field(&self) -> Option<(&str, bool)> {
+    /// The field of the `order by` as an index names it and whether it is
+    /// `desc`, if an index finds the same value there (see [`index_path`]).
+    pub fn order_field(&self) -> Option<(String, bool)> {
         let order = self.order.as_ref()?;
-        match order.path.as_slice() {
-            [name] if !name.contains('.') && name.parse::<usize>().is_err() => {
-                Some((name.as_str(), order.desc))
+        Some((index_path(&order.path)?, order.desc))
+    }
+
+    /// Whether the `order by` is `desc`, if it is by `_id`.
+    pub fn order_by_id(&self) -> Option<bool> {
+        let order = self.order.as_ref()?;
+        (order.path == ["_id"]).then_some(order.desc)
+    }
+
+    /// The range that the `where` leaves of the values of the `order by` field,
+    /// with its conditions as `explain` shows them, if it is an `=` or a range
+    /// on that field and nothing else, so that the documents in this range of
+    /// an index on the field are the ones that match, no more and no fewer.
+    /// That is so for numbers, booleans, dates and ObjectIds; among the
+    /// strings an index has Symbols too, which no condition matches, and a NaN
+    /// is a place in the index and compares with nothing.
+    pub fn order_range(&self) -> Option<(ValueRange, String)> {
+        fn only_and(expr: &Expr) -> bool {
+            match expr {
+                Expr::Cond(_) => true,
+                Expr::And(parts) => parts.iter().all(only_and),
+                Expr::Or(_) | Expr::Not(_) | Expr::Any(..) => false,
+            }
+        }
+        let (field, _) = self.order_field()?;
+        if !only_and(self.expr.as_ref()?) {
+            return None;
+        }
+        let conditions = self.required();
+        let exact = |c: &&Condition| {
+            c.is_on(&field)
+                && match c.value {
+                    Bson::Double(n) => !n.is_nan(),
+                    Bson::Int32(_) | Bson::Int64(_) => true,
+                    Bson::Boolean(_) | Bson::DateTime(_) | Bson::ObjectId(_) => true,
+                    _ => false,
+                }
+        };
+        if !conditions.iter().all(exact) {
+            return None;
+        }
+        let from = |c: &Condition| matches!(c.op, Op::Gt | Op::Ge);
+        let to = |c: &Condition| matches!(c.op, Op::Lt | Op::Le);
+        match conditions.as_slice() {
+            [c] if c.op == Op::Eq => {
+                let only = Bound::Included(c.value.clone());
+                Some(((only.clone(), only), format!("= {}", c.value)))
+            }
+            [c] if from(c) || to(c) => range_of(&conditions),
+            // A third condition would be one that the range does not have.
+            [a, b] if (from(a) && to(b) || to(a) && from(b)) && same_kind(&a.value, &b.value) => {
+                range_of(&conditions)
             }
             _ => None,
         }
+    }
+
+    /// The value the document has in the field of the `order by`.
+    pub fn order_value(&self, doc: &RawDocument) -> Option<Bson> {
+        lookup(doc, &self.order.as_ref()?.path).and_then(to_bson)
     }
 
     /// Whether the matches have to be ordered, and so all kept.
@@ -709,20 +763,109 @@ pub fn same_value(path: &[String], a: &RawDocument, b: &RawDocument) -> bool {
     }
 }
 
+/// A range of the values of an index.
+pub type ValueRange = (Bound<Bson>, Bound<Bson>);
+
 /// An index that can give a superset of the documents a `where` matches: the
-/// documents whose indexed value is within `bounds`.
+/// documents whose indexed value is within `bounds`. In a compound index the
+/// fields before that value have the values `fixed`.
 #[derive(Debug, Clone)]
 pub struct IndexChoice {
     pub name: String,
     pub field: String,
-    pub bounds: (Bound<Bson>, Bound<Bson>),
+    pub fixed: Vec<Bson>,
+    pub bounds: ValueRange,
     /// `=` or the range, as it is shown by `explain`.
     pub what: String,
+    /// Whether every document in the range has the same key in the index,
+    /// which has them in the order of their ids then.
+    pub one_value: bool,
+}
+
+/// The ids a line has to look at. Ids are ordered by their bytes, and the
+/// primary index of the database has them in that order.
+#[derive(Debug, Clone)]
+pub struct IdRange {
+    low: Bound<String>,
+    high: Bound<String>,
+    /// The conditions on `_id` that narrowed it, as `explain` shows them.
+    pub what: Vec<String>,
+}
+
+impl IdRange {
+    /// The ids that start with `prefix`; every id for an empty one.
+    fn prefixed(prefix: &str) -> IdRange {
+        let mut range = IdRange {
+            low: Bound::Unbounded,
+            high: Bound::Unbounded,
+            what: Vec::new(),
+        };
+        if !prefix.is_empty() {
+            range.narrow(Bound::Included(prefix.to_string()), prefix_end(prefix));
+        }
+        range
+    }
+
+    /// Keeps the ids that are within these bounds too.
+    fn narrow(&mut self, low: Bound<String>, high: Bound<String>) {
+        fn start(bound: &Bound<String>) -> Option<(&str, bool)> {
+            match bound {
+                Bound::Included(id) => Some((id, false)),
+                Bound::Excluded(id) => Some((id, true)),
+                Bound::Unbounded => None,
+            }
+        }
+        if start(&low) > start(&self.low) {
+            self.low = low;
+        }
+        let ends_earlier = match (&high, &self.high) {
+            (Bound::Unbounded, _) => false,
+            (_, Bound::Unbounded) => true,
+            (Bound::Included(new), Bound::Included(old) | Bound::Excluded(old)) => new < old,
+            (Bound::Excluded(new), Bound::Included(old) | Bound::Excluded(old)) => new <= old,
+        };
+        if ends_earlier {
+            self.high = high;
+        }
+    }
+
+    /// Whether no id is outside it.
+    pub fn is_all(&self) -> bool {
+        matches!(
+            (&self.low, &self.high),
+            (Bound::Unbounded, Bound::Unbounded)
+        )
+    }
+
+    pub fn bounds(&self) -> (Bound<&str>, Bound<&str>) {
+        (
+            self.low.as_ref().map(String::as_str),
+            self.high.as_ref().map(String::as_str),
+        )
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        std::ops::RangeBounds::<str>::contains(&self.bounds(), id)
+    }
+}
+
+/// The end of the strings that start with `prefix`: the prefix with its last
+/// character replaced by the next one, without the characters that have none.
+fn prefix_end(prefix: &str) -> Bound<String> {
+    let mut end = prefix.to_string();
+    while let Some(last) = end.pop() {
+        // The range steps over the surrogates, which are not characters.
+        if let Some(next) = (last..=char::MAX).nth(1) {
+            end.push(next);
+            return Bound::Excluded(end);
+        }
+    }
+    Bound::Unbounded
 }
 
 /// The kinds the index and the conditions order alike, each with the lowest and
 /// highest key of the kind (an end that is not a key of the kind is excluded).
-fn kind_range(value: &Bson) -> Option<(Bound<Bson>, Bound<Bson>)> {
+fn kind_range(value: &Bson) -> Option<ValueRange> {
     use bson::oid::ObjectId;
     Some(match value {
         Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) => (
@@ -758,112 +901,194 @@ fn same_kind(a: &Bson, b: &Bson) -> bool {
 }
 
 impl Query {
+    /// The conditions that every matching document satisfies: those that are
+    /// `and`ed at the top level, in parentheses or not.
+    fn required(&self) -> Vec<&Condition> {
+        fn add<'a>(expr: &'a Expr, found: &mut Vec<&'a Condition>) {
+            match expr {
+                Expr::Cond(c) => found.push(c),
+                Expr::And(parts) => parts.iter().for_each(|part| add(part, found)),
+                Expr::Or(_) | Expr::Not(_) | Expr::Any(..) => {}
+            }
+        }
+        let mut found = Vec::new();
+        if let Some(expr) = &self.expr {
+            add(expr, &mut found);
+        }
+        found
+    }
+
+    /// The ids that start with `prefix` and that the required conditions on
+    /// `_id` leave. A document whose `_id` is an ObjectId is stored under its
+    /// hex digits, which are in the order of its bytes. The string of the same
+    /// digits is stored there too and is not equal to it, but that is for the
+    /// `where` to say, which is tested on every document of the range.
+    pub fn id_range(&self, prefix: &str) -> IdRange {
+        let mut range = IdRange::prefixed(prefix);
+        for c in self.required() {
+            if c.path != ["_id"] {
+                continue;
+            }
+            let id = match &c.value {
+                Bson::String(id) => id.clone(),
+                Bson::ObjectId(id) => id.to_hex(),
+                _ => continue,
+            };
+            let (op, low, high) = match c.op {
+                Op::Eq => ("=", Bound::Included(id.clone()), Bound::Included(id)),
+                Op::Lt => ("<", Bound::Unbounded, Bound::Excluded(id)),
+                Op::Le => ("<=", Bound::Unbounded, Bound::Included(id)),
+                Op::Gt => (">", Bound::Excluded(id), Bound::Unbounded),
+                Op::Ge => (">=", Bound::Included(id), Bound::Unbounded),
+                Op::Prefix => ("prefix", Bound::Included(id.clone()), prefix_end(&id)),
+                Op::Ne | Op::Exists | Op::Contains => continue,
+            };
+            range.narrow(low, high);
+            range.what.push(format!("{op} {}", c.value));
+        }
+        range
+    }
+
     /// The indexes that can narrow the `where`, with the range of each.
     ///
-    /// Only the tests that are `and`ed at the top level are looked at (`a = 1
-    /// and (b = 2 or c = 3)` can use an index on `a`), and the whole `where`
-    /// is tested again on every document the index returns, so a range only
-    /// has to hold every document that matches: it may hold others. A field is
-    /// matched with an index only if both read it alike: a path of document
-    /// fields (not a position in an array, which the index does not follow,
-    /// and no name with a dot), compared with a number, string, boolean, date,
-    /// ObjectId or, for `=`, null. For an order test the range is kept to the
-    /// value's own kind, since the index orders every kind and the test
-    /// matches only the same one.
+    /// Only the required conditions are looked at (`a = 1 and (b = 2 or c =
+    /// 3)` can use an index on `a`), and the whole `where` is tested again on
+    /// every document the index returns, so a range only has to hold every
+    /// document that matches: it may hold others. A field is matched with an
+    /// index only if both read it alike: a path of document fields (not a
+    /// position in an array, which the index does not follow, and no name with
+    /// a dot), compared with a number, string, boolean, date, ObjectId or, for
+    /// `=`, null.
+    ///
+    /// A compound index is ordered by its first field, then by the second and
+    /// so on: the fields that have an `=`, from the first on, and a range on
+    /// the one after them are one run of it. It holds only the documents that
+    /// have every one of its fields, so each of the others must have a
+    /// condition that a document without the field does not satisfy.
     pub fn index_choices(&self, indexes: &[IndexInfo]) -> Vec<IndexChoice> {
-        let conditions: Vec<&Condition> = match &self.expr {
-            Some(Expr::Cond(c)) => vec![c],
-            Some(Expr::And(parts)) => parts
-                .iter()
-                .filter_map(|p| match p {
-                    Expr::Cond(c) => Some(c),
-                    _ => None,
-                })
-                .collect(),
-            _ => return Vec::new(),
+        let required = self.required();
+        let on = |path: &str| -> Vec<&Condition> {
+            let mine = required.iter().filter(|c| c.is_on(path));
+            mine.copied().collect()
         };
         let mut choices = Vec::new();
         for index in indexes {
-            // A compound index holds only the documents that have every one of
-            // its fields, so its first field alone does not find them all.
-            if index.spec.paths().len() != 1 {
-                continue;
-            }
-            let on = |c: &Condition| {
-                c.path
-                    .iter()
-                    .all(|name| !name.contains('.') && name.parse::<usize>().is_err())
-                    && c.path.join(".") == index.spec.path()
-            };
-            let mine: Vec<&Condition> = conditions.iter().copied().filter(|c| on(c)).collect();
-            if let Some(eq) = mine.iter().find(|c| {
-                c.op == Op::Eq && (c.value == Bson::Null || kind_range(&c.value).is_some())
-            }) {
-                choices.push(IndexChoice {
-                    name: index.name.clone(),
-                    field: index.spec.path().to_string(),
-                    bounds: (
-                        Bound::Included(eq.value.clone()),
-                        Bound::Included(eq.value.clone()),
-                    ),
-                    what: format!("= {}", eq.value),
-                });
-                continue;
-            }
-            let ranged = |c: &&&Condition| {
-                matches!(c.op, Op::Lt | Op::Le | Op::Gt | Op::Ge) && kind_range(&c.value).is_some()
-            };
-            let Some(first) = mine.iter().find(ranged) else {
-                continue;
-            };
-            let Some((mut low, mut high)) = kind_range(&first.value) else {
-                continue;
-            };
-            let (mut has_low, mut has_high) = (false, false);
-            let mut shown = Vec::new();
-            for c in mine.iter().filter(ranged) {
-                if !same_kind(&c.value, &first.value) {
-                    continue;
-                }
-                match c.op {
-                    Op::Gt | Op::Ge if !has_low => {
-                        has_low = true;
-                        shown.push(format!(
-                            "{} {}",
-                            if c.op == Op::Gt { ">" } else { ">=" },
-                            c.value
-                        ));
-                        low = if c.op == Op::Gt {
-                            Bound::Excluded(c.value.clone())
-                        } else {
-                            Bound::Included(c.value.clone())
-                        };
-                    }
-                    Op::Lt | Op::Le if !has_high => {
-                        has_high = true;
-                        shown.push(format!(
-                            "{} {}",
-                            if c.op == Op::Lt { "<" } else { "<=" },
-                            c.value
-                        ));
-                        high = if c.op == Op::Lt {
-                            Bound::Excluded(c.value.clone())
-                        } else {
-                            Bound::Included(c.value.clone())
-                        };
-                    }
-                    _ => {}
+            let paths = index.spec.paths();
+            if index.spec.is_multikey() {
+                // One entry for each distinct item, so a document is there at
+                // most once for one value.
+                for item in on(index.spec.path()).iter().filter_map(|c| c.item()) {
+                    choices.push(IndexChoice {
+                        name: index.name.clone(),
+                        field: paths.join(", "),
+                        fixed: Vec::new(),
+                        what: format!("contains {item}"),
+                        bounds: (Bound::Included(item.clone()), Bound::Included(item)),
+                        one_value: true,
+                    });
                 }
             }
+            let mut fixed: Vec<Bson> = paths
+                .iter()
+                .map_while(|path| on(path).into_iter().find_map(Condition::fixed))
+                .collect();
+            let rest = &paths[fixed.len()..];
+            let present = |path: &String| on(path).iter().any(|c| c.op != Op::Ne);
+            if paths.len() > 1 && !rest.iter().all(present) {
+                continue;
+            }
+            let equal: Vec<String> = fixed.iter().map(Bson::to_string).collect();
+            let mut what = Vec::new();
+            if !equal.is_empty() {
+                what.push(format!("= {}", equal.join(", ")));
+            }
+            let bounds = match rest.first() {
+                None => {
+                    let last = fixed.pop().unwrap_or(Bson::Null);
+                    (Bound::Included(last.clone()), Bound::Included(last))
+                }
+                Some(path) => match range_of(&on(path)) {
+                    Some((bounds, shown)) => {
+                        what.push(shown);
+                        bounds
+                    }
+                    None if fixed.is_empty() => continue,
+                    None => (Bound::Unbounded, Bound::Unbounded),
+                },
+            };
             choices.push(IndexChoice {
                 name: index.name.clone(),
-                field: index.spec.path().to_string(),
-                bounds: (low, high),
-                what: format!("range {}", shown.join(" and ")),
+                field: paths.join(", "),
+                fixed,
+                bounds,
+                what: what.join(" and "),
+                one_value: rest.is_empty(),
             });
         }
         choices
     }
+}
+
+/// The range that a `prefix` or the order tests among `conditions`, all on one
+/// field, leave of its values, and the tests as `explain` shows them. It is
+/// kept to the kind of the first test's value, since an index orders every
+/// kind and a test matches only the same one.
+fn range_of(conditions: &[&Condition]) -> Option<(ValueRange, String)> {
+    let prefixed = conditions.iter().find_map(|c| match (&c.op, &c.value) {
+        (Op::Prefix, Bson::String(prefix)) => Some((prefix, &c.value)),
+        _ => None,
+    });
+    if let Some((prefix, value)) = prefixed {
+        let (_, end_of_strings) = kind_range(value)?;
+        let high = match prefix_end(prefix) {
+            Bound::Excluded(end) => Bound::Excluded(Bson::String(end)),
+            _ => end_of_strings,
+        };
+        let range = (Bound::Included(value.clone()), high);
+        return Some((range, format!("prefix {value}")));
+    }
+    let ranged = |c: &&&Condition| {
+        matches!(c.op, Op::Lt | Op::Le | Op::Gt | Op::Ge) && kind_range(&c.value).is_some()
+    };
+    let first = conditions.iter().find(ranged)?;
+    let (mut low, mut high) = kind_range(&first.value)?;
+    let (mut has_low, mut has_high) = (false, false);
+    let mut shown = Vec::new();
+    for c in conditions.iter().filter(ranged) {
+        if !same_kind(&c.value, &first.value) {
+            continue;
+        }
+        match c.op {
+            Op::Gt | Op::Ge if !has_low => {
+                has_low = true;
+                shown.push(format!(
+                    "{} {}",
+                    if c.op == Op::Gt { ">" } else { ">=" },
+                    c.value
+                ));
+                low = if c.op == Op::Gt {
+                    Bound::Excluded(c.value.clone())
+                } else {
+                    Bound::Included(c.value.clone())
+                };
+            }
+            Op::Lt | Op::Le if !has_high => {
+                has_high = true;
+                shown.push(format!(
+                    "{} {}",
+                    if c.op == Op::Lt { "<" } else { "<=" },
+                    c.value
+                ));
+                high = if c.op == Op::Lt {
+                    Bound::Excluded(c.value.clone())
+                } else {
+                    Bound::Included(c.value.clone())
+                };
+            }
+            _ => {}
+        }
+    }
+    Some(((low, high), format!("range {}", shown.join(" and "))))
 }
 
 /// What a document is ordered by: see [`Query::compare_keys`]. Kinds are
@@ -953,6 +1178,30 @@ fn is_ordered(value: &Bson) -> bool {
 }
 
 impl Condition {
+    /// Whether this is a condition on the field that an index calls `path`,
+    /// and both find the same value there.
+    fn is_on(&self, path: &str) -> bool {
+        index_path(&self.path).is_some_and(|mine| mine == path)
+    }
+
+    /// The value the field has if this is an `=` with one that an index finds.
+    fn fixed(&self) -> Option<Bson> {
+        (self.op == Op::Eq && self.is_found()).then(|| self.value.clone())
+    }
+
+    /// The value an array has among its items if this is a `contains` with one
+    /// that an index finds.
+    fn item(&self) -> Option<Bson> {
+        (self.op == Op::Contains && self.is_found()).then(|| self.value.clone())
+    }
+
+    /// Whether every value that is `equal` to this one has its key in an index.
+    /// Two documents that differ in the order of their fields are equal and
+    /// have different keys.
+    fn is_found(&self) -> bool {
+        self.value == Bson::Null || kind_range(&self.value).is_some()
+    }
+
     fn matches(&self, doc: &RawDocument) -> bool {
         let found = lookup(doc, &self.path);
         match self.op {
@@ -976,6 +1225,13 @@ impl Condition {
             Op::Ge => ordering(found, &self.value).is_some_and(Ordering::is_ge),
         }
     }
+}
+
+/// The path as an index on the field names it, if there can be one: an index
+/// does not follow a position in an array, and does not find a name with a dot.
+fn index_path(path: &[String]) -> Option<String> {
+    let plain = |name: &String| !name.contains('.') && name.parse::<usize>().is_err();
+    path.iter().all(plain).then(|| path.join("."))
 }
 
 /// The value at a path: a name is a field of a document, or a position

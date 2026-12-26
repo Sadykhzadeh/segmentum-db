@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::commands::{
     CommandError, Source, candidates, documents, one_line, out_of_range_integer, path_argument,
-    pick_index,
+    pick_index, range_bytes,
 };
 use crate::filter::{Query, split_clauses};
 
@@ -127,13 +127,12 @@ const SORTED_IN_MEMORY: u64 = 64 * 1024 * 1024;
 /// the range of an index, as for `select`, unless they are too large to hold
 /// at once. An export may be of more than fits in memory, and a scan of the
 /// whole file holds a few documents at a time.
-fn to_look_at(db: &Database, query: &Query) -> Result<Source, CommandError> {
-    if let Some((choice, _)) = pick_index(db, query)? {
-        let found = db.scan_index(&choice.name, choice.bounds)?;
-        let bytes: u64 = found.ids_and_sizes().map(|(_, size)| u64::from(size)).sum();
-        if bytes <= SORTED_IN_MEMORY {
-            return candidates(db, None, query);
-        }
+fn to_look_at<'a>(db: &'a Database, query: &Query) -> Result<Source<'a>, CommandError> {
+    let ids = query.id_range("");
+    if let Some((choice, _)) = pick_index(db, &ids, query)?
+        && range_bytes(db, &choice)? <= SORTED_IN_MEMORY
+    {
+        return candidates(db, None, query);
     }
     Ok(Box::new(db.scan_prefix("").raw()))
 }

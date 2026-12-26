@@ -1,7 +1,7 @@
 //! `csv select|scan|group|distinct ...`.
 
 use bson::doc;
-use segmentum::Database;
+use segmentum::{Database, IndexSpec};
 use segmentum_cli::commands::execute_command;
 use tempfile::{TempDir, tempdir};
 
@@ -71,5 +71,79 @@ fn it_refuses_what_it_cannot_list() {
     let (db, _dir) = open();
     for line in ["csv", "csv info", "csv select a/1", "csv group age"] {
         assert!(execute_command(&db, line).is_err(), "{line}");
+    }
+}
+
+#[test]
+fn an_empty_distinct_value_is_not_a_blank_line() {
+    let (db, _dir) = open();
+    db.put(doc! { "_id": "c/1", "nothing": "" }).unwrap();
+    assert_eq!(
+        run(&db, "csv distinct by nothing"),
+        "value\n\"\"\n\"\"\n\"\""
+    );
+    // Beside a count the empty cell is not alone on its line.
+    assert_eq!(
+        run(&db, "csv group by nothing"),
+        "value,documents\n,1\n,1\n,2"
+    );
+}
+
+#[test]
+fn doubles_are_written_as_in_json() {
+    let (db, _dir) = open();
+    for (i, n) in [
+        1e300,
+        30.0,
+        -0.5,
+        1e-7,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        db.put(doc! { "_id": format!("n/{i}"), "n": n }).unwrap();
+    }
+    assert_eq!(
+        run(&db, "csv scan n/ fields n"),
+        "_id,n\nn/0,1e300\nn/1,30.0\nn/2,-0.5\nn/3,1e-7\n\
+         n/4,Infinity\nn/5,-Infinity\nn/6,NaN"
+    );
+}
+
+#[test]
+fn an_ordered_listing_has_its_columns_in_the_order_of_its_rows() {
+    let (db, _dir) = open();
+    db.put(doc! { "_id": "c/1", "in": { "x": 1 }, "age": 99 })
+        .unwrap();
+    let all = "_id,in,age,name,ok,note,tags,nothing\n\
+         c/1,\"{\"\"x\"\":1}\",99,,,,,\n\
+         a/1,,30,Alice,true,,,\n\
+         a/2,,25,\"Bob, Jr.\",,\"say \"\"hi\"\"\nthere\",,\n\
+         b/1,,25,Cy,,,\"[\"\"x\"\",\"\"y\"\"]\",";
+    let two = "_id,in.x,name\nc/1,1,\na/1,,Alice";
+    for indexed in [false, true] {
+        if indexed {
+            db.create_index("by_age", IndexSpec::field("age")).unwrap();
+        }
+        assert_eq!(run(&db, "csv select order by age desc"), all);
+        assert_eq!(run(&db, "csv select order by age desc limit 4"), all);
+        // A dotted field is shown under the name it was written with.
+        assert_eq!(
+            run(
+                &db,
+                "csv select where age > 25 order by age desc fields in.x, name"
+            ),
+            two
+        );
+        assert_eq!(
+            run(
+                &db,
+                "csv select order by age desc fields in.x, name limit 2"
+            ),
+            two
+        );
     }
 }

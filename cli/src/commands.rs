@@ -1,8 +1,12 @@
-use segmentum::{Database, DbError, IndexSpec, ProblemKind, VerifyReport, WriteBatch};
+use segmentum::{
+    Database, DbError, IndexSpec, ProblemKind, SnapshotStatus, VerifyReport, WriteBatch,
+};
 use std::path::Path;
 use tabled::{Table, Tabled, settings::Style};
 
-use crate::filter::{Groups, IndexChoice, Query, SortKey, parse_by, same_value, split_clauses};
+use crate::filter::{
+    Groups, IdRange, IndexChoice, Query, SortKey, ValueRange, parse_by, same_value, split_clauses,
+};
 use crate::transfer::{handle_export, handle_import};
 
 /// Why a command line was not carried out. New kinds of failure may be added
@@ -49,6 +53,10 @@ pub enum CommandError {
     /// A `delete where` or `update merge` matches more documents than one
     /// commit takes; nothing was changed.
     TooMany(String),
+    /// `verify` found the log sound and an index snapshot beside it that
+    /// `open` would use and that is not the state of the log; this is where
+    /// they differ.
+    Snapshot(String),
 }
 
 /// What an error says, with control characters in it (an id, a path, a word of
@@ -104,11 +112,15 @@ impl std::fmt::Display for Plain<'_> {
             CommandError::Condition(reason) => write!(f, "Invalid condition: {reason}"),
             CommandError::Index(reason) => f.write_str(reason),
             CommandError::TooMany(reason) => f.write_str(reason),
+            CommandError::Snapshot(reason) => write!(
+                f,
+                "the index snapshot does not agree with the log, and a database opened with it has the wrong documents: {reason}. Every checksum of the log verified, so nothing is lost: close the database, delete the .index file beside it and open it again, and do not compact before that"
+            ),
         }
     }
 }
 
-const COMMAND_NAMES: [&str; 21] = [
+const COMMAND_NAMES: [&str; 22] = [
     "insert",
     "put",
     "update",
@@ -130,12 +142,16 @@ const COMMAND_NAMES: [&str; 21] = [
     "info",
     "verify",
     "help",
+    "exit",
 ];
 
 /// The command that a mistyped word is nearest to, if it is one or two edits
 /// away, no other command is as near, and the word is long enough to be a typo
-/// and not another word.
+/// and not another word. The words that leave other prompts mean `exit`.
 fn closest_command(word: &str) -> Option<&'static str> {
+    if matches!(word, "quit" | "q" | "\\q" | ":q") {
+        return Some("exit");
+    }
     fn distance(a: &str, b: &str) -> usize {
         let b: Vec<char> = b.chars().collect();
         let mut row: Vec<usize> = (0..=b.len()).collect();
@@ -234,7 +250,9 @@ pub fn execute_command(db: &Database, line: &str) -> Result<String, CommandError
             no_arguments(rest, "verify")?;
             handle_verify(db)
         }
-        "help" => handle_help(),
+        "help" => handle_help(rest),
+        // The prompt and a script take a lone `exit` before it gets here.
+        "exit" => Err(CommandError::Usage("exit")),
         _ => Err(CommandError::Unknown(cmd.clone())),
     }
 }
@@ -338,6 +356,16 @@ fn unique_clash(db: &Database, index: &str, field: &str, first: &str) -> String 
     }
 }
 
+/// The fields of an index as they are shown: all of them for a compound one,
+/// and a note for one whose entries are the elements of arrays.
+fn index_fields(spec: &IndexSpec) -> String {
+    let mut fields = one_line(&spec.paths().join(", "));
+    if spec.is_multikey() {
+        fields.push_str(" (each element)");
+    }
+    fields
+}
+
 /// `indexes`: the secondary indexes, as a table.
 fn handle_indexes(db: &Database) -> Result<String, CommandError> {
     #[derive(Tabled)]
@@ -352,7 +380,7 @@ fn handle_indexes(db: &Database) -> Result<String, CommandError> {
         .into_iter()
         .map(|i| Row {
             name: one_line(&i.name),
-            field: one_line(i.spec.path()),
+            field: index_fields(&i.spec),
             unique: if i.spec.is_unique() { "yes" } else { "no" },
             entries: i.entries,
         })
@@ -476,10 +504,8 @@ fn merge_arguments(args: &str) -> Option<(&str, &str)> {
     (head.is_empty() && !clauses.is_empty()).then(|| (&json[..end], clauses))
 }
 
-/// `update merge <JSON> where <conditions> [limit N]`: the fields of the
-/// document are set in every document that `select * where` shows, the other
-/// fields stay, in one batch (all or none), and how many there were is said.
-fn update_matching(db: &Database, json: &str, clauses: &str) -> Result<String, CommandError> {
+/// The document and the clauses of an `update merge`, or why it is refused.
+fn merge_query(json: &str, clauses: &str) -> Result<(bson::Document, Query), CommandError> {
     let merge = parse_document(json)?;
     let query = Query::parse(clauses)?;
     if merge.is_empty()
@@ -489,6 +515,14 @@ fn update_matching(db: &Database, json: &str, clauses: &str) -> Result<String, C
     {
         return Err(CommandError::Usage(UPDATE_MERGE_USAGE));
     }
+    Ok((merge, query))
+}
+
+/// `update merge <JSON> where <conditions> [limit N]`: the fields of the
+/// document are set in every document that `select * where` shows, the other
+/// fields stay, in one batch (all or none), and how many there were is said.
+fn update_matching(db: &Database, json: &str, clauses: &str) -> Result<String, CommandError> {
+    let (merge, query) = merge_query(json, clauses)?;
     let mut batch = WriteBatch::new();
     for item in candidates(db, None, &query)? {
         let (_, raw) = item?;
@@ -610,7 +644,7 @@ fn handle_delete(db: &Database, args: &str) -> Result<String, CommandError> {
     // line is a clause.
     let (head, clauses) = split_clauses(args);
     if head.is_empty() && !clauses.is_empty() {
-        return delete_matching(db, &Query::parse(clauses)?);
+        return delete_matching(db, &delete_query(clauses)?);
     }
     let id = unquote_id(args)?;
 
@@ -648,13 +682,19 @@ fn commit_matching(db: &Database, batch: WriteBatch, count: usize) -> Result<(),
     })
 }
 
-/// `delete where <conditions> [limit N]`: the documents that `select * where`
-/// shows, deleted in one batch (all or none), and how many there were. A line
-/// without a `where` that parses is refused, never read as "every document".
-fn delete_matching(db: &Database, query: &Query) -> Result<String, CommandError> {
+/// The clauses of a `delete`. A line without a `where` that parses is refused,
+/// never read as "every document".
+fn delete_query(clauses: &str) -> Result<Query, CommandError> {
+    let query = Query::parse(clauses)?;
     if !query.is_filtering() || query.shapes_output() {
         return Err(CommandError::Usage(DELETE_WHERE_USAGE));
     }
+    Ok(query)
+}
+
+/// `delete where <conditions> [limit N]`: the documents that `select * where`
+/// shows, deleted in one batch (all or none), and how many there were.
+fn delete_matching(db: &Database, query: &Query) -> Result<String, CommandError> {
     let mut batch = WriteBatch::new();
     for item in candidates(db, None, query)? {
         let (id, doc) = item?;
@@ -913,7 +953,8 @@ fn csv_cell(text: &str) -> String {
 }
 
 /// The text of a value in a CSV cell: a string as it is, null as nothing, a
-/// number or a boolean as written, anything else as relaxed extended JSON.
+/// number or a boolean as JSON writes it (a double that JSON has no number for
+/// by its name in extended JSON), anything else as relaxed extended JSON.
 fn csv_value(value: &bson::Bson) -> String {
     match value {
         bson::Bson::String(s) => s.clone(),
@@ -921,9 +962,67 @@ fn csv_value(value: &bson::Bson) -> String {
         bson::Bson::Boolean(b) => b.to_string(),
         bson::Bson::Int32(n) => n.to_string(),
         bson::Bson::Int64(n) => n.to_string(),
-        bson::Bson::Double(n) => n.to_string(),
+        bson::Bson::Double(n) if n.is_nan() => "NaN".to_string(),
+        bson::Bson::Double(n) if n.is_infinite() => {
+            if *n > 0.0 { "Infinity" } else { "-Infinity" }.to_string()
+        }
+        // Not `Display`, which writes 1e300 as a 1 and 300 zeros.
+        bson::Bson::Double(n) => format!("{n:?}"),
         bson::Bson::ObjectId(id) => id.to_hex(),
         other => relaxed_json(other.clone()).to_string(),
+    }
+}
+
+/// The CSV of a listing. The columns are `_id` and then the fields in the order
+/// they are first seen, so a row is written with the columns there are when it
+/// comes, and those found after it are empty cells at its end.
+struct CsvTable {
+    columns: Vec<String>,
+    known: std::collections::HashSet<String>,
+    rows: String,
+    /// Where each row ends in `rows`, and how many columns it has.
+    ends: Vec<(usize, usize)>,
+}
+
+impl CsvTable {
+    fn new() -> CsvTable {
+        CsvTable {
+            columns: vec!["_id".to_string()],
+            known: ["_id".to_string()].into(),
+            rows: String::new(),
+            ends: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, doc: &bson::Document) {
+        for key in doc.keys() {
+            if !self.known.contains(key) {
+                self.known.insert(key.clone());
+                self.columns.push(key.clone());
+            }
+        }
+        for (i, column) in self.columns.iter().enumerate() {
+            if i > 0 {
+                self.rows.push(',');
+            }
+            if let Some(value) = doc.get(column) {
+                self.rows.push_str(&csv_cell(&csv_value(value)));
+            }
+        }
+        self.ends.push((self.rows.len(), self.columns.len()));
+    }
+
+    fn finish(self) -> String {
+        let header: Vec<String> = self.columns.iter().map(|c| csv_cell(c)).collect();
+        let mut out = header.join(",");
+        let mut start = 0;
+        for (end, columns) in self.ends {
+            out.push('\n');
+            out.push_str(&self.rows[start..end]);
+            out.extend(std::iter::repeat_n(',', self.columns.len() - columns));
+            start = end;
+        }
+        out
     }
 }
 
@@ -947,6 +1046,9 @@ fn handle_csv(db: &Database, args: &str) -> Result<String, CommandError> {
                 let value = value.map_or_else(String::new, |v| csv_cell(&csv_value(&v)));
                 lines.push(if counts {
                     format!("{value},{n}")
+                } else if value.is_empty() {
+                    // Many readers skip a blank line, and the value with it.
+                    "\"\"".to_string()
                 } else {
                     value
                 });
@@ -964,52 +1066,37 @@ fn handle_csv(db: &Database, args: &str) -> Result<String, CommandError> {
                 Some(scan_prefix_argument(head)?.0.into_owned())
             };
             let query = Query::parse(clauses)?;
-            let mut rows: Vec<(SortKey, bson::RawDocumentBuf)> = Vec::new();
-            for item in candidates(db, prefix.as_deref(), &query)? {
-                let (_, doc) = item?;
-                if query.matches(&doc) {
-                    rows.push((query.sort_key(&doc), doc));
-                    if !query.is_ordered() && query.limit == Some(rows.len()) {
-                        break;
+            let mut table = CsvTable::new();
+            if !query.is_ordered() {
+                let mut left = query.limit.unwrap_or(usize::MAX);
+                for item in candidates(db, prefix.as_deref(), &query)? {
+                    let (_, doc) = item?;
+                    if query.matches(&doc) {
+                        table.add(&query.render(&doc)?);
+                        left -= 1;
+                        if left == 0 {
+                            break;
+                        }
                     }
                 }
-            }
-            if query.is_ordered() {
-                rows.sort_by(|a, b| query.compare_keys(&a.0, &b.0));
-            }
-            rows.truncate(query.limit.unwrap_or(usize::MAX));
-            let docs = rows
-                .iter()
-                .map(|(_, doc)| query.render(doc))
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut columns: Vec<String> = vec!["_id".to_string()];
-            for doc in &docs {
-                for key in doc.keys() {
-                    if !columns.contains(key) {
-                        columns.push(key.clone());
-                    }
+            } else if let Some(limit) = query.limit {
+                let (rows, _) = first_in_order(db, prefix.as_deref(), &query, limit, Ok)?;
+                for doc in rows {
+                    table.add(&query.render(&doc)?);
+                }
+            } else {
+                // Every match is held until the last one is found, but only
+                // what is shown of it.
+                let shown = |doc: bson::RawDocumentBuf| -> Result<_, CommandError> {
+                    let shown = query.render(&doc)?;
+                    Ok(bson::RawDocumentBuf::try_from(&shown).map_err(DbError::from)?)
+                };
+                let (rows, _) = first_in_order(db, prefix.as_deref(), &query, usize::MAX, shown)?;
+                for doc in rows {
+                    table.add(&bson::Document::try_from(&doc).map_err(DbError::from)?);
                 }
             }
-            let mut lines = vec![
-                columns
-                    .iter()
-                    .map(|c| csv_cell(c))
-                    .collect::<Vec<_>>()
-                    .join(","),
-            ];
-            for doc in &docs {
-                lines.push(
-                    columns
-                        .iter()
-                        .map(|c| {
-                            doc.get(c)
-                                .map_or_else(String::new, |v| csv_cell(&csv_value(v)))
-                        })
-                        .collect::<Vec<_>>()
-                        .join(","),
-                );
-            }
-            Ok(lines.join("\n"))
+            Ok(table.finish())
         }
         _ => Err(usage()),
     }
@@ -1080,105 +1167,230 @@ fn handle_group(db: &Database, args: &str, counts: bool) -> Result<String, Comma
     Ok(format!("{table}\n\n{footer}"))
 }
 
-pub(crate) type Source = Box<dyn Iterator<Item = Result<(String, bson::RawDocumentBuf), DbError>>>;
+pub(crate) type Source<'a> =
+    Box<dyn Iterator<Item = Result<(String, bson::RawDocumentBuf), DbError>> + 'a>;
 
 /// An index is used only when its range holds at most this share of the
-/// documents (1 in 5). Reading a document through an index is a seek, and a
-/// range that holds half of them is slower to read than the file from the
-/// start, which is read in one sweep.
+/// documents that would be read without it (1 in 5). Reading a document
+/// through an index is a seek, and a range that holds half of them is slower
+/// to read than the file from the start, which is read in one sweep.
 const INDEX_SHARE: usize = 5;
 
-/// The index a `where` can start from, if there is one and its range is small
-/// enough to pay: an equality is preferred to a range. Gives the index and its
-/// number of documents in its range, which is counted in the index and not
-/// copied out of it.
+/// How many documents have an id in the range.
+fn count_ids(db: &Database, ids: &IdRange) -> usize {
+    if ids.is_all() {
+        db.count()
+    } else {
+        db.range(ids.bounds()).len()
+    }
+}
+
+/// How many bytes of documents are in the range of the index. An export reads
+/// them into memory to put them in key order, so it asks before it starts.
+pub(crate) fn range_bytes(db: &Database, choice: &IndexChoice) -> Result<u64, DbError> {
+    let range = db.scan_index_prefixed(&choice.name, &choice.fixed, choice.bounds.clone())?;
+    Ok(range.ids_and_sizes().map(|(_, size)| u64::from(size)).sum())
+}
+
+/// How many documents are in the range of the index.
+fn count_range(db: &Database, choice: &IndexChoice) -> Result<usize, DbError> {
+    if choice.fixed.is_empty() {
+        db.count_index(&choice.name, choice.bounds.clone())
+    } else {
+        let bounds = choice.bounds.clone();
+        let range = db.scan_index_prefixed(&choice.name, &choice.fixed, bounds)?;
+        Ok(range.len())
+    }
+}
+
+/// The index a `where` on the documents of `ids` can start from, if there is
+/// one whose range is small enough to pay: the one with the fewest documents
+/// in its range. Gives the index and that number, which is counted in the
+/// index: no document is read for it.
 pub(crate) fn pick_index(
     db: &Database,
+    ids: &IdRange,
     query: &Query,
 ) -> Result<Option<(IndexChoice, usize)>, DbError> {
     let choices = query.index_choices(&db.indexes());
-    let first = choices.iter().position(|c| c.what.starts_with('='));
-    let order = first.into_iter().chain(0..choices.len());
-    let total = db.count();
-    for at in order {
-        let choice = &choices[at];
-        let count = db.count_index(&choice.name, choice.bounds.clone())?;
-        if count * INDEX_SHARE <= total {
-            return Ok(Some((choice.clone(), count)));
+    if choices.is_empty() {
+        return Ok(None);
+    }
+    let total = count_ids(db, ids);
+    let mut best: Option<(IndexChoice, usize)> = None;
+    for choice in choices {
+        let count = count_range(db, &choice)?;
+        if count * INDEX_SHARE <= total && best.as_ref().is_none_or(|(_, least)| count < *least) {
+            best = Some((choice, count));
         }
     }
-    Ok(None)
+    Ok(best)
 }
 
-/// The documents `where` has to look at, in key order. Through an index only
-/// the documents in its range are read, and they are put in key order so that
-/// the result is the one a full scan gives.
-pub(crate) fn candidates(
-    db: &Database,
+/// The documents `where` has to look at, in key order: those whose id has the
+/// prefix and is in the range that the conditions on `_id` leave. Of the
+/// documents in the range of an index only those are read, a few at a time and
+/// in key order, so that the result is the one a full scan gives.
+pub(crate) fn candidates<'a>(
+    db: &'a Database,
     prefix: Option<&str>,
     query: &Query,
-) -> Result<Source, CommandError> {
-    let prefix = prefix.unwrap_or("");
-    if let Some((choice, _)) = pick_index(db, query)? {
-        let mut docs = db
-            .scan_index(&choice.name, choice.bounds.clone())?
-            .raw()
-            .filter(|item| item.as_ref().map_or(true, |(id, _)| id.starts_with(prefix)))
-            .collect::<Result<Vec<_>, DbError>>()?;
-        docs.sort_by(|a, b| a.0.cmp(&b.0));
-        return Ok(Box::new(docs.into_iter().map(Ok)));
+) -> Result<Source<'a>, CommandError> {
+    let ids = query.id_range(prefix.unwrap_or(""));
+    if let Some((choice, _)) = pick_index(db, &ids, query)? {
+        let range = db.scan_index_prefixed(&choice.name, &choice.fixed, choice.bounds)?;
+        if choice.one_value && ids.is_all() {
+            // The documents of one value are in key order in the index.
+            return Ok(Box::new(range.raw()));
+        }
+        let mut found: Vec<(String, u32)> = range
+            .ids_and_sizes()
+            .filter(|(id, _)| ids.contains(id))
+            .collect();
+        found.sort_unstable();
+        return Ok(Box::new(read_in_groups(db, found)));
     }
-    Ok(Box::new(db.scan_prefix(prefix).raw()))
+    Ok(Box::new(db.range(ids.bounds()).raw()))
 }
 
-/// `explain select|scan|count ...`: how the line would find its documents.
+/// The documents with these ids, whose sizes are given, in this order. They
+/// are read in groups, each in the order of the file: one document first, so
+/// that a `limit` that is soon reached reads little, and then twice as many
+/// each time, up to a number and a size that are cheap to hold.
+fn read_in_groups(
+    db: &Database,
+    ids: Vec<(String, u32)>,
+) -> impl Iterator<Item = Result<(String, bson::RawDocumentBuf), DbError>> {
+    const MOST: usize = 1024;
+    const MOST_BYTES: u64 = 4 * 1024 * 1024;
+
+    let mut ids = ids.into_iter().peekable();
+    let mut want = 1;
+    let mut read = Vec::new().into_iter();
+    std::iter::from_fn(move || {
+        loop {
+            if let Some(item) = read.next() {
+                return Some(Ok(item));
+            }
+            let mut group = Vec::new();
+            let mut bytes = 0;
+            while group.len() < want
+                && let Some((id, size)) = ids
+                    .next_if(|(_, size)| group.is_empty() || bytes + u64::from(*size) <= MOST_BYTES)
+            {
+                bytes += u64::from(size);
+                group.push(id);
+            }
+            if group.is_empty() {
+                return None;
+            }
+            want = (want * 2).min(MOST);
+            match db.get_many_raw(&group) {
+                Ok(docs) => {
+                    let found: Vec<_> = group
+                        .into_iter()
+                        .zip(docs)
+                        .filter_map(|(id, doc)| Some((id, doc?)))
+                        .collect();
+                    read = found.into_iter();
+                }
+                Err(e) => return Some(Err(e)),
+            }
+        }
+    })
+}
+
+/// The first word of `args`, in lower case, and what follows it.
+fn first_word(args: &str) -> (String, &str) {
+    let args = args.trim();
+    let (word, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+    (word.to_lowercase(), rest.trim())
+}
+
+/// `explain <a line with clauses>`: how the line would find its documents.
+/// Nothing is read or changed for it. Each command's own checks are made, in
+/// its own order, so that `explain` refuses what the command refuses.
 fn handle_explain(db: &Database, args: &str) -> Result<String, CommandError> {
-    const USAGE: &str = "explain select|scan|count [...] where <conditions>";
-    let (cmd, rest) = args
-        .trim()
-        .split_once(char::is_whitespace)
-        .map_or((args.trim(), ""), |(c, r)| (c, r.trim()));
-    let cmd = cmd.to_lowercase();
-    if !matches!(cmd.as_str(), "select" | "scan" | "count") {
-        return Err(CommandError::Usage(USAGE));
+    const USAGE: &str = "explain <line>, a select, scan, count, group by, distinct by, csv, delete where or update merge with its clauses";
+    let (cmd, rest) = first_word(args);
+    let csv = cmd == "csv";
+    let (cmd, rest) = if csv { first_word(rest) } else { (cmd, rest) };
+    if csv && !matches!(cmd.as_str(), "select" | "scan" | "group" | "distinct") {
+        return Err(CommandError::Usage(CSV_USAGE));
     }
     let (head, clauses) = split_clauses(rest);
-    // Each command's own checks, in its own order, so that `explain` refuses
-    // what the command refuses.
-    if cmd == "scan" {
-        scan_prefix_argument(head)?;
-    }
-    let query = Query::parse(clauses)?;
-    if cmd == "select" && !matches!(head, "" | "*") && query.restricts() {
-        return Err(CommandError::Usage(SELECT_CLAUSES_USAGE));
-    }
-    if cmd == "count" {
-        if !clauses.is_empty() && query.shapes_output() {
-            return Err(CommandError::Usage(COUNT_CLAUSES_USAGE));
+    let mut prefix = std::borrow::Cow::Borrowed("");
+    // How many rows an `order by` keeps, where one can be read from an index.
+    let mut cap = usize::MAX;
+    let query = match cmd.as_str() {
+        "select" if csv => {
+            if !matches!(head, "" | "*") {
+                return Err(CommandError::Usage(CSV_USAGE));
+            }
+            let query = Query::parse(clauses)?;
+            cap = query.limit.unwrap_or(usize::MAX);
+            query
         }
-        if !head.is_empty() {
-            unquote_id(head)?;
+        "select" => {
+            let query = Query::parse(clauses)?;
+            if !matches!(head, "" | "*") {
+                if query.restricts() {
+                    return Err(CommandError::Usage(SELECT_CLAUSES_USAGE));
+                }
+                unquote_id(head)?;
+                return Ok("one document, by its id".to_string());
+            }
+            let shown = if head == "*" { usize::MAX } else { 50 };
+            cap = query.limit.unwrap_or(shown);
+            query
         }
-    }
-    if clauses.is_empty() || (cmd == "select" && !matches!(head, "" | "*")) {
-        return Ok("full scan".to_string());
-    }
-    if cmd == "select" {
-        let cap = query
-            .limit
-            .unwrap_or(if head == "*" { usize::MAX } else { 50 });
-        if let Some((name, desc)) = order_index(db, &query, cap)? {
-            let field = query.order_field().map_or("", |(f, _)| f);
-            return Ok(format!(
-                "index {}, order by {}{} (on {}): the first documents are read from the index in order, without sorting",
-                one_line(&name),
-                one_line(field),
-                if desc { " desc" } else { "" },
-                one_line(field)
-            ));
+        "scan" => {
+            let show_all;
+            (prefix, show_all) = scan_prefix_argument(head)?;
+            let query = Query::parse(clauses)?;
+            let shown = if csv || show_all { usize::MAX } else { 50 };
+            cap = query.limit.unwrap_or(shown);
+            query
         }
+        "count" => {
+            let query = Query::parse(clauses)?;
+            if query.shapes_output() {
+                return Err(CommandError::Usage(COUNT_CLAUSES_USAGE));
+            }
+            if !head.is_empty() {
+                prefix = unquote_id(head)?;
+            }
+            query
+        }
+        "group" => parse_by(rest, GROUP_USAGE)?.1,
+        "distinct" => parse_by(rest, DISTINCT_USAGE)?.1,
+        "delete" if head.is_empty() && !clauses.is_empty() => delete_query(clauses)?,
+        "update" => match merge_arguments(rest) {
+            Some((json, clauses)) => merge_query(json, clauses)?.1,
+            None => return Err(CommandError::Usage(USAGE)),
+        },
+        _ => return Err(CommandError::Usage(USAGE)),
+    };
+    if let Some(ids) = order_ids(db, &prefix, &query, cap) {
+        return Ok(format!(
+            "primary index, order by _id{}: the first documents are read in the order of the ids, without sorting",
+            if ids.desc { " desc" } else { "" }
+        ));
     }
-    Ok(match pick_index(db, &query)? {
+    if prefix.is_empty()
+        && let Some(order) = order_index(db, &query, cap)?
+    {
+        return Ok(format!(
+            "index {}, order by {}{}{} (on {}): the first documents are read from the index in order, without sorting",
+            one_line(&order.name),
+            one_line(&order.field),
+            if order.desc { " desc" } else { "" },
+            one_line(&order.what),
+            one_line(&order.field)
+        ));
+    }
+    let ids = query.id_range(&prefix);
+    Ok(match pick_index(db, &ids, &query)? {
         Some((choice, count)) => format!(
             "index {}, {} (on {}): {} of {} documents are read, and the other conditions are tested on each",
             one_line(&choice.name),
@@ -1187,30 +1399,127 @@ fn handle_explain(db: &Database, args: &str) -> Result<String, CommandError> {
             count,
             db.count()
         ),
+        None if !ids.what.is_empty() => format!(
+            "primary index, {} (on _id): {} of {} documents are read, and the other conditions are tested on each",
+            one_line(&ids.what.join(" and ")),
+            count_ids(db, &ids),
+            db.count()
+        ),
         None => "full scan".to_string(),
     })
 }
 
-/// The index an `order by` with nothing to filter can be read from, if the
-/// documents come out in the order the sort would give them: an index on that
-/// one field, not multikey, not compound, with at least `cap` entries (the
+/// The ids of an `order by _id` whose first `cap` documents can be found
+/// without reading all of them.
+struct OrderedIds {
+    /// Every id of the line, in key order, with the size of its document.
+    all: Vec<(String, u32)>,
+    desc: bool,
+}
+
+/// Whether an `_id` stored under this key can be an ObjectId, which is stored
+/// under its hex digits. It can be the string of the same digits too.
+fn may_be_object_id(id: &str) -> bool {
+    id.len() == 24 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The ids to read an `order by _id` from, when nothing is filtered. The sort
+/// puts the strings before the ObjectIds, and the keys have them mixed, by
+/// their bytes. What a key of 24 hex digits is, only the document says: with
+/// `desc` those are read from the last one down until there are enough
+/// ObjectIds, and without it there have to be enough keys that are strings for
+/// sure, or everything would be read to find that there are no more.
+fn order_ids(db: &Database, prefix: &str, query: &Query, cap: usize) -> Option<OrderedIds> {
+    let desc = query.order_by_id()?;
+    if cap == usize::MAX || query.is_filtering() {
+        return None;
+    }
+    let ids = query.id_range(prefix);
+    let all: Vec<_> = db.range(ids.bounds()).ids_and_sizes().collect();
+    let strings = || all.iter().filter(|(id, _)| !may_be_object_id(id));
+    if !desc && strings().take(cap).count() < cap.min(all.len()) {
+        return None;
+    }
+    Some(OrderedIds { all, desc })
+}
+
+/// The first `cap` documents of the ids that [`order_ids`] found, as the sort
+/// would list them.
+fn ordered_by_id(
+    db: &Database,
+    ids: OrderedIds,
+    cap: usize,
+) -> Result<Vec<bson::RawDocumentBuf>, DbError> {
+    let is_object_id = |doc: &bson::RawDocumentBuf| {
+        matches!(doc.get("_id"), Ok(Some(bson::RawBsonRef::ObjectId(_))))
+    };
+    // Those of the two kinds that come first among `ids`, `most` of them.
+    let of_kind = |ids: Vec<(String, u32)>, object_ids: bool, most: usize| {
+        read_in_groups(db, ids)
+            .filter(|item| {
+                let kind = item.as_ref().map(|(_, doc)| is_object_id(doc));
+                kind.map_or(true, |kind| kind == object_ids)
+            })
+            .take(most)
+            .map(|item| item.map(|(_, doc)| doc))
+            .collect::<Result<Vec<_>, DbError>>()
+    };
+    let OrderedIds { mut all, desc } = ids;
+    if !desc {
+        return of_kind(all, false, cap);
+    }
+    all.reverse();
+    let hex = all.iter().filter(|(id, _)| may_be_object_id(id));
+    let mut rows = of_kind(hex.cloned().collect(), true, cap)?;
+    if rows.len() < cap {
+        rows.extend(of_kind(all, false, cap - rows.len())?);
+    }
+    Ok(rows)
+}
+
+/// An index whose range holds the documents that match, in the order of the
+/// `order by`.
+struct OrderedIndex {
+    name: String,
+    field: String,
+    desc: bool,
+    bounds: ValueRange,
+    /// The conditions the range is of, as `explain` shows them; empty without
+    /// a `where`.
+    what: String,
+    /// How many documents match.
+    total: usize,
+}
+
+/// The index an `order by` can be read from, if the documents come out in the
+/// order the sort would give them: an index on that one field, not multikey,
+/// not compound. With a `where` it is used when that is a range of the same
+/// field and nothing else ([`Query::order_range`]): the documents that match
+/// are then those in the range, which are counted without being read, and they
+/// are of one kind.
+///
+/// With nothing to filter the index has to have at least `cap` entries (the
 /// documents without the field are last in the sort and not in the index, so
-/// they are never among the first `cap`), and holding no value of a kind
+/// they are never among the first `cap`), and to hold no value of a kind
 /// whose order differs. The index puts documents, arrays and binary data
 /// between strings and ObjectIds, and the kinds from timestamps up (and
 /// MinKey) where the sort ties them after the dates, so the index is used only
-/// if it has none of those. Gives its name and whether the order is `desc`.
+/// if it has none of those.
 fn order_index(
     db: &Database,
     query: &Query,
     cap: usize,
-) -> Result<Option<(String, bool)>, CommandError> {
-    use std::ops::Bound::{Excluded, Included};
+) -> Result<Option<OrderedIndex>, CommandError> {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
 
     let Some((field, desc)) = query.order_field() else {
         return Ok(None);
     };
-    if cap == usize::MAX || query.is_filtering() {
+    if cap == usize::MAX {
+        return Ok(None);
+    }
+    let range = query.order_range();
+    if query.is_filtering() && range.is_none() {
         return Ok(None);
     }
     let Some(index) = db
@@ -1220,10 +1529,26 @@ fn order_index(
     else {
         return Ok(None);
     };
+    let name = &index.name;
+    if let Some((bounds, what)) = range {
+        let total = db.count_index(name, bounds.clone())?;
+        // Reading in the order of the index costs more for each document than
+        // reading all of them, as in `pick_index`.
+        if cap.min(total).saturating_mul(INDEX_SHARE) > db.count() {
+            return Ok(None);
+        }
+        return Ok(Some(OrderedIndex {
+            name: index.name,
+            field,
+            desc,
+            bounds,
+            what: format!(", {what}"),
+            total,
+        }));
+    }
     if index.entries < cap {
         return Ok(None);
     }
-    let name = &index.name;
     let first_oid = bson::Bson::ObjectId(bson::oid::ObjectId::from_bytes([0; 12]));
     let others = [
         db.count_index(name, bson::Bson::MinKey..=bson::Bson::MinKey)?,
@@ -1245,11 +1570,18 @@ fn order_index(
     if others.iter().any(|&n| n > 0) {
         return Ok(None);
     }
-    Ok(Some((index.name, desc)))
+    Ok(Some(OrderedIndex {
+        name: index.name,
+        field,
+        desc,
+        bounds: (Unbounded, Unbounded),
+        what: String::new(),
+        total: db.count(),
+    }))
 }
 
 /// The first `cap` documents of an `order by` read from the index that
-/// `order_index` found, as the sort would list them. Ascending, the index
+/// [`order_index`] found, as the sort would list them. Ascending, the index
 /// order (value, then id) is the sort order. Descending, the last `cap`
 /// entries have the ids of equal values backwards, and the group of equal
 /// values at the cut may go on past them, so the documents above the cut
@@ -1257,13 +1589,14 @@ fn order_index(
 fn ordered_from_index(
     db: &Database,
     query: &Query,
-    name: &str,
-    desc: bool,
+    order: &OrderedIndex,
     cap: usize,
 ) -> Result<Vec<(SortKey, bson::RawDocumentBuf)>, CommandError> {
+    let name = &order.name;
+    let bounds = order.bounds.clone();
     let mut rows: Vec<(String, SortKey, bson::RawDocumentBuf)> = Vec::new();
-    if desc {
-        for item in db.scan_index_last(name, .., cap)?.raw().rev() {
+    if order.desc {
+        for item in db.scan_index_last(name, bounds, cap)?.raw().rev() {
             let (id, doc) = item?;
             rows.push((id, query.sort_key(&doc), doc));
         }
@@ -1271,14 +1604,8 @@ fn ordered_from_index(
         if let Some((cut, sample)) = cut {
             rows.retain(|r| query.compare_keys(&r.1, &cut) != std::cmp::Ordering::Equal);
             let more = cap - rows.len();
-            // The value of the group at the cut, named as the index has it.
-            let field = query.order_field().map_or("", |(f, _)| f);
-            let value = sample
-                .get(field)
-                .ok()
-                .flatten()
-                .and_then(|v| bson::Bson::try_from(v).ok());
-            let Some(value) = value else {
+            // The value of the group at the cut.
+            let Some(value) = query.order_value(&sample) else {
                 return Ok(Vec::new());
             };
             for item in db
@@ -1290,7 +1617,7 @@ fn ordered_from_index(
             }
         }
     } else {
-        for item in db.scan_index_first(name, .., cap)?.raw() {
+        for item in db.scan_index_first(name, bounds, cap)?.raw() {
             let (id, doc) = item?;
             rows.push((id, query.sort_key(&doc), doc));
         }
@@ -1298,6 +1625,56 @@ fn ordered_from_index(
     rows.sort_by(|a, b| query.compare_keys(&a.1, &b.1).then_with(|| a.0.cmp(&b.0)));
     rows.truncate(cap);
     Ok(rows.into_iter().map(|(_, k, d)| (k, d)).collect())
+}
+
+/// The first `cap` of the matching documents in the order of the `order by`,
+/// each as `keep` makes it, and how many match. Only about twice as many as
+/// that are held at a time.
+fn first_in_order<T>(
+    db: &Database,
+    prefix: Option<&str>,
+    query: &Query,
+    cap: usize,
+    keep: impl Fn(bson::RawDocumentBuf) -> Result<T, CommandError>,
+) -> Result<(Vec<T>, usize), CommandError> {
+    if let Some(ids) = order_ids(db, prefix.unwrap_or(""), query, cap) {
+        let total = ids.all.len();
+        let rows = ordered_by_id(db, ids, cap)?.into_iter().map(keep);
+        return Ok((rows.collect::<Result<_, _>>()?, total));
+    }
+    // An indexed field: the first rows are read from the index, and how many
+    // documents match is known without reading them.
+    if prefix.is_none()
+        && let Some(order) = order_index(db, query, cap)?
+    {
+        let rows = ordered_from_index(db, query, &order, cap)?;
+        if !rows.is_empty() {
+            let rows = rows.into_iter().map(|(_, doc)| keep(doc));
+            return Ok((rows.collect::<Result<_, _>>()?, order.total));
+        }
+    }
+    let mut rows: Vec<(SortKey, T)> = Vec::new();
+    let mut total = 0usize;
+    // Stable: documents with equal keys stay in key order.
+    let cut = |rows: &mut Vec<(SortKey, T)>| {
+        rows.sort_by(|a, b| query.compare_keys(&a.0, &b.0));
+        rows.truncate(cap);
+    };
+    for item in candidates(db, prefix, query)? {
+        let (_, doc) = item?;
+        if !query.matches(&doc) {
+            continue;
+        }
+        total += 1;
+        rows.push((query.sort_key(&doc), keep(doc)?));
+        // Only the first `cap` are ever shown: sorted now and then, the rest
+        // are dropped, so the buffer stays about `cap` long.
+        if rows.len() >= cap.saturating_mul(2).max(64) {
+            cut(&mut rows);
+        }
+    }
+    cut(&mut rows);
+    Ok((rows.into_iter().map(|(_, doc)| doc).collect(), total))
 }
 
 /// The listing of `select` and `scan` when the line has clauses: the table of
@@ -1319,52 +1696,35 @@ fn list_matching(
     let cap = query
         .limit
         .unwrap_or(if show_all { usize::MAX } else { DEFAULT_LIMIT });
-    let mut rows: Vec<(SortKey, bson::RawDocumentBuf)> = Vec::new();
-    let mut total = 0usize;
-    // `order by` an indexed field with nothing to filter: the first rows are
-    // read from the index, and every document is a match.
-    let from_index = match order_index(db, query, cap)? {
-        Some((name, desc)) if prefix.is_none() => ordered_from_index(db, query, &name, desc, cap)?,
-        _ => Vec::new(),
-    };
-    let walk = if from_index.is_empty() {
-        Some(candidates(db, prefix, query)?)
+    let (rows, total) = if ordered {
+        first_in_order(db, prefix, query, cap, Ok)?
+    } else if !query.is_filtering() {
+        // Every document matches, and how many there are is known without
+        // reading them.
+        let scan = db.range(query.id_range(prefix.unwrap_or("")).bounds());
+        let total = scan.len().min(query.limit.unwrap_or(usize::MAX));
+        let rows = scan.raw().take(cap).map(|item| item.map(|(_, doc)| doc));
+        (rows.collect::<Result<Vec<_>, DbError>>()?, total)
     } else {
-        rows = from_index;
-        total = db.count();
-        None
+        let mut rows = Vec::new();
+        let mut total = 0usize;
+        for item in candidates(db, prefix, query)? {
+            let (_, doc) = item?;
+            if query.matches(&doc) {
+                total += 1;
+                if rows.len() < cap {
+                    rows.push(doc);
+                }
+                if query.limit == Some(total) {
+                    break;
+                }
+            }
+        }
+        (rows, total)
     };
-    for item in walk.into_iter().flatten() {
-        let (_, doc) = item?;
-        if !query.matches(&doc) {
-            continue;
-        }
-        total += 1;
-        if ordered {
-            rows.push((query.sort_key(&doc), doc));
-            // Only the first `cap` are ever shown: sorted now and then, the
-            // rest are dropped, so the buffer stays about `cap` long.
-            if rows.len() >= cap.saturating_mul(2).max(64) {
-                rows.sort_by(|a, b| query.compare_keys(&a.0, &b.0));
-                rows.truncate(cap);
-            }
-        } else {
-            if rows.len() < cap {
-                rows.push((SortKey::Missing, doc));
-            }
-            if query.limit == Some(total) {
-                break;
-            }
-        }
-    }
-    if ordered {
-        // Stable: documents with equal keys stay in key order.
-        rows.sort_by(|a, b| query.compare_keys(&a.0, &b.0));
-        rows.truncate(cap);
-    }
     let shown = rows
         .iter()
-        .map(|(_, doc)| query.render(doc))
+        .map(|doc| query.render(doc))
         .collect::<Result<Vec<_>, _>>()?;
 
     let matching = if query.is_filtering() {
@@ -1652,12 +2012,43 @@ fn handle_info(db: &Database) -> Result<String, CommandError> {
             .push_str("\n├─ Open read-only: nothing is written, and the file is as it was at open");
     }
 
+    // What this open cut off the end of the log. Zeros are what a process
+    // that was killed leaves of the space it had reserved.
+    let mut lost = false;
+    if let Some(cut) = db.recovery() {
+        lost = !cut.all_zero;
+        output.push_str(&format!(
+            "\n├─ {} at the end of the file {}{}",
+            match (cut.bytes_cut, cut.all_zero) {
+                (1, false) => "1 byte".to_string(),
+                (n, false) => format!("{n} bytes"),
+                (1, true) => "1 zero byte".to_string(),
+                (n, true) => format!("{n} zero bytes"),
+            },
+            if db.is_read_only() {
+                "ignored by this open"
+            } else {
+                "cut off by this open"
+            },
+            cut.sidecar
+                .as_ref()
+                .map_or_else(String::new, |saved| format!(
+                    " and saved to {}",
+                    one_line(&saved.display().to_string())
+                ))
+        ));
+    }
+
     // Add recommendation if fragmentation is high
     if info.fragmentation_percent > 30.0 {
         output.push_str(&format!(
             "\n└─ 💡 Recommendation: Run 'compact' to reclaim {:.2} KB of space",
             wasted_kb
         ));
+    } else if lost {
+        output.push_str(
+            "\n└─ They are not a whole commit: a crash during a commit leaves such an end. Without one, the last commits may be damaged",
+        );
     } else {
         output.push_str("\n└─ ✓ Database is in good shape");
     }
@@ -1706,11 +2097,21 @@ fn describe_report(report: VerifyReport) -> Result<String, CommandError> {
         }
         .into());
     }
+    let snapshot = match report.snapshot {
+        SnapshotStatus::Disagrees { reason } => return Err(CommandError::Snapshot(reason)),
+        SnapshotStatus::Agrees { entries, .. } => format!(
+            "agrees with the log ({entries} {})",
+            if entries == 1 { "id" } else { "ids" }
+        ),
+        SnapshotStatus::Ignored { reason } => format!("not one that open uses: {reason}"),
+        _ => "none".to_string(),
+    };
     Ok(format!(
         "Verification:\n\
          ├─ Format version: {}\n\
          ├─ Frames: {} ({} operations: {} puts, {} deletes)\n\
          ├─ Verified: {} of {} bytes\n\
+         ├─ Index snapshot: {snapshot}\n\
          └─ ✓ Every checksum verified",
         report.format_version,
         report.frames,
@@ -1722,8 +2123,35 @@ fn describe_report(report: VerifyReport) -> Result<String, CommandError> {
     ))
 }
 
-fn handle_help() -> Result<String, CommandError> {
-    Ok(r#"Available commands:
+/// `help`: every command; `help <command>`: what the list says about that one.
+/// The entries of the list are its paragraphs, and each starts with the word
+/// it is about; the one on the clauses is found by their words.
+fn handle_help(topic: &str) -> Result<String, CommandError> {
+    let Some(word) = topic.split_whitespace().next() else {
+        return Ok(HELP.to_string());
+    };
+    let word = word.to_lowercase();
+    let heading = match word.as_str() {
+        "where" | "order" | "fields" | "limit" | "any" | "clauses" => "Clauses",
+        word => word,
+    };
+    let mut entries = HELP
+        .trim_start_matches("Available commands:\n")
+        .split("\n\n");
+    let entry = entries
+        .find(|entry| entry.starts_with("  ") && entry.split_whitespace().next() == Some(heading))
+        .ok_or_else(|| CommandError::Unknown(word.clone()))?;
+    let more = if heading != "Clauses"
+        && (entry.contains("where <conditions>") || entry.contains("clauses"))
+    {
+        "\n\nType 'help where' for the clauses."
+    } else {
+        ""
+    };
+    Ok(format!("{entry}{more}"))
+}
+
+const HELP: &str = r#"Available commands:
   insert <JSON>          Insert a new document
                          Example: insert {"name": "Alice", "age": 30}
 
@@ -1806,9 +2234,10 @@ fn handle_help() -> Result<String, CommandError> {
   strings, documents, arrays, ObjectIds, booleans, dates, in that order; a missing
   field goes last, also with desc. Only the rows that are shown are kept in memory
   (the first 50, or N with a limit); with * and no limit, every match is.
-  A where that is and-ed at the top level and holds field = value or a range on a
+  A where that is and-ed at the top level and holds field = value, a range or a prefix on a
   field with an index reads only that range of the index (explain select where ...
-  says which index, or full scan); the result is the one a full scan gives.
+  says which index, or full scan); the result is the one a full scan gives. The
+  same goes for _id with =, a range or prefix, which needs no index of its own.
   fields shows only _id and the fields listed, each under the name you wrote
   (select <id> fields a, b.c shows one document so). limit N stops after N matches,
   or, with order by, keeps the first N after the ordering; it replaces the default
@@ -1830,8 +2259,10 @@ fn handle_help() -> Result<String, CommandError> {
                          a document. A name or a field with a space is in quotes.
                          Example: index create by_age on age
 
-  explain <select|scan|count ...>
-                         Say which index a line with where would read, or full scan
+  explain <line>         Say which index a line with where would read, or full scan;
+                         changes nothing. It takes a select, scan, count, group by,
+                         distinct by, csv, delete where or update merge
+                         Example: explain delete where age < 18
 
   indexes                Show the indexes: name, field, unique, how many documents
 
@@ -1860,13 +2291,15 @@ fn handle_help() -> Result<String, CommandError> {
                          file of one JSON document per line, not a pipe); an _id replaces
                          the document stored under it. A bad line imports nothing
 
-  verify                 Check the header and every checksum in the file
+  verify                 Check the header and every checksum in the file, and that
+                         the index snapshot beside it agrees with the log
                          Reports the first problem found; changes nothing
                          (From the shell, `--file <path> --verify` does the
                          same without opening the file, so it also works on
                          a file that cannot be opened)
 
-  help                   Show this help message
+  help [<command>]       Show this help message, or only what it says about one
+                         command (help where: the clauses)
 
   exit                   Leave the REPL (or press Ctrl-D); in a script, stop
                          there without an error
@@ -1875,9 +2308,7 @@ Started with --read-only, the database is read, never written: insert, put, upda
 delete, import, compact, checkpoint, index create and index drop fail, the other
 commands work as usual.
 
-Note: Database files are created automatically when you specify --file <path>"#
-        .to_string())
-}
+Note: Database files are created automatically when you specify --file <path>"#;
 
 #[cfg(test)]
 mod tests {
