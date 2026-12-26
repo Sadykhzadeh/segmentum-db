@@ -114,3 +114,103 @@ fn a_prefix_with_where_gives_the_same_rows_with_and_without_indexes() {
     }
     assert!(used > 100, "the index was used only {used} times");
 }
+
+#[test]
+fn an_index_is_not_used_for_a_prefix_that_holds_fewer_documents() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("p.sdb")).unwrap();
+    db.set_sync_on_write(false);
+    for n in 0..400 {
+        db.put(doc! { "_id": format!("p{n:03}"), "n": n }).unwrap();
+    }
+    db.create_index("by_n", IndexSpec::field("n")).unwrap();
+    // 50 documents in the range: a good start for all 400, a bad one for the
+    // 10 that begin with p00, which are read through the ids instead.
+    for command in ["scan p00", "count p00"] {
+        let out = run(&db, &format!("explain {command} where n < 50"));
+        assert_eq!(
+            out,
+            "primary index, the ids that start with 'p00' (on _id): 10 of 400 documents are read, and the other conditions are tested on each",
+            "{command}"
+        );
+    }
+    for command in ["scan p", "count p", "count"] {
+        let out = run(&db, &format!("explain {command} where n < 50"));
+        assert!(
+            out.starts_with("index by_n, range < 50 (on n): 50 of 400"),
+            "{out}"
+        );
+    }
+    // The index is weighed against the ten documents of the prefix, not the
+    // four hundred of the database.
+    let out = run(&db, "explain scan p00 where n = 3");
+    assert!(out.starts_with("index by_n, = 3 (on n): 1 of 10"), "{out}");
+    assert_eq!(
+        run(&db, "count p00 where n < 50"),
+        "10 matching documents with prefix 'p00'"
+    );
+}
+
+/// A damaged document is an error for whoever reads it, which tells what an
+/// index range is read for.
+#[test]
+fn only_the_documents_that_are_asked_for_are_read_from_an_index() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("d.sdb");
+    let db = Database::open(&path).unwrap();
+    db.set_sync_on_write(false);
+    for n in 0..200 {
+        let id = format!("{}{n:03}", ["a", "b"][n % 2]);
+        db.put(doc! { "_id": id, "n": n as i32 / 20, "text": format!("text-{n:03}") })
+            .unwrap();
+    }
+    db.create_index("by_n", IndexSpec::field("n")).unwrap();
+    // Ids a100 to b119 have n = 5; b111 is one of them.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = bytes.windows(8).position(|w| w == b"text-111").unwrap();
+    bytes[at] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+
+    assert!(run(&db, "explain count where n = 5").starts_with("index by_n"));
+    assert!(run(&db, "count where n = 5").starts_with("error"));
+    assert_eq!(
+        run(&db, "count a where n = 5"),
+        "10 matching documents with prefix 'a'"
+    );
+    assert_eq!(
+        run(&db, "count where n = 5 and _id > \"b111\""),
+        "4 matching documents"
+    );
+    assert_eq!(
+        run(&db, "count where n = 5 limit 3"),
+        "3 matching documents (limit 3 reached; there may be more)"
+    );
+}
+
+/// `explain` of a prefixed line that starts from no index says what the prefix
+/// leaves to read, and keeps `full scan` for a prefix that leaves everything.
+#[test]
+fn explain_says_what_a_prefix_leaves_to_read() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("p.sdb")).unwrap();
+    db.set_sync_on_write(false);
+    for n in 0..100u32 {
+        db.put(doc! { "_id": format!("log/{n:03}"), "n": n })
+            .unwrap();
+    }
+    let run = |line: &str| match execute_command(&db, line) {
+        Ok(out) => out,
+        Err(e) => format!("error: {e}"),
+    };
+    let ten = "primary index, the ids that start with 'log/00' (on _id): \
+10 of 100 documents are read, and the other conditions are tested on each";
+    assert_eq!(run("explain scan log/00 where n >= 5"), ten);
+    assert_eq!(run("explain count log/00 where n >= 5"), ten);
+    assert_eq!(
+        run("count log/00 where n >= 5"),
+        "5 matching documents with prefix 'log/00'"
+    );
+    // A prefix that every id has, and no prefix at all, leave a full scan.
+    assert_eq!(run("explain scan log/0 where n >= 5"), "full scan");
+    assert_eq!(run("explain select where n >= 5"), "full scan");
+}

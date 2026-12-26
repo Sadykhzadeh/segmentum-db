@@ -142,3 +142,107 @@ fn explain_says_what_a_line_would_use() {
     assert_eq!(run(&db, "explain select"), "full scan");
     assert!(run(&db, "explain insert {}").contains("Usage"));
 }
+
+#[test]
+fn the_index_with_the_fewest_documents_in_its_range_is_read() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("f.sdb")).unwrap();
+    db.set_sync_on_write(false);
+    for n in 0..200 {
+        db.put(doc! { "_id": format!("p{n:03}"), "city": n % 10, "age": n })
+            .unwrap();
+    }
+    db.create_index("by_city", IndexSpec::field("city"))
+        .unwrap();
+    db.create_index("by_age", IndexSpec::field("age")).unwrap();
+    // 20 documents of the city, 5 of the age.
+    for cond in ["city = 9 and age >= 195", "age >= 195 and city = 9"] {
+        assert!(
+            run(&db, &format!("explain select where {cond}"))
+                .starts_with("index by_age, range >= 195 (on age): 5 of 200"),
+            "{cond}"
+        );
+        assert_eq!(
+            run(&db, &format!("count where {cond}")),
+            "1 matching document"
+        );
+    }
+    assert!(
+        run(&db, "explain select where age >= 170 and city = 9")
+            .starts_with("index by_city, = 9 (on city): 20 of 200")
+    );
+}
+
+#[test]
+fn parentheses_around_an_and_do_not_hide_a_condition() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("n.sdb")).unwrap();
+    db.set_sync_on_write(false);
+    for n in 0..50 {
+        db.put(doc! { "_id": format!("p{n:03}"), "a": n, "b": 1 })
+            .unwrap();
+    }
+    db.create_index("ia", IndexSpec::field("a")).unwrap();
+    for cond in [
+        "(a = 7 and b = 1) and b exists",
+        "b exists and (b = 1 and (a = 7))",
+    ] {
+        assert!(
+            run(&db, &format!("explain count where {cond}")).starts_with("index ia, = 7"),
+            "{cond}"
+        );
+        assert_eq!(
+            run(&db, &format!("count where {cond}")),
+            "1 matching document"
+        );
+    }
+    assert_eq!(
+        run(&db, "explain count where (a = 7 or b = 1) and b exists"),
+        "full scan"
+    );
+}
+
+#[test]
+fn a_prefix_reads_its_strings_from_the_index() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("s.sdb")).unwrap();
+    db.set_sync_on_write(false);
+    let words = [
+        "",
+        "a",
+        "ab",
+        "abc",
+        "ac",
+        "b",
+        "é",
+        "ê",
+        "\u{10ffff}",
+        "\u{10ffff}b",
+    ];
+    for n in 0..400usize {
+        let word = words[n % words.len()].repeat(1 + n % 3);
+        let value = match n % 7 {
+            0 => Bson::Symbol(word),
+            1 => Bson::Int32(n as i32),
+            2 => Bson::Document(doc! { "a": word }),
+            _ => Bson::String(word),
+        };
+        db.put(doc! { "_id": format!("d{n:03}"), "s": value, "n": n as i32 })
+            .unwrap();
+    }
+    db.create_index("by_s", IndexSpec::field("s")).unwrap();
+    let mut used = 0;
+    for word in words {
+        for more in ["", " and s > \"a\"", " and n < 200", " and s prefix \"a\""] {
+            let cond = format!("s prefix {}{more}", serde_json::to_string(word).unwrap());
+            assert_eq!(
+                run(&db, &format!("select * where {cond}")),
+                run(&db, &format!("select * where ({cond}) or _id = 1")),
+                "{cond}"
+            );
+            let said = run(&db, &format!("explain count where {cond}"));
+            used += usize::from(said.starts_with("index by_s, prefix "));
+        }
+    }
+    assert!(used >= 20, "the index was used only {used} times");
+}

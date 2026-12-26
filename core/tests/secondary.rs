@@ -1,6 +1,7 @@
 //! Secondary indexes: the cases a model test would reach only by luck.
 
 use std::fs;
+use std::ops::Bound;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -1075,4 +1076,53 @@ fn a_backup_made_while_an_index_is_created_has_the_index_or_not_never_half() {
             assert_eq!(copy.scan_index("by_n", ..).unwrap().count(), 2000);
         }
     }
+}
+
+/// `count_index_prefixed` answers from the index, and agrees with the scan it
+/// counts for every shape of prefix and bounds.
+#[test]
+fn counts_the_range_of_a_compound_index_by_its_leading_values() {
+    let (_dir, db) = open();
+    db.create_index("by_city_age", IndexSpec::fields(["city", "age"]))
+        .unwrap();
+    for n in 0..30 {
+        db.insert(doc! {
+            "_id": format!("p{n:02}"),
+            "city": if n % 3 == 0 { "Baku" } else { "Ganja" },
+            "age": n % 5,
+        })
+        .unwrap();
+    }
+    // A document without the second field is not in the index at all.
+    db.insert(doc! { "_id": "none", "city": "Baku" }).unwrap();
+
+    let baku = [Bson::from("Baku")];
+    let ganja = [Bson::from("Ganja")];
+    type Case<'a> = (&'a [Bson], (Bound<Bson>, Bound<Bson>));
+    let cases: [Case; 5] = [
+        (&baku, (Bound::Unbounded, Bound::Unbounded)),
+        (&baku, (Bound::Included(Bson::Int32(3)), Bound::Unbounded)),
+        (&baku, (Bound::Unbounded, Bound::Excluded(Bson::Int32(3)))),
+        (&ganja, (Bound::Included(Bson::Int32(9)), Bound::Unbounded)),
+        (&[], (Bound::Included(Bson::from("Baku")), Bound::Unbounded)),
+    ];
+    for (prefix, bounds) in cases {
+        let counted = db
+            .count_index_prefixed("by_city_age", prefix, bounds.clone())
+            .unwrap();
+        let scanned = db
+            .scan_index_prefixed("by_city_age", prefix, bounds.clone())
+            .unwrap()
+            .len();
+        assert_eq!(counted, scanned, "{prefix:?} {bounds:?}");
+    }
+    assert_eq!(
+        db.count_index_prefixed("by_city_age", &baku, ..).unwrap(),
+        10
+    );
+    assert_eq!(
+        db.count_index_prefixed("by_city_age", &[], ..).unwrap(),
+        30,
+        "the document without an age is not in the index"
+    );
 }

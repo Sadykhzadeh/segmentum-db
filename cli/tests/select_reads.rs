@@ -38,6 +38,24 @@ fn a_damaged_record_beyond_the_fifty_shown_is_not_read() {
     assert!(out.contains("Showing 50 of 60 documents"), "{out}");
     assert!(out.contains("d49") && !out.contains("d50"), "{out}");
     assert!(execute_command(&db, "select *").is_err());
+
+    // Nor does it stop one that only says which fields to show.
+    for (line, footer) in [
+        ("select fields n", "Showing 50 of 60 documents."),
+        (
+            "scan d fields n",
+            "Showing 50 of 60 documents with prefix 'd'.",
+        ),
+        (
+            "scan d5 * limit 9",
+            "Documents: 9 (limit 9 reached; there may be more)",
+        ),
+        ("scan d4 fields n limit 20", "Documents: 10"),
+    ] {
+        let out = execute_command(&db, line).unwrap();
+        assert!(out.contains(footer), "{line}: {out}");
+    }
+    assert!(execute_command(&db, "select * fields n").is_err());
 }
 
 /// `scan` and `count` take a quoted prefix, which keeps a space at its end.

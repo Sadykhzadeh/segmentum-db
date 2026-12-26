@@ -13,14 +13,14 @@ use bson::{Bson, Document, RawDocumentBuf};
 
 use crate::batch::{BatchOp, WriteBatch};
 use crate::error::{DbError, Result};
-use crate::fileio::{At, read_exact_at, write_all_at};
+use crate::fileio::{At, read_exact_at};
 use crate::format::{
     FORMAT_VERSION, FRAME_HEADER_SIZE, FRAME_OVERHEAD, Frame, FrameBuilder, HEADER_SIZE,
-    MIN_FRAME_SIZE, OpKind, check_header, check_put_op, declared_frame_len, encode_header,
-    header_id, is_interrupted_creation, new_database_id, put_op_len,
+    MIN_FRAME_SIZE, OpKind, SIGNATURE, check_header, check_put_op, declared_frame_len,
+    encode_header, header_id, is_interrupted_creation, new_database_id, put_op_len,
 };
 use crate::index::{Index, IndexEntry, document_id};
-use crate::io::{Io, sync_parent_dir};
+use crate::io::Io;
 use crate::secondary::{self, IndexInfo, IndexSpec, Keys, Overlay, Secondary};
 use crate::snapshot::{self, Snapshot, Tail};
 use crate::{MAX_DOCUMENT_SIZE, MAX_ID_LENGTH};
@@ -194,11 +194,17 @@ pub struct Recovery {
     pub sidecar: Option<PathBuf>,
 }
 
+/// The file beside a database file whose name is that of the database file with
+/// `suffix` appended.
+fn side_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut name = db_path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    db_path.with_file_name(name)
+}
+
 /// The sidecar of a database file: its name with `.torn` appended.
 fn sidecar_path(db_path: &Path) -> PathBuf {
-    let mut name = db_path.file_name().unwrap_or_default().to_os_string();
-    name.push(".torn");
-    db_path.with_file_name(name)
+    side_path(db_path, ".torn")
 }
 
 /// True if every byte of `from..to` is zero.
@@ -217,16 +223,23 @@ fn range_is_zero(file: &File, from: u64, to: u64) -> std::io::Result<bool> {
 }
 
 /// Copies `from..to` of `file` to a new file at `target`, replacing an older
-/// one, and makes the copy durable.
-fn save_range(file: &File, from: u64, to: u64, target: &Path) -> std::io::Result<()> {
-    let mut reader = BufReader::with_capacity(SCAN_BUF, At::new(file, from)).take(to - from);
-    let mut out = File::create(target)?;
-    let copied = std::io::copy(&mut reader, &mut out)?;
-    if copied != to - from {
-        return Err(std::io::ErrorKind::UnexpectedEof.into());
+/// one, and makes the copy durable. A copy that cannot be finished is removed.
+fn save_range(io: &Io, file: &File, from: u64, to: u64, target: &Path) -> std::io::Result<()> {
+    let copy = io.create_like(file, target, true)?;
+    let saved = (|| {
+        let mut out = BufWriter::with_capacity(SCAN_BUF, io.writer(&copy));
+        let copied = std::io::copy(&mut At::new(file, from).take(to - from), &mut out)?;
+        out.flush()?;
+        if copied != to - from {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        io.sync_all(&copy)?;
+        io.sync_dir(target)
+    })();
+    if saved.is_err() {
+        let _ = remove_file(target);
     }
-    out.sync_all()?;
-    sync_parent_dir(target)
+    saved
 }
 
 /// Database statistics information.
@@ -257,6 +270,11 @@ pub enum ProblemKind {
     /// A valid frame follows the bad data (or the header is bad): damage to
     /// committed data. `open` refuses such a file.
     Corruption,
+    /// The log verified, but the file of index definitions beside it is damaged,
+    /// or defines an index that cannot be built from the documents (a unique
+    /// one that two of them break). `open` refuses the database for that, and
+    /// opens it without indexes if the file is removed. The offset is 0.
+    IndexDefinitions,
 }
 
 /// The first place where a file stopped verifying.
@@ -380,7 +398,8 @@ impl CommitError {
 /// single-process lock is not on the data file but on a separate lock file
 /// (`lock`): Windows enforces a lock on a file against every other handle,
 /// including those of the same process, and so would forbid the extra
-/// handles.
+/// handles. On Unix, where a lock is only a note to those who ask, `write` holds
+/// one as well (see [`lock_data_file`]).
 ///
 /// The handles belong to one file. Compaction builds a new file with its own
 /// set and swaps it in; a reader that took the old `Arc<Files>` keeps reading
@@ -423,34 +442,143 @@ fn reader_pool_size() -> usize {
 /// The file a symbolic link points to, so that the lock file, the sidecar
 /// files and the file a compaction replaces are those of the real file and not
 /// of the link; any other path, and a link that cannot be resolved, as it is.
+/// A link to a file that does not exist yet is followed too: opening it creates
+/// that file, which another opener can then name directly.
 fn resolve_link(path: &Path) -> PathBuf {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-        }
-        _ => path.to_path_buf(),
+    /// As many links as Linux follows before it gives up on a path.
+    const MAX_LINKS: usize = 40;
+    let is_link = |path: &Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+    };
+    if !is_link(path) {
+        return path.to_path_buf();
     }
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    let mut target = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        let Ok(next) = std::fs::read_link(&target) else {
+            break;
+        };
+        // A relative target counts from the directory of its link.
+        target = target.parent().unwrap_or(Path::new("")).join(next);
+        if !is_link(&target) {
+            return target;
+        }
+    }
+    path.to_path_buf()
 }
 
 /// The lock file of a database file: its name with `.lock` appended.
 fn lock_path(db_path: &Path) -> PathBuf {
-    let mut name = db_path.file_name().unwrap_or_default().to_os_string();
-    name.push(".lock");
-    db_path.with_file_name(name)
+    side_path(db_path, ".lock")
+}
+
+/// Refuses a path that cannot name a database file, before anything is created
+/// for it: opening a directory fails anyway, but on Windows only as "access is
+/// denied", and only after the lock file has been created beside it; and the
+/// lock file of an empty path would be a file called `.lock`.
+fn check_is_file_name(path: &Path, what: &str) -> std::io::Result<()> {
+    if path.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            format!("{what} is a directory"),
+        ));
+    }
+    if path.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{what} has no file name"),
+        ));
+    }
+    Ok(())
+}
+
+/// The database that `path` is a side file of, going by its name (`a.sdb` for
+/// `a.sdb.lock`, `a.sdb.index.tmp` and the other names the library appends to)
+/// and by there being a database file of that name beside it. Whatever is
+/// written there is taken for the side file, or written over by the next one.
+/// Case is ignored, as some file systems do.
+fn side_file_of(path: &Path) -> Option<PathBuf> {
+    let has_extension = |path: &Path, names: &[&str]| {
+        path.extension()
+            .is_some_and(|ext| names.iter().any(|name| ext.eq_ignore_ascii_case(name)))
+    };
+    let mut side = path.to_path_buf();
+    if has_extension(&side, &["tmp"]) {
+        side.set_extension("");
+        if !has_extension(&side, &["index", "secondary"]) {
+            return None;
+        }
+    }
+    const NAMES: [&str; 6] = ["lock", "index", "secondary", "compact", "torn", "partial"];
+    if !has_extension(&side, &NAMES) {
+        return None;
+    }
+    side.set_extension("");
+    let mut signature = [0u8; SIGNATURE.len()];
+    let file = File::open(&side).ok()?;
+    read_exact_at(&file, &mut signature, 0).ok()?;
+    (signature == SIGNATURE).then_some(side)
+}
+
+/// Removes the temporary files of a process that ended while it wrote them, the
+/// largest of which can be as large as the database. The caller holds the
+/// exclusive lock, so nobody is writing them, and has the database open, so
+/// they hold nothing that it does not. One that cannot be removed is in
+/// nobody's way. A file with a lock file of its own is no leftover: somebody
+/// opened a database of that name, or made a backup there.
+fn remove_leftovers(io: &Io, db_path: &Path) {
+    let leftovers = [
+        side_path(db_path, ".compact"),
+        snapshot::temp_path_of(db_path),
+        secondary::temp_path_of(db_path),
+    ];
+    for path in &leftovers {
+        if !path.is_file() || lock_path(path).exists() {
+            continue;
+        }
+        match io.remove(path) {
+            Ok(()) => log::info!("Removed {}, left by a crash.", path.display()),
+            Err(e) => log::warn!("Could not remove {}: {e}", path.display()),
+        }
+    }
+}
+
+/// The error for a path that [`side_file_of`] gives a database for.
+fn side_file_error(path: &Path, owner: &Path) -> DbError {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "{} is the name of a file that the database {} keeps beside it",
+            path.display(),
+            owner.display()
+        ),
+    )
+    .into()
 }
 
 /// Takes the single-process lock: an exclusive lock on `<name>.lock`, which is
 /// created if it does not exist and never deleted (deleting it would race with
-/// another process that has just opened it). The data file itself is not
-/// locked. Fails with `WouldBlock` if the lock is held, in this process or in
-/// another.
+/// another process that has just opened it). Fails with `WouldBlock` if the lock
+/// is held, in this process or in another. The data file has a lock of its own,
+/// see [`lock_data_file`].
+///
+/// Nothing is written to the lock file, so one that may only be read is locked
+/// as well: it may belong to another user who opened the database first.
 fn acquire_lock(db_path: &Path) -> std::io::Result<Arc<File>> {
+    let path = lock_path(db_path);
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(lock_path(db_path))?;
+        .open(&path)
+        .or_else(|e| match e.kind() {
+            std::io::ErrorKind::PermissionDenied => File::open(&path).map_err(|_| e),
+            _ => Err(e),
+        })?;
     lock.try_lock().map_err(|e| match e {
         TryLockError::WouldBlock => std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
@@ -495,11 +623,48 @@ fn acquire_shared_lock(db_path: &Path) -> std::io::Result<Option<Arc<File>>> {
     Ok(Some(Arc::new(lock)))
 }
 
-/// Opens the read handles of the file at `path`.
-fn open_readers(path: &Path) -> std::io::Result<Vec<File>> {
-    (0..reader_pool_size())
+/// Takes a second lock, on the data file itself: shared for a read-only
+/// database, exclusive for a writer. The lock file goes by the name of the
+/// database, so it does not keep out an opener that reaches the same file by
+/// another name, a hard link, or one that made a new lock file because the old
+/// one was deleted; this lock does. It lasts as long as the handle.
+///
+/// Only a lock that is held by somebody else is an error: where the file system
+/// has no locks for this file, the lock file is what there is.
+#[cfg(unix)]
+fn lock_data_file(file: &File, shared: bool) -> std::io::Result<()> {
+    let locked = if shared {
+        file.try_lock_shared()
+    } else {
+        file.try_lock()
+    };
+    match locked {
+        Err(TryLockError::WouldBlock) => Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "database file is already open in another process or handle, by another name",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// A lock on the data file would keep out this process's own read handles.
+#[cfg(not(unix))]
+fn lock_data_file(_file: &File, _shared: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Opens the read handles of the file at `path`, whose other handle, `locked`,
+/// may have the lock of [`lock_data_file`]. On some file systems (an SMB share
+/// mounted by Linux) that lock is not a note but keeps every other handle from
+/// reading; it is given up there, and the lock file is what there is.
+fn open_readers(path: &Path, locked: &File) -> std::io::Result<Vec<File>> {
+    let readers = (0..reader_pool_size())
         .map(|_| OpenOptions::new().read(true).open(path))
-        .collect()
+        .collect::<std::io::Result<Vec<File>>>()?;
+    if cfg!(unix) && read_exact_at(&readers[0], &mut [0], 0).is_err() {
+        locked.unlock()?;
+    }
+    Ok(readers)
 }
 
 /// What only the one writer touches, behind the writer mutex.
@@ -510,6 +675,9 @@ struct Writer {
     /// How far the file has been extended with zeros, at least `end`: see
     /// [`Database::preallocate`].
     allocated: u64,
+    /// The length of the log from which the file is extended again after an
+    /// attempt that failed.
+    extend_from: u64,
 }
 
 /// What readers look at, behind the read-state lock.
@@ -628,7 +796,7 @@ pub struct Database {
     recovery: Option<Recovery>,
     #[cfg(test)]
     pub(crate) hooks: Hooks,
-    /// Every fallible file operation of the write path goes through this.
+    /// Every fallible file operation that changes a file goes through this.
     io: Io,
     /// Why the database stopped accepting writes, once it has. Set at most
     /// once and never cleared: a stopped database is dropped and reopened.
@@ -641,9 +809,16 @@ pub struct Database {
     /// Serialises the writing of snapshots. Taken after the writer mutex when
     /// both are needed, and never while holding the read-state lock.
     checkpoint_lock: Mutex<()>,
-    /// Log growth since the last snapshot that triggers the next one;
-    /// `u64::MAX` for never.
-    checkpoint_every: AtomicU64,
+    /// When a snapshot is written without being asked for.
+    checkpoints: Mutex<Checkpoints>,
+    /// Length of the newest snapshot file, 0 if none is known.
+    snapshot_len: AtomicU64,
+    /// There is a snapshot file that open did not use: see
+    /// [`Database::discard_unused_snapshot`].
+    snapshot_unused: AtomicBool,
+    /// Whether a failure to remove that snapshot has been logged, so that a
+    /// commit that keeps retrying it says so once and not on every write.
+    snapshot_unused_warned: AtomicBool,
     /// One automatic snapshot at a time.
     checkpoint_running: AtomicBool,
     /// Length of the log when the last automatic snapshot failed (0 if none
@@ -715,8 +890,31 @@ impl Default for CompactionPolicy {
     }
 }
 
+/// When automatic snapshots are written: see
+/// [`Options::checkpoint_every_bytes`].
+#[derive(Debug, Clone, Copy)]
+enum Checkpoints {
+    Never,
+    /// Once the log has grown by this many bytes since the last one.
+    Every(u64),
+    /// Once it has grown by [`DEFAULT_CHECKPOINT_EVERY_BYTES`] and by as many
+    /// bytes as the last one has. Without the second condition a database of
+    /// many keys would write far more bytes in snapshots, each of which holds
+    /// every key, than in commits; with it, about two for each byte of log at
+    /// the worst, and replaying the log that no snapshot covers takes about as
+    /// long as loading one.
+    BySize,
+}
+
+impl Checkpoints {
+    fn from_bytes(bytes: Option<u64>) -> Self {
+        bytes.map_or(Checkpoints::Never, Checkpoints::Every)
+    }
+}
+
 /// How much the log has to have grown since the last snapshot before an
-/// automatic one is written, unless [`Options::checkpoint_every_bytes`] says
+/// automatic one is written, unless the last one is larger than this, which
+/// then is how much, or [`Options::checkpoint_every_bytes`] says
 /// otherwise. Chosen from measurement: replaying log costs about 9 ms per MB
 /// (1.1 s for 129 MB of random-looking keys) and writing a snapshot of a
 /// million keys costs 134 ms, so at 16 MiB of growth the replay a crash or a
@@ -757,7 +955,7 @@ fn preallocation_step(end: u64) -> u64 {
 #[non_exhaustive]
 pub struct Options {
     full_walk: bool,
-    checkpoint_every: Option<u64>,
+    checkpoints: Checkpoints,
     auto_compaction: Option<CompactionPolicy>,
     read_only: bool,
 }
@@ -766,7 +964,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             full_walk: false,
-            checkpoint_every: Some(DEFAULT_CHECKPOINT_EVERY_BYTES),
+            checkpoints: Checkpoints::BySize,
             auto_compaction: Some(CompactionPolicy::default()),
             read_only: false,
         }
@@ -775,7 +973,8 @@ impl Default for Options {
 
 impl Options {
     /// The default options: use a matching snapshot, write one after every
-    /// [`DEFAULT_CHECKPOINT_EVERY_BYTES`] of log, and compact automatically
+    /// [`DEFAULT_CHECKPOINT_EVERY_BYTES`] of log (more for an index whose
+    /// snapshot is larger than that), and compact automatically
     /// by the default [`CompactionPolicy`].
     pub fn new() -> Self {
         Self::default()
@@ -795,12 +994,15 @@ impl Options {
     /// bytes since the last one; `None` turns that off (snapshots are then
     /// written only by [`Database::checkpoint`], [`Database::close`], dropping
     /// the database and compaction). The default is
-    /// [`DEFAULT_CHECKPOINT_EVERY_BYTES`]. When an automatic snapshot fails
+    /// [`DEFAULT_CHECKPOINT_EVERY_BYTES`] or the size of the last snapshot,
+    /// whichever is more, so that a database of many keys does not write
+    /// more in snapshots than in commits; a number given here is taken as it
+    /// is. When an automatic snapshot fails
     /// (it is logged at `warn`), the next is tried once the log has grown by
     /// this much again, not after every commit.
     #[must_use = "the options are returned, not changed in place"]
     pub fn checkpoint_every_bytes(mut self, bytes: Option<u64>) -> Self {
-        self.checkpoint_every = bytes;
+        self.checkpoints = Checkpoints::from_bytes(bytes);
         self
     }
 
@@ -991,7 +1193,8 @@ impl Database {
     /// is loaded from it and only the frames after it are read. In every other
     /// case the snapshot is ignored without a word and the whole log is
     /// walked: a stale, torn, foreign or damaged snapshot can cost time and
-    /// never changes what the database returns. [`Database::open_report`] says
+    /// never changes what the database returns. It is removed by the first
+    /// commit. [`Database::open_report`] says
     /// which way the index was built and why a snapshot was not used.
     ///
     /// What this changes about integrity: the part of the log a snapshot
@@ -1005,7 +1208,10 @@ impl Database {
     /// - [`DbError::Io`] with [`ErrorKind::WouldBlock`](std::io::ErrorKind::WouldBlock)
     ///   if the database is already open, in this process or another, and
     ///   with [`ErrorKind::IsADirectory`](std::io::ErrorKind::IsADirectory) if
-    ///   `path` is a directory (nothing is created then); other
+    ///   `path` is a directory, and with
+    ///   [`ErrorKind::InvalidInput`](std::io::ErrorKind::InvalidInput) for a new
+    ///   database whose name is that of a file another one keeps beside it,
+    ///   `shop.sdb.lock` say (nothing is created in either case); other
     ///   [`DbError::Io`] errors if the file or its lock file cannot be created,
     ///   opened or read.
     /// - [`DbError::NotADatabase`] for a file that is not a Segmentum database,
@@ -1017,20 +1223,23 @@ impl Database {
     ///   [`Database::verify_file`] reports it in full. A torn tail is not an
     ///   error: it is cut off and kept, see [`Database::recovery`].
     pub fn open_with<P: AsRef<Path>>(path: P, options: Options) -> Result<Self> {
-        let path = resolve_link(path.as_ref());
+        Self::open_through(Io::default(), path.as_ref(), options)
+    }
+
+    fn open_through(io: Io, path: &Path, options: Options) -> Result<Self> {
+        let path = resolve_link(path);
         // A relative path is kept as an absolute one, so that a later change of
         // the working directory does not move the files written after open.
         let path = std::path::absolute(&path).unwrap_or(path);
-        // Opening a directory fails anyway, but on Windows only as "access is
-        // denied", and only after the lock file has been created beside it.
-        if path.is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::IsADirectory,
-                "the database path is a directory",
-            )
-            .into());
-        }
+        check_is_file_name(&path, "the database path")?;
         let read_only = options.read_only;
+        // The lock file of a database is empty, and would become a database.
+        if !read_only
+            && std::fs::metadata(&path).map_or(true, |meta| meta.len() == 0)
+            && let Some(owner) = side_file_of(&path)
+        {
+            return Err(side_file_error(&path, &owner));
+        }
         let lock = if read_only {
             // Before the lock file, which is created if it is missing.
             std::fs::metadata(&path)?;
@@ -1043,13 +1252,16 @@ impl Database {
         let write = if read_only {
             OpenOptions::new().read(true).open(&path)?
         } else {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&path)?
+            io.open(
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false),
+                &path,
+            )?
         };
+        lock_data_file(&write, read_only)?;
 
         let Recovered {
             index,
@@ -1058,9 +1270,10 @@ impl Database {
             tail,
             recovery,
             report,
-        } = recover(&write, &path, &options)?;
+            snapshot_len,
+        } = recover(&io, &write, &path, &options)?;
         let files = Arc::new(Files {
-            readers: open_readers(&path)?,
+            readers: open_readers(&path, &write)?,
             write,
             id,
             _lock: lock,
@@ -1069,22 +1282,17 @@ impl Database {
         let mut report = report;
         let defs = secondary::load_definitions(&path)?;
         if !defs.is_empty() {
-            let built = secondary::build(&defs, by_offset(&state)).map_err(|e| match e {
-                DbError::UniqueViolation { index, id } => DbError::InvalidIndex {
-                    name: index,
-                    reason: format!(
-                        "the documents break it (document '{id}' is one of two with the same value); \
-                         delete {} to open the database without indexes",
-                        secondary::path_of(&path).display()
-                    ),
-                },
-                other => other,
-            })?;
+            let built = build_indexes(&path, &defs, &state)?;
             report.indexes_built = built.len();
             for (name, index) in built {
                 state.secondary.insert(name, index);
             }
         }
+        if !read_only {
+            remove_leftovers(&io, &path);
+        }
+        let snapshot_unused =
+            report.snapshot_offset.is_none() && snapshot::path_of(&path).is_file();
         // The growth rule of automatic compaction counts from what a
         // compaction would leave of the file as it is now: a file opened full
         // of dead bytes can still be compacted at once, but one opened right
@@ -1099,17 +1307,21 @@ impl Database {
                 files: Arc::clone(&files),
                 end: len,
                 allocated: len,
+                extend_from: 0,
             }),
             state: RwLock::new(state),
             recovery,
             #[cfg(test)]
             hooks: Hooks::default(),
-            io: Io::default(),
+            io,
             stopped: OnceLock::new(),
             snapshot_covered: AtomicU64::new(report.snapshot_offset.unwrap_or(0)),
             open_report: report,
             checkpoint_lock: Mutex::new(()),
-            checkpoint_every: AtomicU64::new(options.checkpoint_every.unwrap_or(u64::MAX)),
+            checkpoints: Mutex::new(options.checkpoints),
+            snapshot_len: AtomicU64::new(snapshot_len),
+            snapshot_unused: AtomicBool::new(snapshot_unused),
+            snapshot_unused_warned: AtomicBool::new(false),
             checkpoint_running: AtomicBool::new(false),
             checkpoint_failed_len: AtomicU64::new(0),
             closed: AtomicBool::new(false),
@@ -1131,8 +1343,10 @@ impl Database {
     /// automatically; `None` turns that off. Takes effect for the commits that
     /// finish after it.
     pub fn set_checkpoint_every_bytes(&self, bytes: Option<u64>) {
-        self.checkpoint_every
-            .store(bytes.unwrap_or(u64::MAX), Ordering::Relaxed);
+        *self
+            .checkpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Checkpoints::from_bytes(bytes);
     }
 
     /// Writes a snapshot of the index (`<file name>.index`) so that the next
@@ -1154,10 +1368,10 @@ impl Database {
     ///
     /// The file is replaced atomically: a crash or an error at any point
     /// leaves the previous snapshot or none, never a partial one that would
-    /// pass validation (a stray `.index.tmp` may remain, and is overwritten by
-    /// the next call). Errors are I/O errors and do not affect the database,
-    /// except that a failed fsync of the log stops it like any other (see
-    /// [`Database::stopped`]).
+    /// pass validation (after a crash a stray `.index.tmp` may remain, and is
+    /// removed when the database is next opened for writing). Errors are I/O
+    /// errors and do not affect the database, except that a failed fsync of the
+    /// log stops it like any other (see [`Database::stopped`]).
     ///
     /// ```
     /// use bson::doc;
@@ -1233,21 +1447,11 @@ impl Database {
         }
         // A snapshot must never describe log that is not on the disk: after a
         // crash it would then cover frames that are gone.
-        if let Err(e) = self.io.sync_data(&files.write) {
-            self.stop(format!("fsync failed: {e}"));
-            return Err(e.into());
-        }
-        let target = snapshot::path_of(&self.path);
-        let temp = snapshot::temp_path_of(&self.path);
-        let file = self.io.open(
-            OpenOptions::new().create(true).write(true).truncate(true),
-            &temp,
-        )?;
-        self.io.write_snapshot(&file, &bytes)?;
-        self.io.sync_all(&file)?;
-        drop(file);
-        self.io.rename(&temp, &target)?;
-        self.io.sync_dir(&target)?;
+        self.sync_log(&files)?;
+        self.save_snapshot(&files, &bytes)?;
+        self.snapshot_len
+            .store(bytes.len() as u64, Ordering::Relaxed);
+        self.snapshot_unused.store(false, Ordering::Relaxed);
         // Unless a compaction has replaced the file meanwhile: `covered` is then
         // a length in the old file, and the compaction has set the mark for
         // the new one. Checked and stored under the read lock, which the
@@ -1258,6 +1462,27 @@ impl Database {
             self.snapshot_covered.store(covered, Ordering::Relaxed);
         }
         drop(state);
+        Ok(())
+    }
+
+    /// Replaces the snapshot file. One that cannot be written (a full disk, say)
+    /// does not stay behind as a temporary file: it is as large as the index,
+    /// and commits need the space.
+    fn save_snapshot(&self, files: &Files, bytes: &[u8]) -> Result<()> {
+        let target = snapshot::path_of(&self.path);
+        let temp = snapshot::temp_path_of(&self.path);
+        let written = (|| {
+            let file = self.io.create_like(&files.write, &temp, true)?;
+            self.io.write_snapshot(&file, bytes)?;
+            self.io.sync_all(&file)?;
+            drop(file);
+            self.io.rename(&temp, &target)
+        })();
+        if let Err(e) = written {
+            let _ = remove_file(&temp);
+            return Err(e.into());
+        }
+        self.io.sync_dir(&target)?;
         Ok(())
     }
 
@@ -1315,10 +1540,17 @@ impl Database {
 
     /// Writes a snapshot if the log has grown enough since the last one.
     fn maybe_checkpoint(&self) {
-        let every = self.checkpoint_every.load(Ordering::Relaxed);
-        if every == u64::MAX {
-            return;
-        }
+        let checkpoints = *self
+            .checkpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let every = match checkpoints {
+            Checkpoints::Never => return,
+            Checkpoints::Every(bytes) => bytes,
+            Checkpoints::BySize => {
+                DEFAULT_CHECKPOINT_EVERY_BYTES.max(self.snapshot_len.load(Ordering::Relaxed))
+            }
+        };
         let len = self.read_state().len;
         if len.saturating_sub(self.snapshot_covered.load(Ordering::Relaxed)) < every
             || len.saturating_sub(self.checkpoint_failed_len.load(Ordering::Relaxed)) < every
@@ -1389,7 +1621,10 @@ impl Database {
     /// the old one. Only the index is copied under the shared lock readers
     /// use, as for [`Database::checkpoint`], to write the copy's index snapshot.
     /// A database that has stopped accepting writes (see
-    /// [`Database::stopped`]) can still be backed up.
+    /// [`Database::stopped`]) can still be backed up. On Unix the copy and its
+    /// side files have the permissions of the database file, except that their
+    /// owner can always write them, and that a group which is not the group of
+    /// the database file gets no more than everybody has.
     ///
     /// The side files are taken care of: the copy gets its own index snapshot,
     /// `<dest>.index`, which describes the copy exactly, so that opening it
@@ -1410,7 +1645,12 @@ impl Database {
     /// # Errors
     ///
     /// [`DbError::Io`]: with [`ErrorKind::WouldBlock`](std::io::ErrorKind::WouldBlock)
-    /// as above, or for any failure to write, sync or rename the copy or its
+    /// as above, with [`ErrorKind::IsADirectory`](std::io::ErrorKind::IsADirectory)
+    /// if `dest` is a directory, with [`ErrorKind::InvalidInput`](std::io::ErrorKind::InvalidInput)
+    /// if `dest` is the name of a file that a database keeps beside it (the
+    /// `shop.sdb.lock` or `shop.sdb.secondary` of a `shop.sdb` that is there)
+    /// or this database has the name of one that the copy would have beside it,
+    /// or for any failure to write, sync or rename the copy or its
     /// snapshot. The database itself is never affected by a failed backup.
     ///
     /// ```
@@ -1435,6 +1675,30 @@ impl Database {
     /// ```
     pub fn backup<P: AsRef<Path>>(&self, dest: P) -> Result<u64> {
         let dest = &resolve_link(dest.as_ref());
+        check_is_file_name(dest, "the backup destination")?;
+        // Replacing the lock file of an open database would let a second writer
+        // in, and replacing its index definitions would lose them.
+        if let Some(owner) = side_file_of(dest) {
+            return Err(side_file_error(dest, &owner));
+        }
+        // The other way round: this database is where one of the copy's own
+        // files would be written.
+        let partial = side_path(dest, ".partial");
+        let written = [
+            lock_path(dest),
+            partial.clone(),
+            snapshot::path_of(dest),
+            snapshot::temp_path_of(dest),
+            secondary::path_of(dest),
+            secondary::temp_path_of(dest),
+        ];
+        if let Ok(own) = std::fs::canonicalize(&self.path)
+            && written
+                .iter()
+                .any(|path| std::fs::canonicalize(path).is_ok_and(|path| path == own))
+        {
+            return Err(side_file_error(&self.path, dest));
+        }
         let _lock = acquire_lock(dest).map_err(|e| {
             if e.kind() == std::io::ErrorKind::WouldBlock {
                 std::io::Error::new(
@@ -1454,15 +1718,9 @@ impl Database {
                 state.secondary.specs(),
             )
         };
-        let mut partial_name = dest.file_name().unwrap_or_default().to_os_string();
-        partial_name.push(".partial");
-        let partial = dest.with_file_name(partial_name);
         let snapshot_temp = snapshot::temp_path_of(dest);
         let result = (|| -> Result<u64> {
-            let file = self.io.open(
-                OpenOptions::new().create(true).write(true).truncate(true),
-                &partial,
-            )?;
+            let file = self.io.create_like(&files.write, &partial, false)?;
             let mut out = BufWriter::with_capacity(COMPACT_BUF, self.io.writer(&file));
             let copied = std::io::copy(&mut At::new(files.reader(), 0).take(len), &mut out)?;
             out.flush()?;
@@ -1475,13 +1733,13 @@ impl Database {
             // The definitions are written before anything of the old copy is
             // replaced, so that a write that fails leaves it as it was.
             if !definitions.is_empty() {
-                write_definitions_temp(&self.io, dest, &definitions)?;
+                write_definitions_temp(&self.io, &files.write, dest, &definitions, false)?;
             }
             // The copy keeps the secondary indexes of the original, and only
             // theirs: the definitions of an older backup go first, so that no
             // point leaves the new data beside them (a copy without indexes
             // opens; one with definitions its documents break does not).
-            match remove_file(secondary::path_of(dest)) {
+            match self.io.remove(&secondary::path_of(dest)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
             }
@@ -1491,10 +1749,7 @@ impl Database {
                 self.io.rename(&secondary::temp_path_of(dest), &target)?;
             }
 
-            let file = self.io.open(
-                OpenOptions::new().create(true).write(true).truncate(true),
-                &snapshot_temp,
-            )?;
+            let file = self.io.create_like(&files.write, &snapshot_temp, false)?;
             self.io.write_snapshot(&file, &snapshot)?;
             self.io.sync_all(&file)?;
             drop(file);
@@ -1517,11 +1772,11 @@ impl Database {
     /// could not be cut off again, a failed fsync (after which the operating
     /// system may have dropped the data it could not write, so neither the
     /// frame nor any later fsync can be trusted), or a failed directory sync
-    /// after compaction. From then on every write, [`Database::sync`] and
-    /// [`Database::compact`] return
+    /// after compaction or after the index definitions were saved. From then on
+    /// every write, [`Database::sync`] and [`Database::compact`] return
     /// [`DbError::WriteStopped`], while reads keep working on what was
-    /// committed. Reopen the database to continue: recovery checks the file
-    /// and cuts off whatever does not verify.
+    /// committed. Reopen the database to continue: recovery checks the file and
+    /// cuts off whatever does not verify.
     pub fn stopped(&self) -> Option<&str> {
         self.stopped.get().map(String::as_str)
     }
@@ -1577,8 +1832,8 @@ impl Database {
     /// during a write leaves, which a flipped bit in the last frame cannot be
     /// told from). The removed bytes are first written to `<file name>.torn`
     /// next to the database, replacing an older one, unless they are all zero;
-    /// if that fails, `open` fails and the file is not touched. `None` for a
-    /// file that needed no cut.
+    /// if that fails, `open` fails, the file is not touched and no part of a copy
+    /// is left. `None` for a file that needed no cut.
     pub fn recovery(&self) -> Option<&Recovery> {
         self.recovery.as_ref()
     }
@@ -1596,8 +1851,14 @@ impl Database {
     pub fn sync(&self) -> Result<()> {
         self.check_writable()?;
         let files = Arc::clone(&self.read_state().files);
+        self.sync_log(&files)
+    }
+
+    /// Flushes the log, which matters with [`Database::set_sync_on_write`] off,
+    /// and stops the database if that fails: which of the earlier commits
+    /// reached the disk is unknown then.
+    fn sync_log(&self, files: &Files) -> Result<()> {
         if let Err(e) = self.io.sync_data(&files.write) {
-            // Which of the earlier commits reached the disk is unknown now.
             self.stop(format!("fsync failed: {e}"));
             return Err(e.into());
         }
@@ -1631,12 +1892,15 @@ impl Database {
     /// at its last good end and the next commit can try again (a full disk,
     /// say, may have been cleared).
     fn append(&self, writer: &mut Writer, frame: &[u8]) -> Result<u64> {
+        if self.snapshot_unused.load(Ordering::Relaxed) {
+            self.discard_unused_snapshot();
+        }
         let start = writer.end;
         let sync = self.sync_on_write.load(Ordering::Relaxed);
         // A frame as large as a step is bound by its bytes, not by the
         // metadata of its fsync, and is written as it is.
         if sync && (frame.len() as u64) < preallocation_step(start) {
-            Self::preallocate(writer, start + frame.len() as u64);
+            self.preallocate(writer, start + frame.len() as u64);
         }
         // A failed frame is cut back to `start`, zeros and all: until the frame
         // is durable, nothing past `start` counts as written.
@@ -1661,6 +1925,45 @@ impl Database {
         Ok(start)
     }
 
+    /// Removes a snapshot that open did not use, before the log grows. A log
+    /// that was put back to an earlier state (the file restored from a copy,
+    /// its `.index` left where it was) carries the same id as the snapshot of
+    /// the later state, and once it has grown to the length that one covers,
+    /// only the last frame tells the two histories apart. Where that is the
+    /// same in both, open would take the index of the other history. A
+    /// snapshot written since open has replaced that file, and stays.
+    ///
+    /// A removal that fails leaves the mark set, so that the next commit tries
+    /// again: until the file is gone, an open after the log has grown back to
+    /// the length it covers can still take its index. The warning is logged
+    /// once, not on every commit that retries.
+    fn discard_unused_snapshot(&self) {
+        let _guard = self
+            .checkpoint_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !self.snapshot_unused.load(Ordering::Relaxed) {
+            return;
+        }
+        let path = snapshot::path_of(&self.path);
+        let gone = self
+            .io
+            .remove(&path)
+            .or_else(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err(e),
+            })
+            .and_then(|()| self.io.sync_dir(&path));
+        match gone {
+            Ok(()) => self.snapshot_unused.store(false, Ordering::Relaxed),
+            Err(e) => {
+                if !self.snapshot_unused_warned.swap(true, Ordering::Relaxed) {
+                    log::warn!("Could not remove the outdated {}: {e}", path.display());
+                }
+            }
+        }
+    }
+
     /// Makes sure the file is written, with zeros, up to at least `need`, a
     /// step ahead of it. A frame then overwrites bytes that already exist, and
     /// its fsync has the data to flush and not also the file's new size and
@@ -1669,20 +1972,30 @@ impl Database {
     /// `fallocate`, which leave blocks the first real write must still
     /// convert) and is synced with the frame that needed it.
     ///
-    /// It is best effort: if it fails (a full disk, say), the frame is
-    /// written as it would have been without it. Zeros past the end of the
+    /// It is best effort: if it fails (a full disk, say), the zeros that did
+    /// fit are given back, since the frame may need the space they took, and
+    /// the frame is written as it would have been without them. The next
+    /// attempt comes once the log has grown by a step, not with every commit
+    /// on a disk that stays full. Zeros past the end of the
     /// log are what a torn tail of zeros is: open cuts them off, and
     /// [`Database::close`] and dropping the database cut them first. A failed
     /// frame is cut back with the zeros after it.
-    fn preallocate(writer: &mut Writer, need: u64) {
-        if need <= writer.allocated {
+    fn preallocate(&self, writer: &mut Writer, need: u64) {
+        if need <= writer.allocated || writer.end < writer.extend_from {
             return;
         }
         // Zeros only past the frame, which writes its own bytes.
         let from = writer.allocated.max(need);
         let to = need + preallocation_step(writer.end);
         let zeros = vec![0u8; (to - from) as usize];
-        if write_all_at(&writer.files.write, &zeros, from).is_ok() {
+        let file = &writer.files.write;
+        if self.io.preallocate(file, &zeros, from).is_ok() {
+            writer.allocated = to;
+            return;
+        }
+        writer.extend_from = to;
+        if self.io.set_len(file, writer.allocated).is_err() {
+            // They are still there, for a later trim to cut.
             writer.allocated = to;
         }
     }
@@ -1693,7 +2006,7 @@ impl Database {
         let mut writer = self.lock_writer();
         if writer.allocated > writer.end
             && self.stopped.get().is_none()
-            && writer.files.write.set_len(writer.end).is_ok()
+            && self.io.set_len(&writer.files.write, writer.end).is_ok()
         {
             writer.allocated = writer.end;
         }
@@ -2538,25 +2851,39 @@ impl Database {
     /// corruption of committed data. Checking stops at the first problem. It
     /// does not block readers or writers: commits that finish while it runs
     /// are not part of what it checks.
+    ///
+    /// If the log verifies, the file of index definitions is read too, since a
+    /// damaged one keeps the database from being opened again
+    /// ([`ProblemKind::IndexDefinitions`]).
     pub fn verify(&self) -> Result<VerifyReport> {
         let (files, len) = {
             let state = self.read_state();
             (Arc::clone(&state.files), state.len)
         };
-        verify_handle(files.reader(), len, &snapshot::path_of(&self.path))
+        let path = snapshot::path_of(&self.path);
+        let mut report = verify_handle(files.reader(), len, &path, None)?;
+        if report.problem.is_none()
+            && let Err(e) = secondary::load_definitions(&self.path)
+        {
+            report.problem = Some(definitions_problem(e)?);
+        }
+        Ok(report)
     }
 
     /// Verifies the database file at `path` the way [`Database::verify`]
     /// does, without opening it as a database: nothing is repaired or cut
     /// off, so a file that `open` refuses can still be inspected. The file is
     /// locked for reading, so this fails if another handle has it open for
-    /// writing.
+    /// writing. If there are index definitions, the indexes are built as `open`
+    /// builds them, to see that the documents allow them, and dropped again.
     pub fn verify_file<P: AsRef<Path>>(path: P) -> Result<VerifyReport> {
         let path = &resolve_link(path.as_ref());
-        let file = OpenOptions::new().read(true).open(path)?;
         // A shared lock on the lock file keeps a writer from opening the file
-        // while it is read. A database that was never opened has no lock file,
-        // and then there is nothing to wait for.
+        // while it is read. It comes first: a compaction puts another file in
+        // the place of one that was opened before it, and the snapshot and the
+        // index definitions beside it are then those of the new one. A database
+        // that was never opened has no lock file, and then there is nothing to
+        // wait for.
         let _guard = match OpenOptions::new().read(true).open(lock_path(path)) {
             Ok(lock) => {
                 lock.try_lock_shared().map_err(|e| match e {
@@ -2571,8 +2898,36 @@ impl Database {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
+        let file = OpenOptions::new().read(true).open(path)?;
+        lock_data_file(&file, true)?;
         let len = file.metadata()?.len();
-        verify_handle(&file, len, &snapshot::path_of(path))
+        let snapshot_path = snapshot::path_of(path);
+        let defs = match secondary::load_definitions(path) {
+            Ok(defs) if defs.is_empty() => {
+                return verify_handle(&file, len, &snapshot_path, None);
+            }
+            defs => defs,
+        };
+        let mut index = Index::new();
+        let mut report = verify_handle(&file, len, &snapshot_path, Some(&mut index))?;
+        if let (None, Some(id)) = (&report.problem, report.database_id) {
+            let files = Arc::new(Files {
+                readers: open_readers(path, &file)?,
+                write: file,
+                id,
+                _lock: None,
+            });
+            let tail = Tail {
+                frame_start: 0,
+                anchor: 0,
+            };
+            let state = State::new(index, files, len, tail);
+            let built = defs.and_then(|defs| build_indexes(path, &defs, &state));
+            if let Err(e) = built {
+                report.problem = Some(definitions_problem(e)?);
+            }
+        }
+        Ok(report)
     }
 
     /// Runs compaction: copies only live records into a new file and atomically replaces the old one.
@@ -2580,27 +2935,26 @@ impl Database {
     /// Takes the writer mutex, so writes wait for it, but readers do not: the
     /// new file is built while they read the old one, and they only wait for
     /// the pointer swap at the end. Readers that already hold a snapshot (a
-    /// scan, say) keep reading the old file through their own handle.
+    /// scan, say) keep reading the old file through their own handle. On Unix
+    /// the new file has the permissions of the old one, and its owner and group
+    /// where the process may set them.
     ///
     /// # Errors
     ///
     /// [`DbError::WriteStopped`] if the database's writes are stopped, and
     /// [`DbError::Io`] if the new file cannot be written, synced or renamed
     /// over the old one; then the temporary `.compact` file is removed and the
-    /// database is unchanged. If the rename succeeded but the directory
-    /// cannot be synced, the compacted file is already in use and the error is
-    /// returned with the database's writes stopped, as a crash could still
-    /// bring the old file back. A snapshot that cannot be written afterwards
-    /// is only logged.
+    /// database is unchanged. (One that a crash leaves is removed when the
+    /// database is next opened for writing.) If the rename succeeded but the
+    /// directory cannot be synced, the compacted file is already in use and the
+    /// error is returned with the database's writes stopped, as a crash could
+    /// still bring the old file back. A snapshot that cannot be written
+    /// afterwards is only logged.
     pub fn compact(&self) -> Result<()> {
         log::info!("Starting compaction...");
         let mut writer = self.lock_writer();
         self.check_writable()?;
-        // Create temp file path next to the database file
-        let mut compact_path = self.path.clone();
-        let mut compact_name = self.path.file_name().unwrap_or_default().to_os_string();
-        compact_name.push(".compact");
-        compact_path.set_file_name(compact_name);
+        let compact_path = side_path(&self.path, ".compact");
 
         let built = {
             // The writer mutex keeps the index from changing, so a shared
@@ -2636,6 +2990,7 @@ impl Database {
         writer.files = new_files;
         writer.end = new_len;
         writer.allocated = new_len;
+        writer.extend_from = 0;
         // A snapshot of the old file describes offsets that no longer exist.
         self.snapshot_covered.store(0, Ordering::Relaxed);
         // The rename has to survive a crash too. If this fails the swap has
@@ -2868,7 +3223,10 @@ impl Database {
     ///   have the same value; no index is created.
     /// - [`DbError::WriteStopped`] on a database that stopped writing, and
     ///   [`DbError::Io`] or [`DbError::CorruptedData`] if a document cannot be
-    ///   read.
+    ///   read. For a unique index the log is synced first, and a failure of
+    ///   that fsync stops the database's writes, as after a failed commit; so
+    ///   does a failure to sync the directory once the definition is saved, and
+    ///   the index may or may not be there when the database is opened again.
     pub fn create_index(&self, name: &str, spec: IndexSpec) -> Result<()> {
         let invalid = |reason: String| DbError::InvalidIndex {
             name: name.to_string(),
@@ -2889,12 +3247,21 @@ impl Database {
             built.pop().map(|(_, index)| index)
         };
         if let Some(index) = built {
+            let unique = spec.is_unique();
             let mut defs = self.read_state().secondary.specs();
             defs.push((name.to_string(), spec));
             if !secondary::definitions_fit(&defs) {
                 return Err(invalid(
                     "the definitions of the indexes would be too large for open to read".into(),
                 ));
+            }
+            // That no two documents share a value is true of the log as it is
+            // now, and may not be of a log that a power failure cuts short of
+            // commits that were not synced: they go first, or the definition
+            // that survives them would keep the database from being opened.
+            if unique {
+                let files = Arc::clone(&self.read_state().files);
+                self.sync_log(&files)?;
             }
             self.save_definitions(&defs)?;
             self.write_state().secondary.insert(name.to_string(), index);
@@ -2903,7 +3270,9 @@ impl Database {
     }
 
     /// Drops the secondary index `name`; false if there is none. The documents
-    /// are not touched.
+    /// are not touched. An error leaves the index as it was, and like
+    /// [`Database::create_index`] stops the database's writes if it is unknown
+    /// what is on disk.
     pub fn drop_index(&self, name: &str) -> Result<bool> {
         let _writer = self.lock_writer();
         self.check_writable()?;
@@ -2919,8 +3288,28 @@ impl Database {
 
     /// Replaces the file of index definitions with `defs`, so that a crash
     /// leaves the old file or the new one. The caller holds the writer mutex.
+    ///
+    /// Once the new file has its name, only a failed sync of the directory can
+    /// go wrong, and which of the two files a reopen finds is unknown then. The
+    /// indexes in memory stay as they were, so a write could break a unique
+    /// index that is defined on disk, after which the database would not open:
+    /// it stops writing instead, as after a compaction.
     fn save_definitions(&self, defs: &[(String, IndexSpec)]) -> Result<()> {
-        write_definitions(&self.io, &self.path, defs)
+        let files = Arc::clone(&self.read_state().files);
+        write_definitions_temp(&self.io, &files.write, &self.path, defs, true)?;
+        let temp = secondary::temp_path_of(&self.path);
+        let target = secondary::path_of(&self.path);
+        if let Err(e) = self.io.rename(&temp, &target) {
+            let _ = remove_file(&temp);
+            return Err(e.into());
+        }
+        if let Err(e) = self.io.sync_dir(&target) {
+            self.stop(format!(
+                "the directory could not be synced after the index definitions were saved: {e}"
+            ));
+            return Err(e.into());
+        }
+        Ok(())
     }
 
     /// The secondary indexes, by name.
@@ -3092,6 +3481,19 @@ impl Database {
         self.read_state().secondary.count(name, &[], &bounds)
     }
 
+    /// How many entries [`Database::scan_index_prefixed`] would return for
+    /// `prefix` and `bounds`, without reading any document or copying the
+    /// range: a walk over the index, as [`Database::count_index`] is for an
+    /// index of one field.
+    pub fn count_index_prefixed<R: RangeBounds<Bson>>(
+        &self,
+        name: &str,
+        prefix: &[Bson],
+        bounds: R,
+    ) -> Result<usize> {
+        self.read_state().secondary.count(name, prefix, &bounds)
+    }
+
     /// The ids [`Database::find_by`] would return, without reading any
     /// document.
     pub fn ids_by(&self, name: &str, value: &Bson) -> Result<Vec<String>> {
@@ -3211,34 +3613,21 @@ fn dead_bytes(state: &State) -> u64 {
 }
 
 /// Writes the definitions of the secondary indexes of the database at
-/// `db_path` to a temporary file, flushed.
-fn write_definitions_temp(io: &Io, db_path: &Path, defs: &[(String, IndexSpec)]) -> Result<()> {
+/// `db_path` to a temporary file, flushed. `log` and `same_owner` say who may
+/// read it, see [`Io::create_like`].
+fn write_definitions_temp(
+    io: &Io,
+    log: &File,
+    db_path: &Path,
+    defs: &[(String, IndexSpec)],
+    same_owner: bool,
+) -> Result<()> {
     let bytes = secondary::encode_definitions(defs);
     let temp = secondary::temp_path_of(db_path);
     let result = (|| -> Result<()> {
-        let file = io.open(
-            OpenOptions::new().create(true).write(true).truncate(true),
-            &temp,
-        )?;
+        let file = io.create_like(log, &temp, same_owner)?;
         io.write_definitions(&file, &bytes)?;
         io.sync_all(&file)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = remove_file(&temp);
-    }
-    result
-}
-
-/// Replaces the file of definitions of the database at `db_path`: written to a
-/// temporary file, flushed, then renamed over the old file.
-fn write_definitions(io: &Io, db_path: &Path, defs: &[(String, IndexSpec)]) -> Result<()> {
-    let temp = secondary::temp_path_of(db_path);
-    let target = secondary::path_of(db_path);
-    write_definitions_temp(io, db_path, defs)?;
-    let result = (|| -> Result<()> {
-        io.rename(&temp, &target)?;
-        io.sync_dir(&target)?;
         Ok(())
     })();
     if result.is_err() {
@@ -3836,6 +4225,8 @@ struct Recovered {
     tail: Tail,
     recovery: Option<Recovery>,
     report: OpenReport,
+    /// Length of the snapshot file that was used, 0 if none was.
+    snapshot_len: u64,
 }
 
 /// The tail of a log that has a header and no frame.
@@ -3919,7 +4310,7 @@ fn check_snapshot_against_log(
 /// write a crash cut short, and the file is truncated to the last good
 /// frame so new frames never land behind garbage, after the bytes have been
 /// saved to the sidecar.
-fn recover(file: &File, path: &Path, options: &Options) -> Result<Recovered> {
+fn recover(io: &Io, file: &File, path: &Path, options: &Options) -> Result<Recovered> {
     let fresh = |header: [u8; HEADER_SIZE]| Recovered {
         index: Index::new(),
         len: HEADER_SIZE as u64,
@@ -3927,6 +4318,7 @@ fn recover(file: &File, path: &Path, options: &Options) -> Result<Recovered> {
         tail: header_tail(&header),
         recovery: None,
         report: OpenReport::default(),
+        snapshot_len: 0,
     };
     let file_len = file.metadata()?.len();
     if options.read_only && file_len < HEADER_SIZE as u64 {
@@ -3934,7 +4326,7 @@ fn recover(file: &File, path: &Path, options: &Options) -> Result<Recovered> {
         return Err(DbError::NotADatabase);
     }
     if file_len == 0 {
-        return Ok(fresh(write_header(file, path)?));
+        return Ok(fresh(write_header(io, file, path)?));
     }
 
     let mut header = [0u8; HEADER_SIZE];
@@ -3949,8 +4341,11 @@ fn recover(file: &File, path: &Path, options: &Options) -> Result<Recovered> {
             if options.read_only {
                 return Err(DbError::NotADatabase);
             }
-            log::warn!("Rewriting an incomplete header ({file_len} bytes).");
-            return Ok(fresh(write_header(file, path)?));
+            log::warn!(
+                "{}: rewriting an incomplete header ({file_len} bytes).",
+                path.display()
+            );
+            return Ok(fresh(write_header(io, file, path)?));
         }
         if file_len < HEADER_SIZE as u64 {
             return Err(DbError::NotADatabase);
@@ -3963,12 +4358,14 @@ fn recover(file: &File, path: &Path, options: &Options) -> Result<Recovered> {
     let mut index = Index::new();
     let mut start = HEADER_SIZE as u64;
     let mut tail = header_tail(&header);
+    let mut snapshot_len = 0;
     if !options.full_walk {
         match load_snapshot(file, path, &header, id, file_len) {
             Ok(Some(snap)) => {
                 report.snapshot_offset = Some(snap.covered);
                 report.snapshot_entries = snap.index.len();
                 start = snap.covered;
+                snapshot_len = snap.file_len;
                 tail = snap.tail;
                 index = snap.index;
             }
@@ -3986,22 +4383,7 @@ fn recover(file: &File, path: &Path, options: &Options) -> Result<Recovered> {
             frame_start: pos,
             anchor: frame.crc(),
         };
-        for op in frame.ops() {
-            match op.kind {
-                OpKind::Put => {
-                    index.insert(
-                        op.key.to_string(),
-                        IndexEntry {
-                            offset: pos + op.offset as u64,
-                            size: op.value.len() as u32,
-                        },
-                    );
-                }
-                OpKind::Delete => {
-                    index.remove(op.key);
-                }
-            }
-        }
+        apply_frame(&mut index, pos, frame);
     })?;
     report.bytes_replayed = walk.valid_end - start;
 
@@ -4025,22 +4407,24 @@ fn recover(file: &File, path: &Path, options: &Options) -> Result<Recovered> {
             }
             Search::NotFound => {}
         }
-        log::warn!(
-            "{} {} bytes that do not verify at the end of the log (offset {}): {}.",
-            if options.read_only {
-                "Ignoring"
-            } else {
-                "Cutting"
-            },
-            file_len - walk.valid_end,
-            walk.valid_end,
-            reason
-        );
-        recovery = Some(if options.read_only {
+        let found = if options.read_only {
             ignored_tail(file, walk.valid_end, file_len)?
         } else {
-            cut_tail(file, path, walk.valid_end, file_len)?
-        });
+            cut_tail(io, file, path, walk.valid_end, file_len)?
+        };
+        log::warn!(
+            "{}: {} {} bytes that do not verify at the end of the log (offset {}): {reason}.{}",
+            path.display(),
+            if options.read_only { "ignored" } else { "cut" },
+            found.bytes_cut,
+            found.offset,
+            match &found.sidecar {
+                Some(sidecar) => format!(" They are saved in {}.", sidecar.display()),
+                None if found.all_zero => " They were all zero.".to_string(),
+                None => String::new(),
+            }
+        );
+        recovery = Some(found);
         len = walk.valid_end;
     }
     log::info!("Index rebuild finished. {} entries loaded.", index.len());
@@ -4051,7 +4435,28 @@ fn recover(file: &File, path: &Path, options: &Options) -> Result<Recovered> {
         tail,
         recovery,
         report,
+        snapshot_len,
     })
+}
+
+/// Applies the operations of the frame at `pos` to the index.
+fn apply_frame(index: &mut Index, pos: u64, frame: &Frame) {
+    for op in frame.ops() {
+        match op.kind {
+            OpKind::Put => {
+                index.insert(
+                    op.key.to_string(),
+                    IndexEntry {
+                        offset: pos + op.offset as u64,
+                        size: op.value.len() as u32,
+                    },
+                );
+            }
+            OpKind::Delete => {
+                index.remove(op.key);
+            }
+        }
+    }
 }
 
 /// What a read-only open reports for a tail that does not verify: nothing is
@@ -4068,17 +4473,17 @@ fn ignored_tail(file: &File, offset: u64, file_len: u64) -> Result<Recovery> {
 /// Removes the bytes from `offset` to the end of the file. They are saved to
 /// the sidecar file first, unless they are all zero, and nothing is cut if
 /// saving fails.
-fn cut_tail(file: &File, path: &Path, offset: u64, file_len: u64) -> Result<Recovery> {
+fn cut_tail(io: &Io, file: &File, path: &Path, offset: u64, file_len: u64) -> Result<Recovery> {
     let all_zero = range_is_zero(file, offset, file_len)?;
     let sidecar = if all_zero {
         None
     } else {
         let target = sidecar_path(path);
-        save_range(file, offset, file_len, &target)?;
+        save_range(io, file, offset, file_len, &target)?;
         Some(target)
     };
-    file.set_len(offset)?;
-    file.sync_all()?;
+    io.set_len(file, offset)?;
+    io.sync_all(file)?;
     Ok(Recovery {
         offset,
         bytes_cut: file_len - offset,
@@ -4089,12 +4494,12 @@ fn cut_tail(file: &File, path: &Path, offset: u64, file_len: u64) -> Result<Reco
 
 /// Writes the header of a new database, with a new id, into an empty (or
 /// header-less) file and returns it.
-fn write_header(file: &File, path: &Path) -> Result<[u8; HEADER_SIZE]> {
+fn write_header(io: &Io, file: &File, path: &Path) -> Result<[u8; HEADER_SIZE]> {
     let header = encode_header(new_database_id());
-    file.set_len(0)?;
-    write_all_at(file, &header, 0)?;
-    file.sync_all()?;
-    sync_parent_dir(path)?;
+    io.set_len(file, 0)?;
+    io.write_header(file, &header)?;
+    io.sync_all(file)?;
+    io.sync_dir(path)?;
     Ok(header)
 }
 
@@ -4107,14 +4512,8 @@ fn write_compacted(
     compact_path: &Path,
     io: &Io,
 ) -> Result<(Arc<Files>, Index, u64, Tail)> {
-    let new_file = io.open(
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .read(true)
-            .truncate(true),
-        compact_path,
-    )?;
+    let new_file = io.create_like(&state.files.write, compact_path, true)?;
+    lock_data_file(&new_file, false)?;
 
     // Copy live records in key order, so that in the new file the documents
     // of a prefix or a range lie next to each other and a scan reads them
@@ -4217,7 +4616,7 @@ fn write_compacted(
     // the database.
     io.sync_all(&new_file)?;
     io.check("open readers")?;
-    let readers = open_readers(compact_path)?;
+    let readers = open_readers(compact_path, &new_file)?;
     Ok((
         Arc::new(Files {
             write: new_file,
@@ -4256,11 +4655,52 @@ fn snapshot_candidate(path: &Path, id: u64) -> std::result::Result<Snapshot, Sna
     Ok(snap)
 }
 
+/// Builds the indexes that `defs`, the definitions beside the database at
+/// `path`, define over the documents of `state`.
+fn build_indexes(
+    path: &Path,
+    defs: &[(String, IndexSpec)],
+    state: &State,
+) -> Result<Vec<(String, secondary::Built)>> {
+    secondary::build(defs, by_offset(state)).map_err(|e| match e {
+        DbError::UniqueViolation { index, id } => DbError::InvalidIndex {
+            name: index,
+            reason: format!(
+                "the documents break it (document '{id}' is one of two with the same value); \
+                 delete {} to open the database without indexes",
+                secondary::path_of(path).display()
+            ),
+        },
+        other => other,
+    })
+}
+
+/// What a report says of index definitions with which `open` fails with
+/// `error`; that they could not be read is an error of the check.
+fn definitions_problem(error: DbError) -> Result<VerifyProblem> {
+    let reason = match error {
+        DbError::Io(e) => return Err(e.into()),
+        DbError::CorruptedData { reason, .. } => reason,
+        other => other.to_string(),
+    };
+    Ok(VerifyProblem {
+        offset: 0,
+        kind: ProblemKind::IndexDefinitions,
+        reason,
+    })
+}
+
 /// Walks the file behind `file`, up to `file_len`, and builds a
 /// [`VerifyReport`]. `snapshot_path` is where the snapshot of this file would
 /// be; if it holds one that open would use, the index the walk builds is
-/// compared with it at the offset it covers.
-fn verify_handle(file: &File, file_len: u64, snapshot_path: &Path) -> Result<VerifyReport> {
+/// compared with it at the offset it covers. The index of the whole log goes
+/// into `whole` if there is one.
+fn verify_handle(
+    file: &File,
+    file_len: u64,
+    snapshot_path: &Path,
+    mut whole: Option<&mut Index>,
+) -> Result<VerifyReport> {
     let mut report = VerifyReport {
         format_version: 0,
         database_id: None,
@@ -4336,6 +4776,9 @@ fn verify_handle(file: &File, file_len: u64, snapshot_path: &Path) -> Result<Ver
                 OpKind::Delete => report.deletes += 1,
             }
         }
+        if let Some(whole) = &mut whole {
+            apply_frame(whole, pos, frame);
+        }
         let Some(snap) = candidate.as_ref().filter(|_| decided.is_none()) else {
             return;
         };
@@ -4343,22 +4786,7 @@ fn verify_handle(file: &File, file_len: u64, snapshot_path: &Path) -> Result<Ver
         if pos >= snap.covered {
             return;
         }
-        for op in frame.ops() {
-            match op.kind {
-                OpKind::Put => {
-                    index.insert(
-                        op.key.to_string(),
-                        IndexEntry {
-                            offset: pos + op.offset as u64,
-                            size: op.value.len() as u32,
-                        },
-                    );
-                }
-                OpKind::Delete => {
-                    index.remove(op.key);
-                }
-            }
-        }
+        apply_frame(&mut index, pos, frame);
         last = Tail {
             frame_start: pos,
             anchor: frame.crc(),
@@ -4477,6 +4905,9 @@ mod concurrency_tests;
 
 #[cfg(test)]
 mod fault_tests;
+
+#[cfg(all(test, unix))]
+mod power_loss_tests;
 
 #[cfg(test)]
 mod tests {

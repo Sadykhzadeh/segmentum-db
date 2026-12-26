@@ -5,3 +5,4 @@ pub mod commands;
 pub mod filter;
 pub mod repl;
 pub mod text;
+mod transfer;

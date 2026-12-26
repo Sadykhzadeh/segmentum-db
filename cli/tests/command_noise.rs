@@ -100,3 +100,74 @@ fn generated_lines_never_panic() {
     // The noise wrote real documents; the file is still sound.
     assert!(db.verify().unwrap().is_clean());
 }
+
+/// Lines that are right, for the noise to break.
+const LINES: &[&str] = &[
+    "select * where a = 1 and ( b.c exists or not k prefix \"x\" ) order by a desc fields a , b.c limit 3",
+    "scan \"x\" * where tags contains 1 and _id >= \"a\" order by k limit 2",
+    "count x where items any ( k = 1 and a any ( b != null ) ) limit 4",
+    "csv select where _id prefix \"x\" fields \"a.b\" . c , tags.0",
+    "csv scan x where a < 1.5",
+    "group by a.b where a > {\"$oid\":\"507f1f77bcf86cd799439011\"} limit 3",
+    "distinct by \"a b\" where a <= true",
+    "csv distinct by a",
+    "explain select where a >= -1 and a < 7 order by a limit 5",
+    "explain delete where a = 1 and k exists",
+    "delete where a = 9 and k = \"é\" limit 1",
+    "update merge {\"k\":{\"b\":[1]}} where a = 3 or not a exists limit 2",
+    "index create by_a on a",
+    "index create \"by k\" on \"k\" unique",
+    "index drop by_a",
+    "indexes",
+    "help where",
+    "put {\"a\":3,\"k\":\"x\",\"tags\":[1,\"é\"],\"items\":[{\"k\":1}]}",
+];
+
+/// The clauses, `any`, quoted names and values: each line is one of `LINES`
+/// with a few of its words dropped, doubled, moved, replaced by a word of
+/// another line or cut in the middle.
+#[test]
+fn broken_clauses_never_panic() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("clauses.sdb")).unwrap();
+    db.set_sync_on_write(false);
+    let words = |line: &str| -> Vec<String> { line.split(' ').map(str::to_string).collect() };
+    let vocabulary: Vec<String> = LINES.iter().flat_map(|line| words(line)).collect();
+    let mut rng = Rng(0x5EED_CAFE_F00D_0002);
+    let (mut accepted, mut refused) = (0, 0);
+    for _ in 0..20_000 {
+        let mut line = words(LINES[rng.below(LINES.len())]);
+        for _ in 0..rng.below(4) {
+            // The first word stays, so that the line reaches its command.
+            if line.len() < 2 {
+                break;
+            }
+            let at = 1 + rng.below(line.len() - 1);
+            match rng.below(5) {
+                0 => {
+                    line.remove(at);
+                }
+                1 => line.insert(at, line[at].clone()),
+                2 => {
+                    let word = line.remove(at);
+                    line.insert(1 + rng.below(line.len()), word);
+                }
+                3 => line[at] = vocabulary[rng.below(vocabulary.len())].clone(),
+                _ => {
+                    let keep = rng.below(line[at].chars().count() + 1);
+                    line[at] = line[at].chars().take(keep).collect();
+                }
+            }
+        }
+        let line = line.join([" ", " ", "  ", "\t"][rng.below(4)]);
+        let outcome = std::panic::catch_unwind(|| execute_command(&db, &line).is_ok());
+        match outcome.unwrap_or_else(|_| panic!("panicked on {line:?}")) {
+            true => accepted += 1,
+            false => refused += 1,
+        }
+    }
+    // Both sides of the parsers were reached.
+    assert!(accepted > 5_000, "{accepted} lines accepted");
+    assert!(refused > 2_000, "{refused} lines refused");
+    assert!(db.verify().unwrap().is_clean());
+}

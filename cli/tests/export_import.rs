@@ -144,6 +144,37 @@ fn import_replaces_by_id_and_skips_blank_lines() {
     assert_eq!(db.find("b").unwrap().unwrap().get_i64("n").unwrap(), 3);
 }
 
+/// The number is of the documents that are there afterwards, not of the lines.
+#[test]
+fn import_says_when_a_line_replaces_another() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
+    db.insert(doc! { "_id": "b", "n": 0 }).unwrap();
+    let file = dir.path().join("in.jsonl");
+    let import = |text: &str| {
+        std::fs::write(&file, text).unwrap();
+        let out = execute_command(&db, &format!("import {}", file.display())).unwrap();
+        out.replace(&file.display().to_string(), "FILE")
+    };
+    assert_eq!(
+        import("{\"_id\": \"a\", \"n\": 1}\n{\"_id\": \"a\", \"n\": 2}\n"),
+        "Imported 1 document from FILE; 1 line was replaced by a later one with the same _id"
+    );
+    assert_eq!(db.count(), 2);
+    assert_eq!(db.find("a").unwrap().unwrap().get_i32("n").unwrap(), 2);
+    // An ObjectId is stored under its digits, so it is the same as a string of
+    // them. One that is replaced twice, a new id for each line without one,
+    // and a document that was in the database before.
+    let oid = "507f1f77bcf86cd799439011";
+    assert_eq!(
+        import(&format!(
+            "{{\"_id\": \"{oid}\"}}\n{{\"_id\": {{\"$oid\": \"{oid}\"}}}}\n{{\"_id\": \"{oid}\"}}\n{{}}\n{{}}\n{{\"_id\": \"b\"}}\n"
+        )),
+        "Imported 4 documents from FILE; 2 lines were replaced by a later one with the same _id"
+    );
+    assert_eq!(db.count(), 5);
+}
+
 #[test]
 fn export_never_overwrites_a_file() {
     let dir = tempdir().unwrap();
@@ -163,6 +194,77 @@ fn export_never_overwrites_a_file() {
     let err = execute_command(&db, &format!("export {}", other.display())).unwrap_err();
     assert!(matches!(err, CommandError::Exists(_)), "{err}");
     assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep me");
+}
+
+/// An export under the name of a side file would be read as that file, or
+/// written over: `.secondary` made every later open fail.
+#[test]
+fn export_refuses_the_names_of_the_files_beside_a_database() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let other = dir.path().join("other.sdb");
+    drop(Database::open(&other).unwrap());
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a" }).unwrap();
+    for name in [
+        "db.sdb.secondary",
+        "db.sdb.SECONDARY",
+        "db.sdb.secondary.tmp",
+        "db.sdb.index",
+        "db.sdb.index.tmp",
+        "db.sdb.torn",
+        "db.sdb.compact",
+        "db.sdb.partial",
+        "other.sdb.secondary",
+    ] {
+        let file = dir.path().join(name);
+        let _ = std::fs::remove_file(&file);
+        let err = execute_command(&db, &format!("export {}", file.display())).unwrap_err();
+        assert!(
+            matches!(err, CommandError::File { .. }) && err.to_string().contains("keeps beside"),
+            "{name}: {err}"
+        );
+        assert!(!file.exists(), "{name}");
+    }
+    // The same ending without a database it could belong to is only a name.
+    let file = dir.path().join("notes.index");
+    execute_command(&db, &format!("export {}", file.display())).unwrap();
+    assert!(file.exists());
+    drop(db);
+    Database::open(&path).unwrap();
+    Database::open(&other).unwrap();
+}
+
+/// A closed database whose lock file has been tidied away is still a database,
+/// and an export must not be written under the name of a side file it does not
+/// have yet: the library reads `<database>.secondary` as its index definitions,
+/// and anything else there stops every later open.
+#[test]
+fn export_refuses_the_side_files_of_a_database_whose_lock_file_was_deleted() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let other = dir.path().join("other.sdb");
+    let closed = Database::open(&other).unwrap();
+    closed.insert(doc! { "_id": "kept", "n": 1 }).unwrap();
+    closed.close().unwrap();
+    // What a user who tidies away what looks like a leftover is left with.
+    std::fs::remove_file(other.with_extension("sdb.lock")).unwrap();
+    assert!(other.with_extension("sdb.index").is_file());
+
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a" }).unwrap();
+    let definitions = dir.path().join("other.sdb.secondary");
+    let err = execute_command(&db, &format!("export {}", definitions.display())).unwrap_err();
+    assert!(err.to_string().contains("keeps beside"), "{err}");
+    assert!(!definitions.exists());
+    drop(db);
+
+    let reopened = Database::open(&other).unwrap();
+    let kept = reopened
+        .find("kept")
+        .unwrap()
+        .expect("the document is still there");
+    assert_eq!(kept.get_i32("n").unwrap(), 1);
 }
 
 #[test]
@@ -185,6 +287,37 @@ fn both_need_a_path() {
         err.to_string().starts_with("/no/such/dir/out.jsonl: "),
         "{err}"
     );
+}
+
+/// Other tools write one array of documents (`mongoexport --jsonArray`), or a
+/// document over several lines. The parser's words alone do not say that it is
+/// the layout of the file that is not taken.
+#[test]
+fn an_array_and_a_document_over_several_lines_are_explained() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("db.sdb")).unwrap();
+    let file = dir.path().join("in.jsonl");
+    let import = |text: &str| {
+        std::fs::write(&file, text).unwrap();
+        let e = execute_command(&db, &format!("import {}", file.display())).unwrap_err();
+        assert!(matches!(e, CommandError::Import { line: 1, .. }), "{e}");
+        e.to_string()
+    };
+    for array in [
+        "[{\"_id\": \"a\"}, {\"_id\": \"b\"}]\n",
+        "[{\"_id\": {\"$oid\": \"507f1f77bcf86cd799439011\"}}]\n",
+        "[\n  {\"_id\": \"a\"},\n  {\"_id\": \"b\"}\n]\n",
+        "[{\"_id\": \"a\"},\n{\"_id\": \"b\"}]\n",
+        "  [\n",
+    ] {
+        let e = import(array);
+        assert!(e.contains("one document on each line, not an array"), "{e}");
+    }
+    let e = import("{\n  \"_id\": \"a\"\n}\n");
+    assert!(e.ends_with("a document has to be on one line"), "{e}");
+    let e = import("{\"_id\": a}\n");
+    assert!(e.ends_with("at line 1 column 9"), "{e}");
+    assert_eq!(db.count(), 0);
 }
 
 /// A file saved on Windows with a byte order mark and CRLF line ends imports

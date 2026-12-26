@@ -75,7 +75,9 @@ fn a_second_open_is_refused_with_the_same_error_as_before() {
 fn the_data_file_itself_is_not_locked() {
     let _serial = serial();
     // This is what lets every reader have a handle of its own. It also means
-    // that the lock protects only against programs that take it.
+    // that the lock protects only against programs that take it. (On Unix there
+    // is a lock on it for other openers of this library, which stops nobody
+    // else.)
     let dir = tempdir().unwrap();
     let path = dir.path().join("db.sdb");
     let db = Database::open(&path).unwrap();
@@ -266,4 +268,173 @@ fn a_symbolic_link_to_a_database_is_the_same_database() {
     );
     let db = Database::open(&real).unwrap();
     assert_eq!(db.find("k").unwrap().unwrap().get_i32("n").unwrap(), 19);
+}
+
+/// A link whose target does not exist yet is the database it will create: the
+/// lock is the target's from the start, through a chain of links as well.
+#[cfg(unix)]
+#[test]
+fn a_symbolic_link_to_a_database_that_does_not_exist_yet_is_the_same_database() {
+    use std::os::unix::fs::symlink;
+
+    let _serial = serial();
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("data")).unwrap();
+    let real = dir.path().join("data").join("real.sdb");
+    let link = dir.path().join("link.sdb");
+    let chain = dir.path().join("chain.sdb");
+    symlink("data/real.sdb", &link).unwrap();
+    symlink("link.sdb", &chain).unwrap();
+
+    let db = Database::open(&chain).unwrap();
+    for name in [&real, &link, &chain] {
+        assert_would_block(Database::open(name));
+    }
+    assert!(lock_of(&real).exists());
+    assert!(!lock_of(&link).exists() && !lock_of(&chain).exists());
+    db.put(doc! { "_id": "k", "n": 1 }).unwrap();
+    db.compact().unwrap();
+    drop(db);
+
+    for name in [&link, &chain] {
+        let kind = fs::symlink_metadata(name).unwrap().file_type();
+        assert!(
+            kind.is_symlink(),
+            "compaction replaced {name:?} with a file"
+        );
+    }
+    assert_eq!(Database::open(&real).unwrap().count(), 1);
+}
+
+/// Links that lead in a circle are an error, not a hang.
+#[cfg(unix)]
+#[test]
+fn a_circle_of_symbolic_links_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let _serial = serial();
+    let dir = tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.sdb"), dir.path().join("b.sdb"));
+    symlink(&b, &a).unwrap();
+    symlink(&a, &b).unwrap();
+    assert!(matches!(Database::open(&a), Err(DbError::Io(_))));
+}
+
+/// A lock file is empty, as a new database is: opened as one, it was written
+/// to, and its first compaction replaced it, which let a second writer in.
+#[test]
+fn a_side_file_of_a_database_is_not_made_a_database() {
+    let _serial = serial();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("shop.sdb");
+    let db = Database::open(&path).unwrap();
+    for name in ["lock", "index", "compact", "torn", "secondary.tmp"] {
+        let side = dir.path().join(format!("shop.sdb.{name}"));
+        match Database::open(&side) {
+            Err(DbError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput),
+            other => panic!("{name}: {:?}", other.map(drop)),
+        }
+        assert!(!lock_of(&side).exists(), "{name}: a lock file was made");
+    }
+    assert_eq!(fs::metadata(lock_of(&path)).unwrap().len(), 0);
+    assert_would_block(Database::open(&path));
+    drop(db);
+
+    // A name like that is as good as any where there is no such database, and
+    // a database that has one already goes on opening.
+    let odd = dir.path().join("odd.lock");
+    drop(Database::open(&odd).unwrap());
+    fs::copy(&path, dir.path().join("odd")).unwrap();
+    drop(Database::open(&odd).unwrap());
+}
+
+/// A hard link is another name for the same file, with a lock file of its own.
+/// The lock on the data file itself keeps the two names apart.
+#[cfg(unix)]
+#[test]
+fn a_database_open_by_one_hard_link_cannot_be_opened_by_another() {
+    let _serial = serial();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let other = dir.path().join("other.sdb");
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a" }).unwrap();
+    fs::hard_link(&path, &other).unwrap();
+    assert_would_block(Database::open(&other));
+    assert_would_block(Database::open_read_only(&other));
+    match Database::verify_file(&other) {
+        Err(DbError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock),
+        other => panic!("verify_file ran beside a writer: {other:?}"),
+    }
+
+    // A compaction moves the database to a new file, whose lock comes with it,
+    // and the other name keeps the old one.
+    db.compact().unwrap();
+    db.insert(doc! { "_id": "b" }).unwrap();
+    assert_eq!(Database::open(&other).unwrap().count(), 1);
+    let third = dir.path().join("third.sdb");
+    fs::hard_link(&path, &third).unwrap();
+    assert_would_block(Database::open(&third));
+    drop(db);
+
+    // Readers share the file by both names, and keep a writer out.
+    let first = Database::open_read_only(&path).unwrap();
+    let second = Database::open_read_only(&third).unwrap();
+    assert_eq!(first.count(), second.count());
+    drop(first);
+    assert_would_block(Database::open(&path));
+    drop(second);
+    assert_eq!(Database::open(&path).unwrap().count(), 2);
+}
+
+/// Deleting the lock file of an open database does not let a second one in.
+#[cfg(unix)]
+#[test]
+fn a_new_lock_file_does_not_let_a_second_writer_in() {
+    let _serial = serial();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let db = Database::open(&path).unwrap();
+    fs::remove_file(lock_of(&path)).unwrap();
+    assert_would_block(Database::open(&path));
+    db.compact().unwrap();
+    fs::remove_file(lock_of(&path)).unwrap();
+    assert_would_block(Database::open(&path));
+    drop(db);
+    drop(Database::open(&path).unwrap());
+}
+
+#[test]
+fn an_empty_path_is_refused_and_no_lock_file_is_left() {
+    match Database::open("") {
+        Err(DbError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput),
+        other => panic!("expected InvalidInput, got {:?}", other.map(drop)),
+    }
+    assert!(!Path::new(".lock").exists());
+}
+
+/// The lock file belongs to whoever opened the database first. Another user who
+/// may write the database may often only read that file, and that is enough.
+#[test]
+fn a_lock_file_that_can_only_be_read_is_locked() {
+    let _serial = serial();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    drop(Database::open(&path).unwrap());
+    let set_read_only = |read_only: bool| {
+        let mut permissions = fs::metadata(lock_of(&path)).unwrap().permissions();
+        permissions.set_readonly(read_only);
+        fs::set_permissions(lock_of(&path), permissions).unwrap();
+    };
+    set_read_only(true);
+
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a" }).unwrap();
+    assert_would_block(Database::open(&path));
+    assert_would_block(Database::open_read_only(&path));
+    drop(db);
+    assert_eq!(Database::open_read_only(&path).unwrap().count(), 1);
+
+    // Windows does not delete a read-only file with its directory.
+    set_read_only(false);
 }

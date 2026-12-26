@@ -19,7 +19,11 @@ data. `.secondary` (the definitions of the secondary indexes, specified in "The
 index definitions file") and `.secondary.tmp` (the definitions being written)
 are different: the definitions exist nowhere else, so deleting `.secondary`
 loses the list of indexes (never a document), and the database then opens
-without indexes.
+without indexes. On Unix every one of these files but the empty `.lock` is
+created with the permissions of the database file, except that its owner may
+always read and write it. Opening a database for writing removes a `.compact`,
+`.index.tmp` or `.secondary.tmp` that a crash left, unless it has a `.lock` of
+its own, which means somebody has opened a database of that name.
 
 A reader of the documents needs only this file, and may ignore all of the
 others.
@@ -212,8 +216,12 @@ checksum) or 7 bytes and the key for a delete.
   its directory.
 - The writer holds an exclusive lock on a lock file next to the database,
   named after it with `.lock` appended (`shop.sdb` gives `shop.sdb.lock`), while
-  the database is open. The lock file is empty and not part of the format; the
-  data file itself is not locked, so a reader can have several handles to it.
+  the database is open. The lock file is empty and not part of the format. On
+  Unix this implementation also holds an advisory lock on the data file, which
+  keeps out an opener that reaches the file under another name or after the
+  lock file was deleted; it uses `flock`, which belongs to the open file and
+  not to the process, so one reader may still have several handles to the file.
+  A reader of the format may ignore both locks.
 - One document can be read back without the rest of the file: the index
   records where the operation starts, and the reader verifies that
   operation's own CRC (and kind, key and lengths) before it decodes the BSON.
@@ -370,8 +378,8 @@ verified as it is copied; if one fails, compaction stops and the database file
 is untouched. The new file carries a new database id, different from the old
 one. It is synced, renamed over the old one, and
 the directory is synced where the platform supports it. A crash at any point
-leaves either the old file complete (with a stray `.compact` file that the next
-compaction overwrites) or the new file complete.
+leaves either the old file complete (with a stray `.compact` file, which the
+next open for writing removes) or the new file complete.
 
 # The index snapshot file
 

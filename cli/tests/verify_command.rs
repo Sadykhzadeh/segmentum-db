@@ -199,3 +199,56 @@ fn an_unfinished_header_is_not_said_to_be_refused() {
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 }
+
+/// A snapshot that `open` takes for that of this log and that holds other
+/// documents: the one of a copy of the database that went another way and
+/// then committed the same bytes at the same place.
+#[test]
+fn a_snapshot_that_disagrees_with_the_log_is_a_problem() {
+    let _serial = serial();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let copy = dir.path().join("copy.sdb");
+    database(&path);
+    fs::copy(&path, &copy).unwrap();
+    for (path, id) in [(&path, "here"), (&copy, "away")] {
+        let db = Database::open(path).unwrap();
+        db.insert(doc! { "_id": id, "v": 1 }).unwrap();
+        db.insert(doc! { "_id": "last", "v": 1 }).unwrap();
+        db.close().unwrap();
+    }
+    let out = verify(&path);
+    assert!(
+        stdout(&out).contains("Index snapshot: agrees with the log (5 ids)"),
+        "{}",
+        stdout(&out)
+    );
+    let index = dir.path().join("db.sdb.index");
+    fs::copy(dir.path().join("copy.sdb.index"), &index).unwrap();
+
+    // The snapshot is used, and a document that is in the log is not found.
+    let db = Database::open(&path).unwrap();
+    assert!(!db.contains("here"));
+    let in_session = segmentum_cli::commands::execute_command(&db, "verify");
+    drop(db);
+    let out = verify(&path);
+    assert!(!out.status.success(), "{}", stdout(&out));
+    for err in [stderr(&out), in_session.unwrap_err().to_string()] {
+        assert!(err.contains("does not agree with the log"), "{err}");
+        // The first difference in the order of the ids.
+        assert!(err.contains("'away'"), "{err}");
+        assert!(err.contains("delete the .index file"), "{err}");
+    }
+
+    // What the message says to do gives the documents of the log.
+    fs::remove_file(&index).unwrap();
+    let out = verify(&path);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Index snapshot: none"),
+        "{}",
+        stdout(&out)
+    );
+    let db = Database::open(&path).unwrap();
+    assert!(db.contains("here") && !db.contains("away"));
+}

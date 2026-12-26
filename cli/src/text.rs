@@ -12,8 +12,16 @@ pub fn decode(bytes: Vec<u8>) -> io::Result<String> {
         if !odd.is_empty() {
             return Err(invalid("UTF-16 text with an odd number of bytes"));
         }
-        String::from_utf16(&units.iter().map(|u| unit(*u)).collect::<Vec<_>>())
-            .map_err(|_| invalid("stream did not contain valid UTF-16"))
+        let mut text = String::with_capacity(units.len());
+        for c in char::decode_utf16(units.iter().map(|u| unit(*u))) {
+            text.push(c.map_err(|_| {
+                let line = 1 + text.matches('\n').count();
+                invalid(&format!(
+                    "stream did not contain valid UTF-16 at line {line}"
+                ))
+            })?);
+        }
+        Ok(text)
     };
     // The line of the first byte that is not UTF-8.
     let utf8 = |bytes: &[u8], e: std::str::Utf8Error| {
@@ -68,10 +76,15 @@ mod tests {
     fn bad_text_is_an_error() {
         assert!(decode(vec![0xC3]).is_err());
         assert!(decode(vec![0xFF, 0xFE, 0x41]).is_err());
-        assert!(
-            decode(vec![0xFF, 0xFE, 0x00, 0xD8]).is_err(),
-            "a lone surrogate"
-        );
+        // A lone surrogate on the third line, in both byte orders.
+        let le = [0xFF, 0xFE, b'a', 0, b'\n', 0, b'\n', 0, 0x00, 0xD8];
+        let be = [0xFE, 0xFF, 0, b'a', 0, b'\n', 0, b'\n', 0xD8, 0x00];
+        for bytes in [le, be] {
+            assert_eq!(
+                decode(bytes.to_vec()).unwrap_err().to_string(),
+                "stream did not contain valid UTF-16 at line 3"
+            );
+        }
         assert_eq!(decode(Vec::new()).unwrap(), "");
     }
 }
