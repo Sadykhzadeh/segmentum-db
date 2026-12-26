@@ -2,6 +2,7 @@ mod commands;
 mod filter;
 mod repl;
 mod text;
+mod transfer;
 
 use commands::{CommandError, verify_path};
 use segmentum::Database;
