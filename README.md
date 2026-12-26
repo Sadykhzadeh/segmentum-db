@@ -140,7 +140,7 @@ The commands:
 - `csv select [*] [clauses]`, `csv scan <prefix> [*] [clauses]`, `csv group by <field> ...` and `csv distinct by <field> ...` print what the command lists as CSV with a header line, all of it where the table stops at 50 (`limit` still applies). A listing has the columns `_id` and then the fields in the order they are first seen, or the `fields` clause; a string is written as it is, null and a missing field as nothing, a number or a boolean as in JSON (`1e300`, and `30.0` for a double; `Infinity`, `-Infinity` and `NaN` by name), an ObjectId as hex and anything else as relaxed JSON, and a cell with a comma, a quote or a line break is quoted as RFC 4180 says. `group` gives `value,documents`, `distinct` gives `value`, a missing field as an empty value (written `""` when it is alone on its line, since many readers skip a blank one). They work under `--read-only`. A script echoes each command line before its output, so to keep CSV in a file take the lines that follow the echo.
 - `index create <name> on <field> [unique]` keeps the documents ordered by a field (a dotted path such as `address.city`; a document without the field is not in it) so that the library's `find_by` and `scan_index` and the conditions below can use it; `unique` refuses two documents with the same value, and a unique index that cannot be created names two documents that clash. `index drop <name>` removes it and changes no document, a name or a field with a space in it is written in quotes (`index create by_city on "home city"`), and `indexes` lists them with their field, whether they are unique and how many documents each holds (one made with the library shows all the fields of a compound index, and `(each element)` for a multikey one, which has an entry for each distinct element of an array). They are refused under `--read-only`, as every command that writes is.
 - `info` shows the format version, the number of documents, the file size, the fragmentation and how the database was opened (from the index snapshot or by reading the log, and what was cut off the end of the file, with the `.torn` file it was saved to); `compact` reclaims the dead space; `checkpoint` writes the index snapshot now; `backup <path>` writes a consistent copy, replacing a file at `<path>` unless that is an open database (see [Online backup](#online-backup))
-- `export <path>` writes every document to a new file (it never replaces one, and the file is `<path>.partial` until it is whole and on the disk; `export`, `import` and `backup` take a path in quotes, `export "C:\my dir\dump.jsonl"`, with no escapes between the quotes unless there is a quote inside the path, which makes it a JSON string, as for an id), one per line as canonical extended JSON (an Int64 stays an Int64, a date a date) (`export <path> where <conditions> [limit N]` writes only the documents that match, with the conditions of `select`, and reads them through an index as `select` does, unless that range is of more than 64 MiB; `order by` and `fields` are not for it), and `import <path>` stores the documents of such a file (a regular file, not a pipe: it is read twice), or of any file of one JSON document per line: an `_id` replaces the document stored under it, a document without one gets a new ObjectId, and every document is checked (its `_id`, its size, the [unique indexes](#secondary-indexes)) before anything is written, so a bad line imports nothing, naming its line (a file changed meanwhile is reported with how many documents were stored)
+- `export <path>` writes every document to a new file (it never replaces one, and the file is `<path>.partial` until it is whole and on the disk; `export`, `import` and `backup` take a path in quotes, `export "C:\my dir\dump.jsonl"`, with no escapes between the quotes unless there is a quote inside the path, which makes it a JSON string, as for an id), one per line as canonical extended JSON (an Int64 stays an Int64, a date a date) (`export <path> where <conditions> [limit N]` writes only the documents that match, with the conditions of `select`, and reads them through an index, or through the range of a condition on `_id`, exactly as `select` does; `order by` and `fields` are not for it), and `import <path>` stores the documents of such a file (a regular file, not a pipe: it is read twice), or of any file of one JSON document per line: an `_id` replaces the document stored under it, a document without one gets a new ObjectId, and every document is checked (its `_id`, its size, the [unique indexes](#secondary-indexes)) before anything is written, so a bad line imports nothing, naming its line (a file changed meanwhile is reported with how many documents were stored)
 - `verify` checks the header, every checksum and that the index snapshot beside the file agrees with the log, and changes nothing (`info`, `verify`, `compact` and `checkpoint` take no argument); `help` lists the commands and `help <command>` prints what the list says about one; `exit` or Ctrl-D leaves (Ctrl-C only drops the line being typed). Lines pasted at the prompt run one by one, and `#` comments are skipped, as in a script
 
 `--read-only` opens the database with `Database::open_read_only` (see [Reading from several processes](#reading-from-several-processes)): any number of sessions can read the same file at the same time, a session without the flag is refused while one is open, and nothing is written to the file or beside it. `insert`, `put`, `update`, `delete`, `import`, `compact`, `checkpoint` and `index create` / `index drop` then fail with "The database is open read-only", as a failing command does in a script (non-zero exit code); `select`, `scan`, `count`, `info`, `verify`, `export` and `backup` work, and a file that does not exist is an error, not a new database.
@@ -634,9 +634,14 @@ When one is written:
   snapshot written now);
 - after every compaction, since a compacted file is a new file;
 - automatically, after a commit, once the log has grown by
-  `DEFAULT_CHECKPOINT_EVERY_BYTES` (16 MiB) since the last one. Change or turn
-  it off with `Options::checkpoint_every_bytes(Some(n))` / `(None)` at open or
-  `Database::set_checkpoint_every_bytes` later.
+  `DEFAULT_CHECKPOINT_EVERY_BYTES` (16 MiB) since the last one, or by as many
+  bytes as the last snapshot holds if that is more. The second condition keeps
+  a database of many keys from writing more bytes in snapshots, each of which
+  holds every key, than in commits; the price is that the log a crash leaves to
+  replay grows with the snapshot, which costs about as long to replay as to
+  load. Change or turn it off with `Options::checkpoint_every_bytes(Some(n))` /
+  `(None)` at open or `Database::set_checkpoint_every_bytes` later, which fixes
+  the number and drops the second condition.
 
 ```rust
 use segmentum::{Database, Options};
@@ -894,17 +899,21 @@ A database opened with `Database::open_read_only` takes a shared lock on the sam
 
 What this protects against: two openers that use this library, from threads of
 one process or from different processes on the same machine (a lock on a
-local file; do not rely on it on network file systems). What it does not:
-the data file itself is not locked, so a program that ignores the lock file and
-opens `shop.sdb` for writing is not stopped, and neither are a backup tool or
-an editor. Its writes can interleave with the database's and corrupt the log,
-which the checksums will report (open and `find` fail), but not prevent. Copy
-the data file only when the database is closed, or use
-[`backup`](#online-backup) while it is open. Deleting the lock file while the database is open
-lets a second opener create a new one and succeed, so do not. The data file is
-not the locked file because Windows enforces a lock against every other
-handle, including the process's own, which would rule out a pool of read
-handles on the same file.
+local file; do not rely on it on network file systems). On Unix an open
+database also holds a lock on the data file itself, exclusive for a writer and
+shared for a read-only one, so an opener that reaches the same file by another
+name, through a hard link, or after the lock file was deleted is kept out as
+well. The lock file is still the main lock, because Windows enforces a lock
+against every other handle, including the process's own, which would rule out
+the pool of read handles on the same file; so on Windows there is no lock on
+the data file, and those three ways in stay open there.
+
+What none of it protects against: a program that ignores the locks and opens
+`shop.sdb` for writing by itself is not stopped on any platform, and neither
+are a backup tool or an editor. Its writes can interleave with the database's
+and corrupt the log, which the checksums will report (open and `find` fail),
+but not prevent. Copy the data file only when the database is closed, or use
+[`backup`](#online-backup) while it is open.
 
 Lookups per second, 100,000 documents, release build, median of 7 runs, two
 rounds of each build run alternately on the same machine (AMD Ryzen 5 9600X, 12
@@ -936,7 +945,7 @@ A database is one file: a 32-byte header (signature, format version, feature fla
 
 The format costs bytes: a one-document frame adds 27 bytes plus the key to the BSON (the 16-byte frame header and trailer, and the operation's kind, lengths and checksum), a document in a batch adds 11 bytes plus the key, and compaction merges documents into frames of up to 100. A snapshot is about the key plus 14 bytes per live document, in a file of its own.
 
-Besides the database file, an open database has up to five files next to it, named after it with a suffix: `.lock`, `.index`, `.index.tmp`, `.compact` and `.torn`. None of them holds data that the database file does not.
+Besides the database file, an open database has up to seven files next to it, named after it with a suffix. `.lock`, `.index`, `.index.tmp`, `.compact` and `.torn` hold nothing that the database file does not, and deleting one of them loses no document. `.secondary` and `.secondary.tmp` are different: the definitions of the [secondary indexes](#secondary-indexes) exist nowhere else, so deleting `.secondary` loses the list of indexes, and the database then opens without them. On Unix every one of these files but the empty `.lock` is created with the permissions of the database file, except that its owner may always read and write it, so a database that only its owner can read does not get a side file that everybody can read. A `.compact`, `.index.tmp` or `.secondary.tmp` left by a crash is removed when the database is next opened for writing.
 
 ## Benchmark
 
