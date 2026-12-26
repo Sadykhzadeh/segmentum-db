@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 
 use bson::{Bson, Document, JavaScriptCodeWithScope, RawDocumentBuf, doc};
 use common::{TEST_ID, header_bytes};
-use segmentum::{Database, DbError, FORMAT_VERSION, IndexSpec, MAX_DOCUMENT_DEPTH, WriteBatch};
+use segmentum::{
+    Database, DbError, FORMAT_VERSION, IndexSpec, MAX_DOCUMENT_DEPTH, Options, WriteBatch,
+};
 use tempfile::tempdir;
 
 /// Far beyond the limit, and an 800 KB file: a stack of any size overflowed on
@@ -257,6 +259,31 @@ fn a_deeper_document_in_a_file_is_an_error_of_the_reads_that_decode_it() {
         assert_too_deep(db.find("deep"), Some("deep"));
         assert!(db.delete("deep").unwrap());
         assert_eq!(db.scan_prefix("").filter(Result::is_ok).count(), 2);
+    }
+}
+
+#[test]
+fn a_deeper_document_in_a_file_has_its_place_in_an_index() {
+    for holder in HOLDERS {
+        let dir = tempdir().unwrap();
+        let path = deep_file(dir.path(), holder);
+        {
+            let db = Database::open(&path).unwrap();
+            db.create_index("by_a", IndexSpec::field("a")).unwrap();
+            db.create_index("by_each", IndexSpec::field("a").multikey())
+                .unwrap();
+        }
+        // The definitions are there now, so open builds the indexes.
+        for options in [Options::new(), Options::new().full_walk(true)] {
+            let db = Database::open_with(&path, options).unwrap();
+            // Shallower first: an empty array sorts before one with an element.
+            assert_eq!(db.index_ids("by_a", ..).unwrap(), ["z", "a", "deep"]);
+            let shallow = nested_value(1, holder);
+            assert_eq!(db.ids_by("by_a", &shallow).unwrap(), ["z"]);
+        }
+        let db = Database::open(&path).unwrap();
+        db.put(doc! { "_id": "deep", "a": 1 }).unwrap();
+        assert_eq!(db.index_ids("by_a", ..).unwrap(), ["deep", "z", "a"]);
     }
 }
 
