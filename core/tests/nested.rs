@@ -305,6 +305,24 @@ fn a_search_for_a_value_beyond_the_limit_is_refused() {
     }
 }
 
+#[test]
+fn index_definitions_nested_deep_are_reported_when_the_database_is_opened() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("definitions.sdb");
+    drop(Database::open(&path).unwrap());
+    for holder in HOLDERS {
+        let mut bytes = nested_bytes("x", FAR, holder);
+        bytes.extend_from_slice(&crc32c::crc32c(&bytes).to_le_bytes());
+        std::fs::write(dir.path().join("definitions.sdb.secondary"), bytes).unwrap();
+        match Database::open(&path) {
+            Err(DbError::CorruptedData { reason, .. }) => {
+                assert!(reason.contains("nested deeper"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 /// A record whose document says it is shorter than the record. The library does
 /// not write one, and `find` gave the part that the length covers for the whole.
 #[test]

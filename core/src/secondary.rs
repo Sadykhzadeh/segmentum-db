@@ -13,6 +13,7 @@ use bson::raw::{RawBsonRef, RawDocument};
 use bson::{Bson, RawDocumentBuf};
 
 use crate::crc::crc32c;
+use crate::decode;
 use crate::error::{DbError, Result};
 use crate::keys;
 
@@ -993,11 +994,7 @@ pub(crate) fn decode_definitions(
     if crc32c(body) != stored {
         return Err("the checksum does not match".into());
     }
-    let mut reader = body;
-    let doc = bson::Document::from_reader(&mut reader).map_err(|e| e.to_string())?;
-    if !reader.is_empty() {
-        return Err("there are bytes after the definitions".into());
-    }
+    let doc = decode::decode(body).map_err(|e| e.to_string())?;
     // A key this build does not know is something a different build wrote or
     // somebody edited: building the indexes without it would build other
     // indexes than the ones the file describes.
