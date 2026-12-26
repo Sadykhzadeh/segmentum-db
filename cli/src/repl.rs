@@ -41,12 +41,31 @@ pub fn run_script(db: &Database, path: &PathBuf) -> Result<(), Box<dyn Error>> {
         let stopped = |e: &dyn std::fmt::Display| {
             format!("{e}\nScript execution stopped at line {}", number + 1)
         };
-        writeln!(out, "> {}", one_line(trimmed)).map_err(|e| stopped(&e))?;
+        // Which stream failed, and whether the line was carried out before it
+        // did: a bare "No space left on device" read as if the database had
+        // run out of room, and as if the line could be run again.
+        let unwritten = |error: std::io::Error, ran: bool| {
+            let what = if ran {
+                "; the command was carried out and its answer could not be written"
+            } else {
+                "; the command was not run"
+            };
+            format!("{}{what}", stopped(&output(error)))
+        };
+        writeln!(out, "> {}", one_line(trimmed)).map_err(|e| unwritten(e, false))?;
         let response = execute_command(db, trimmed).map_err(|e| stopped(&e))?;
-        writeln!(out, "{response}").map_err(|e| stopped(&e))?;
+        writeln!(out, "{response}").map_err(|e| unwritten(e, true))?;
     }
-    out.flush()?;
+    out.flush().map_err(output)?;
     Ok(())
+}
+
+/// A failure of standard output, which names it as the file it is.
+fn output(error: std::io::Error) -> CommandError {
+    CommandError::File {
+        path: "standard output".to_string(),
+        error,
+    }
 }
 
 /// Runs the interactive REPL mode. Ctrl-C drops the line being typed and
@@ -104,10 +123,7 @@ pub fn run_lines(db: &Database, input: &str) -> Result<Flow, CommandError> {
                 if let Err(error) = writeln!(std::io::stdout(), "{response}") {
                     return match error.kind() {
                         std::io::ErrorKind::BrokenPipe => Ok(Flow::Exit),
-                        _ => Err(CommandError::File {
-                            path: "standard output".to_string(),
-                            error,
-                        }),
+                        _ => Err(output(error)),
                     };
                 }
             }

@@ -426,3 +426,34 @@ fn a_full_standard_output_stops_piped_commands_with_an_error() {
     assert!(!err.contains("panicked"), "{err}");
     assert_eq!(Database::open(&path).unwrap().ids(), ["a"]);
 }
+
+/// A script whose answers cannot be written says which stream failed and
+/// whether the line it stopped at had been carried out.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_script_that_cannot_be_answered_names_standard_output() {
+    use std::process::{Command, Stdio};
+    if fs::File::options().write(true).open("/dev/full").is_err() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("script.sdb");
+    let script = dir.path().join("two.sdbl");
+    fs::write(&script, "put {\"_id\": \"a\"}\nput {\"_id\": \"b\"}\n").unwrap();
+    let full = fs::File::options().write(true).open("/dev/full").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_segmentum"))
+        .arg("--file")
+        .arg(&path)
+        .arg("--script")
+        .arg(&script)
+        .stdout(Stdio::from(full))
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("standard output"), "{err}");
+    assert!(err.contains("Script execution stopped at line 1"), "{err}");
+    assert!(err.contains("was not run"), "{err}");
+    assert_eq!(Database::open(&path).unwrap().count(), 0);
+}
