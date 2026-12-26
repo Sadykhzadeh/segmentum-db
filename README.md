@@ -984,7 +984,7 @@ The tests cover:
 - Index snapshots: the format is implemented a second time in the tests, from FORMAT.md, and the library's snapshot has to match it byte for byte; every bit flip and every truncation of a snapshot gives the database a full walk gives; stale, foreign, later, past-the-end and mid-frame snapshots are ignored; a crash at every point of writing one leaves the old snapshot or none; every bit of a log with a snapshot next to it is flipped; the model tests checkpoint, close, reopen with and without the snapshot and compare with a `BTreeMap` after every step.
 - Automatic compaction (bounded file size under a hot document, the floor and the share, no thrashing, readers during compaction) and `delete_prefix` / `delete_range` against the model.
 
-The compiled programs in `core/examples/` are built by `cargo test`, and a test checks that the programs shown in this README are the files in `core/examples/`, word for word.
+The compiled programs in `core/examples/` are built by `cargo test`, and a test checks that the quickstart and the batch, scan and feed programs shown in this README are those files, word for word. The other code here is written to be read rather than run; `core/examples/` has longer runnable programs for secondary indexes, read-only opens and a job queue.
 
 ## Minimum supported Rust version
 
