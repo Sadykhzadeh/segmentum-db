@@ -72,7 +72,8 @@ fn builder() -> Builder {
 #[cfg(test)]
 fn builder() -> Builder {
     match NO_THREADS.with(std::cell::Cell::get) {
-        true => Builder::new().stack_size(usize::MAX / 2),
+        // Half of the address space can be free in a 32-bit process.
+        true => Builder::new().stack_size(usize::MAX / 4 * 3),
         false => Builder::new(),
     }
 }
