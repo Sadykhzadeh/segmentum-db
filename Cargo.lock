@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "segmentum"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bson",
  "crc32c",
@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "segmentum-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bson",
  "log",

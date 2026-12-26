@@ -39,7 +39,7 @@ Add the library and `bson`, which provides the `doc!` macro and the `Document` t
 ```toml
 [dependencies]
 bson = "3.1"
-segmentum = "0.2"
+segmentum = "0.3"
 ```
 
 The library also re-exports the `bson` it is built against as `segmentum::bson`, for a program that would rather not keep the two versions in step itself. Segmentum does not turn on `bson`'s `serde` feature; a program that converts its own types to documents with serde turns it on in its own `Cargo.toml` (`bson = { version = "3.1", features = ["serde"] }`), and Cargo builds one `bson` with the feature for both.
