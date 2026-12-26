@@ -131,9 +131,16 @@ const SIDE_FILES: [&str; 8] = [
     ".partial",
 ];
 
+/// The side files whose presence beside a file says it is a database, rather
+/// than an ordinary file with one of these endings in its name. A closed
+/// database keeps its `.lock` and its `.index`, and one with secondary indexes
+/// its `.secondary`; a user who tidies the lock files away, which look like
+/// leftovers, still leaves the others.
+const MARKS_A_DATABASE: [&str; 3] = [".lock", ".index", ".secondary"];
+
 /// The database that would take a file at `path` for its own: one with an
 /// export in its `.secondary` does not open again, and the other files are
-/// written over. A file next to a `.lock` of its name is a database.
+/// written over.
 fn side_file_of(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     SIDE_FILES.iter().find_map(|suffix| {
@@ -143,7 +150,9 @@ fn side_file_of(path: &Path) -> Option<String> {
         (end.eq_ignore_ascii_case(suffix)
             && !database.is_empty()
             && beside(database)
-            && beside(&format!("{database}.lock")))
+            && MARKS_A_DATABASE
+                .iter()
+                .any(|mark| beside(&format!("{database}{mark}"))))
         .then(|| database.to_string())
     })
 }

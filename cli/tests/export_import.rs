@@ -235,6 +235,38 @@ fn export_refuses_the_names_of_the_files_beside_a_database() {
     Database::open(&other).unwrap();
 }
 
+/// A closed database whose lock file has been tidied away is still a database,
+/// and an export must not be written under the name of a side file it does not
+/// have yet: the library reads `<database>.secondary` as its index definitions,
+/// and anything else there stops every later open.
+#[test]
+fn export_refuses_the_side_files_of_a_database_whose_lock_file_was_deleted() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let other = dir.path().join("other.sdb");
+    let closed = Database::open(&other).unwrap();
+    closed.insert(doc! { "_id": "kept", "n": 1 }).unwrap();
+    closed.close().unwrap();
+    // What a user who tidies away what looks like a leftover is left with.
+    std::fs::remove_file(other.with_extension("sdb.lock")).unwrap();
+    assert!(other.with_extension("sdb.index").is_file());
+
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a" }).unwrap();
+    let definitions = dir.path().join("other.sdb.secondary");
+    let err = execute_command(&db, &format!("export {}", definitions.display())).unwrap_err();
+    assert!(err.to_string().contains("keeps beside"), "{err}");
+    assert!(!definitions.exists());
+    drop(db);
+
+    let reopened = Database::open(&other).unwrap();
+    let kept = reopened
+        .find("kept")
+        .unwrap()
+        .expect("the document is still there");
+    assert_eq!(kept.get_i32("n").unwrap(), 1);
+}
+
 #[test]
 fn both_need_a_path() {
     let dir = tempdir().unwrap();
