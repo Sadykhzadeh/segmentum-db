@@ -1126,3 +1126,51 @@ fn counts_the_range_of_a_compound_index_by_its_leading_values() {
         "the document without an age is not in the index"
     );
 }
+
+/// A document that a snapshot covers, so that the walk at open does not see
+/// it, and that does not verify when an index is built over it. The error has
+/// to name the way to the other documents, which is to open without indexes.
+#[test]
+fn a_damaged_document_found_while_an_index_is_built_names_the_definitions_file() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("s.sdb");
+    let db = Database::open(&path).unwrap();
+    db.create_index("by_n", IndexSpec::field("n")).unwrap();
+    // Enough bytes for close to leave a snapshot beside the file, and the
+    // damage in the middle of the log, where it is not a torn tail.
+    for n in 0..500 {
+        let tag = if n == 250 { "flipme" } else { "keep" };
+        db.insert(doc! { "_id": format!("k{n:03}"), "n": n, "tag": tag, "pad": "-".repeat(120) })
+            .unwrap();
+    }
+    db.close().unwrap();
+
+    let mut bytes = fs::read(&path).unwrap();
+    let at = bytes
+        .windows(6)
+        .position(|w| w == b"flipme")
+        .expect("one document holds the marker");
+    bytes[at] ^= 0x20;
+    fs::write(&path, &bytes).unwrap();
+
+    let error = Database::open(&path).unwrap_err().to_string();
+    assert!(error.contains("Corrupted data"), "{error}");
+    assert!(
+        error.contains(&format!("delete {}", path.display())),
+        "{error}"
+    );
+    assert!(error.contains(".secondary"), "{error}");
+
+    fs::remove_file(path.with_extension("sdb.secondary")).unwrap();
+    let db = Database::open(&path).unwrap();
+    assert!(
+        db.open_report().snapshot_offset.is_some(),
+        "the snapshot is what hides the damage from the walk"
+    );
+    assert_eq!(db.count(), 500);
+    assert!(db.find("k000").unwrap().is_some());
+    assert!(matches!(
+        db.find("k250"),
+        Err(DbError::CorruptedData { .. })
+    ));
+}

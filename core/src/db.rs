@@ -4732,6 +4732,18 @@ fn build_indexes(
                 secondary::path_of(path).display()
             ),
         },
+        // A document that does not verify, which the walk at open did not see
+        // because a snapshot covered it. Without the indexes the database
+        // opens and the other documents can be read, so the way out is worth
+        // naming; the damaged document is reported by `verify`.
+        DbError::CorruptedData { offset, reason } => DbError::CorruptedData {
+            offset,
+            reason: format!(
+                "{reason}; it was read to build the secondary indexes, so delete {} \
+                 to open the database without them",
+                secondary::path_of(path).display()
+            ),
+        },
         other => other,
     })
 }
