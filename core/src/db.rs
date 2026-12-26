@@ -816,6 +816,9 @@ pub struct Database {
     /// There is a snapshot file that open did not use: see
     /// [`Database::discard_unused_snapshot`].
     snapshot_unused: AtomicBool,
+    /// Whether a failure to remove that snapshot has been logged, so that a
+    /// commit that keeps retrying it says so once and not on every write.
+    snapshot_unused_warned: AtomicBool,
     /// One automatic snapshot at a time.
     checkpoint_running: AtomicBool,
     /// Length of the log when the last automatic snapshot failed (0 if none
@@ -1318,6 +1321,7 @@ impl Database {
             checkpoints: Mutex::new(options.checkpoints),
             snapshot_len: AtomicU64::new(snapshot_len),
             snapshot_unused: AtomicBool::new(snapshot_unused),
+            snapshot_unused_warned: AtomicBool::new(false),
             checkpoint_running: AtomicBool::new(false),
             checkpoint_failed_len: AtomicU64::new(0),
             closed: AtomicBool::new(false),
@@ -1928,17 +1932,35 @@ impl Database {
     /// only the last frame tells the two histories apart. Where that is the
     /// same in both, open would take the index of the other history. A
     /// snapshot written since open has replaced that file, and stays.
+    ///
+    /// A removal that fails leaves the mark set, so that the next commit tries
+    /// again: until the file is gone, an open after the log has grown back to
+    /// the length it covers can still take its index. The warning is logged
+    /// once, not on every commit that retries.
     fn discard_unused_snapshot(&self) {
         let _guard = self
             .checkpoint_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if !self.snapshot_unused.swap(false, Ordering::Relaxed) {
+        if !self.snapshot_unused.load(Ordering::Relaxed) {
             return;
         }
         let path = snapshot::path_of(&self.path);
-        if let Err(e) = self.io.remove(&path).and_then(|()| self.io.sync_dir(&path)) {
-            log::warn!("Could not remove the outdated {}: {e}", path.display());
+        let gone = self
+            .io
+            .remove(&path)
+            .or_else(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err(e),
+            })
+            .and_then(|()| self.io.sync_dir(&path));
+        match gone {
+            Ok(()) => self.snapshot_unused.store(false, Ordering::Relaxed),
+            Err(e) => {
+                if !self.snapshot_unused_warned.swap(true, Ordering::Relaxed) {
+                    log::warn!("Could not remove the outdated {}: {e}", path.display());
+                }
+            }
         }
     }
 

@@ -1309,3 +1309,49 @@ fn every_point_of_creating_a_database() {
     }
     println!("create: {n} points {ok_log:?}, {runs} fault runs");
 }
+
+/// A snapshot that open did not use has to go before the log can grow back to
+/// the length it covers; a removal that fails must therefore be tried again.
+#[test]
+fn a_snapshot_that_could_not_be_removed_is_removed_by_a_later_commit() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sdb");
+    let snapshot = snapshot::path_of(&path);
+
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "a" }).unwrap();
+    db.close().unwrap();
+    let earlier = fs::read(&path).unwrap();
+
+    let db = Database::open(&path).unwrap();
+    db.insert(doc! { "_id": "b" }).unwrap();
+    db.close().unwrap();
+    let kept = fs::read(&snapshot).unwrap();
+
+    // The file of the earlier state, with the snapshot of the later one.
+    fs::write(&path, &earlier).unwrap();
+    let io = Io::default();
+    let db = Database::open_through(io.clone(), &path, Options::new()).unwrap();
+    assert!(db.open_report().snapshot_offset.is_none());
+    assert_eq!(fs::read(&snapshot).unwrap(), kept);
+
+    // The removal is the first file operation of the first commit.
+    db.io.reset();
+    db.io.fail_at(&[0], false);
+    db.insert(doc! { "_id": "c" }).unwrap();
+    assert_eq!(db.io.log().first().copied(), Some("remove"));
+    assert_eq!(
+        fs::read(&snapshot).unwrap(),
+        kept,
+        "the removal was made to fail, so the file is still there"
+    );
+
+    db.io.stop_failing();
+    db.insert(doc! { "_id": "d" }).unwrap();
+    assert!(
+        !snapshot.exists(),
+        "a later commit has to remove the snapshot the first one could not"
+    );
+    drop(db);
+    assert_eq!(Database::open(&path).unwrap().ids(), ["a", "c", "d"]);
+}
