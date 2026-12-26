@@ -90,6 +90,7 @@ mod format;
 mod index;
 mod io;
 mod keys;
+mod parallel;
 mod secondary;
 mod snapshot;
 
