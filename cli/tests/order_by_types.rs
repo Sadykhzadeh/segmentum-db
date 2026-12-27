@@ -1,4 +1,4 @@
-//! `order by` over documents of every BSON type gives the order the README
+//! `order by` over documents of every BSON type gives the order the guide
 //! describes, checked against a small reference sorter.
 
 use bson::{Bson, doc};
@@ -52,7 +52,7 @@ fn value(rng: &mut Rng) -> Bson {
     }
 }
 
-/// The README's order: null, numbers (a NaN first, by value), strings, then
+/// The guide's order: null, numbers (a NaN first, by value), strings, then
 /// documents, arrays, ObjectIds, booleans, dates, and the rest tied.
 fn rank(v: Option<&Bson>) -> u8 {
     match v {

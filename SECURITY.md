@@ -9,7 +9,7 @@ Segmentum reads files that may have been damaged by a crash, a faulty disk or so
 - A file or a sequence of calls after which a read returns data that is not what was committed, without an error. A damaged record must be reported, never returned.
 - A way for one `Database` to be opened for writing by two openers at once through the library's own lock file.
 
-These are not, and are described in the README: tampering that recomputes the checksums (the checksums detect accidental damage, not an attacker), the lack of encryption, access to the file by a program that ignores the lock file, and the unsynced writes that can be lost with `set_sync_on_write(false)`.
+These are not, and are described in [GUIDE.md](./GUIDE.md): tampering that recomputes the checksums (the checksums detect accidental damage, not an attacker), the lack of encryption, access to the file by a program that ignores the lock file, and the unsynced writes that can be lost with `set_sync_on_write(false)`.
 
 Please include the smallest file that shows the problem (or the calls that produce it), the version, and what you expected.
 

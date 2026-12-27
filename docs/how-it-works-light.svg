@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="372" viewBox="0 0 900 372" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#59636e"/></marker></defs>
+<rect x="12" y="34" width="876" height="120" rx="10" fill="none" stroke="#d0d7de" stroke-width="1.5"/>
+<text x="26" y="24" font-size="14" font-weight="600" fill="#59636e">saving</text>
+<rect x="30" y="66" width="170" height="56" rx="7" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.2"/>
+<text x="115.0" y="91.0" font-size="14" text-anchor="middle" fill="#1f2328">documents</text>
+<text x="115.0" y="109.0" font-size="12" text-anchor="middle" fill="#59636e">one, or a batch</text>
+<rect x="250" y="66" width="180" height="56" rx="7" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.2"/>
+<text x="340.0" y="91.0" font-size="14" text-anchor="middle" fill="#1f2328">one checked block</text>
+<text x="340.0" y="109.0" font-size="12" text-anchor="middle" fill="#59636e">with checksums</text>
+<rect x="480" y="66" width="180" height="56" rx="7" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.2"/>
+<text x="570.0" y="91.0" font-size="14" text-anchor="middle" fill="#1f2328">end of the file</text>
+<text x="570.0" y="109.0" font-size="12" text-anchor="middle" fill="#59636e">safely on the disk</text>
+<rect x="710" y="66" width="160" height="56" rx="7" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.2"/>
+<text x="790.0" y="91.0" font-size="14" text-anchor="middle" fill="#1f2328">index in memory</text>
+<text x="790.0" y="109.0" font-size="12" text-anchor="middle" fill="#59636e">now points to it</text>
+<path d="M200,94 L248,94" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M430,94 L478,94" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M660,94 L708,94" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#a)"/>
+<rect x="12" y="204" width="876" height="150" rx="10" fill="none" stroke="#d0d7de" stroke-width="1.5"/>
+<text x="26" y="194" font-size="14" font-weight="600" fill="#59636e">reading</text>
+<rect x="30" y="246" width="170" height="66" rx="7" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.2"/>
+<text x="115.0" y="276.0" font-size="14" text-anchor="middle" fill="#1f2328">a question</text>
+<text x="115.0" y="294.0" font-size="12" text-anchor="middle" fill="#59636e">id, prefix or field</text>
+<rect x="250" y="246" width="180" height="66" rx="7" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.2"/>
+<text x="340.0" y="276.0" font-size="14" text-anchor="middle" fill="#1f2328">index in memory</text>
+<text x="340.0" y="294.0" font-size="12" text-anchor="middle" fill="#59636e">knows the place</text>
+<rect x="480" y="246" width="180" height="66" rx="7" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.2"/>
+<text x="570.0" y="276.0" font-size="14" text-anchor="middle" fill="#1f2328">one short read</text>
+<text x="570.0" y="294.0" font-size="12" text-anchor="middle" fill="#59636e">from the file</text>
+<rect x="710" y="246" width="160" height="66" rx="7" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.2"/>
+<text x="790.0" y="276.0" font-size="14" text-anchor="middle" fill="#1f2328">document</text>
+<text x="790.0" y="294.0" font-size="12" text-anchor="middle" fill="#59636e">checksum verified</text>
+<path d="M200,279 L248,279" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M430,279 L478,279" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M660,279 L708,279" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#a)"/>
+</svg>

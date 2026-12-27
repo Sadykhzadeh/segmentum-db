@@ -559,7 +559,7 @@ on `email`, unique:
 ```
 
 followed by its 4-byte checksum. What the keys of an index are and how they sort
-is the library's business (see the README, "Secondary indexes") and is not part
+is the library's business (see GUIDE.md, "Secondary indexes") and is not part
 of the file: the definitions say what to build, and a different order or key
 encoding would not make a different file.
 

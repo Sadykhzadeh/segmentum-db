@@ -18,7 +18,7 @@ impl Rng {
     }
 }
 
-/// Rank, then the value within the rank, as the README orders them.
+/// Rank, then the value within the rank, as the guide orders them.
 #[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Debug)]
 enum Class {
     Null,
