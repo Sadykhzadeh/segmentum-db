@@ -1,7 +1,7 @@
 //! A database that is written, compacted, reopened and indexed at random is
 //! asked random `select`, `scan` and `count` lines, and the answers are
 //! compared with a plain model: a map of documents and a few lines of code
-//! that follow the rules of the README (conditions, order by, fields, limit).
+//! that follow the rules of GUIDE.md (conditions, order by, fields, limit).
 //! The library's own lookups through the indexes are compared too.
 //!
 //! `SEGMENTUM_MODEL_SEEDS=N` runs N seeds instead of the few of a normal run.
@@ -125,7 +125,7 @@ fn random_doc(rng: &mut Rng, id: &str) -> Document {
     d
 }
 
-// ---- The rules of the conditions, written again from the README.
+// ---- The rules of the conditions, written again from GUIDE.md.
 
 fn number(v: &Bson) -> Option<f64> {
     match v {

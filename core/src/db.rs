@@ -770,7 +770,7 @@ pub(crate) struct Hooks {
 ///
 /// Every method takes `&self`, and `Database` is `Send + Sync`, so an
 /// `Arc<Database>` can be used from many threads: any number of them read
-/// while one writes. See the [README](https://github.com/Sadykhzadeh/segmentum-db/blob/master/README.md#concurrency) for exactly what is guaranteed.
+/// while one writes. See the [guide](https://github.com/Sadykhzadeh/segmentum-db/blob/master/GUIDE.md#concurrency) for exactly what is guaranteed.
 ///
 /// Inside there are two locks. A mutex lets one writer at a time append: it
 /// covers validation, the write, the fsync and (for compaction) the whole
@@ -1362,7 +1362,7 @@ impl Database {
     /// commit waits is held back behind it on platforms whose lock prefers a
     /// waiting writer: with a reader and a writer running, the worst `find`
     /// during a checkpoint of a million keys took 75 ms (83 ms on Linux) and
-    /// the worst commit 3.9 ms (18.6 ms on Linux), see the README. Then the
+    /// the worst commit 3.9 ms (18.6 ms on Linux), see GUIDE.md. Then the
     /// log is synced, the snapshot is written to a temporary file, synced,
     /// renamed over the old snapshot and the directory is synced, all without
     /// any lock: readers and writers go on meanwhile.
@@ -3175,7 +3175,7 @@ impl Database {
     ///
     /// The index is built from the documents that are there, which reads every
     /// one of them once, and writers wait for it. It holds the key of each
-    /// document that has the field, in memory (see the README for what it
+    /// document that has the field, in memory (see the guide for what it
     /// costs). Keys of every BSON type have one total order, which
     /// [`IndexSpec`] describes; an array is one value, not one key for each of
     /// its elements, unless the spec is [`IndexSpec::multikey`].
@@ -3183,7 +3183,7 @@ impl Database {
     /// The definition of the index is saved beside the database file
     /// (`<file name>.secondary`) before the call returns, and the index is
     /// built again from the documents each time the database is opened, so
-    /// opening a large database with indexes takes longer: see the README.
+    /// opening a large database with indexes takes longer: see the guide.
     /// The data file does not change.
     ///
     /// ```

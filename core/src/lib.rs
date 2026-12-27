@@ -74,7 +74,7 @@
 //!   much cheaper when only a few fields are read (one field of each of
 //!   100,000 documents: 20 ms instead of 52 ms in `bench --scans`).
 //!
-//! The [README](https://github.com/Sadykhzadeh/segmentum-db/blob/master/README.md) has the guarantees, the measurements and the
+//! The [guide](https://github.com/Sadykhzadeh/segmentum-db/blob/master/GUIDE.md) has the guarantees, the measurements and the
 //! limits in full.
 
 #![warn(missing_docs, missing_debug_implementations)]

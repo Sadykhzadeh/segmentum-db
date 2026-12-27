@@ -1,5 +1,5 @@
-//! The programs of `core/examples/` that the README shows or names run to the end and
-//! succeed, so that what the README shows works as well as compiles.
+//! The programs of `core/examples/` that the README and GUIDE.md show or name run to the end and
+//! succeed, so that what they show works as well as compiles.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -7,10 +7,11 @@ use std::process::Command;
 use tempfile::tempdir;
 
 #[test]
-fn the_programs_the_readme_shows_run_and_succeed() {
+fn the_programs_the_documents_show_run_and_succeed() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     for name in [
+        "first_steps",
         "quickstart",
         "batch_usage",
         "scan_usage",

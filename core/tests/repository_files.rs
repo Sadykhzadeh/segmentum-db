@@ -15,23 +15,31 @@ fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// The programs shown in the README are the files in `core/examples/`, word
-/// for word, so that what the README shows is what the compiler checked.
+/// The programs shown in the README and in GUIDE.md are the files in
+/// `core/examples/`, word for word, so that what they show is what the
+/// compiler checked.
 #[test]
-fn the_programs_in_the_readme_are_the_example_files() {
+fn the_programs_in_the_documents_are_the_example_files() {
     let manifest = manifest_dir();
-    let Ok(readme) = fs::read_to_string(manifest.join("../README.md")) else {
-        return;
-    };
-    let readme = normalize(&readme);
-
-    for name in ["quickstart", "batch_usage", "scan_usage", "feed_usage"] {
-        let path = manifest.join("examples").join(format!("{name}.rs"));
-        let source = normalize(&fs::read_to_string(&path).unwrap());
-        assert!(
-            readme.contains(&source),
-            "README.md does not contain examples/{name}.rs word for word"
-        );
+    for (document, names) in [
+        ("README.md", &["first_steps"][..]),
+        (
+            "GUIDE.md",
+            &["quickstart", "batch_usage", "scan_usage", "feed_usage"],
+        ),
+    ] {
+        let Ok(text) = fs::read_to_string(manifest.join("..").join(document)) else {
+            return;
+        };
+        let text = normalize(&text);
+        for name in names {
+            let path = manifest.join("examples").join(format!("{name}.rs"));
+            let source = normalize(&fs::read_to_string(&path).unwrap());
+            assert!(
+                text.contains(&source),
+                "{document} does not contain examples/{name}.rs word for word"
+            );
+        }
     }
 }
 

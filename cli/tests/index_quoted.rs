@@ -50,7 +50,7 @@ fn a_quote_that_is_not_closed_is_an_error() {
     assert!(db.indexes().is_empty());
 }
 
-/// A name with a dot in it cannot be indexed, as the README says. In quotes it
+/// A name with a dot in it cannot be indexed, as the guide says. In quotes it
 /// is one such name, and the command said it had made an index on it: the
 /// index was on the path instead, so it held the field of an embedded
 /// document, and `unique` enforced nothing on the field that was named.
