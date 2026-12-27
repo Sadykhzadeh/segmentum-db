@@ -1,6 +1,6 @@
 [package]
 name = "segmentum-cli"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Command-line REPL and script runner for the Segmentum document database"
@@ -21,7 +21,7 @@ path = "src/lib.rs"
 
 [dependencies]
 # Dependency on the core crate
-segmentum = { version = "0.2.0", path = "../core" }
+segmentum = { version = "0.3.0", path = "../core" }
 
 # Dependencies from the workspace
 log = { workspace = true }
