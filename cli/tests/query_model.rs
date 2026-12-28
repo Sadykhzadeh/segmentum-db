@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use bson::oid::ObjectId;
 use bson::{Bson, DateTime, Document, doc};
-use segmentum::Database;
+use segmentum::{Database, IndexSpec};
 use segmentum_cli::commands::execute_command;
 use tempfile::tempdir;
 
@@ -63,7 +63,8 @@ fn text(s: &str) -> Bson {
 }
 
 fn random_doc(rng: &mut Rng, id: &str) -> Document {
-    let mut d = doc! { "_id": id };
+    let number: i32 = id[1..].parse().unwrap();
+    let mut d = doc! { "_id": id, "u": number + if id.starts_with('e') { 100 } else { 0 } };
     for key in ["a", "b"] {
         if !rng.chance(5) {
             d.insert(key, value(rng));
@@ -272,7 +273,9 @@ fn literal(rng: &mut Rng) -> (String, Bson) {
     }
 }
 
-const PATHS: [&str; 12] = [
+const PATHS: [&str; 14] = [
+    "u",
+    "_id",
     "a",
     "b",
     "s",
@@ -388,19 +391,66 @@ struct World {
     path: PathBuf,
     db: Option<Database>,
     model: BTreeMap<String, Document>,
-    indexes: Vec<(&'static str, &'static str)>,
+    indexes: Vec<&'static str>,
     rng: Rng,
     step: usize,
     nonempty: usize,
     indexed: usize,
 }
 
-const INDEXES: [(&str, &str); 4] = [
-    ("i_a", "a"),
-    ("i_b", "b"),
-    ("i_s", "s"),
-    ("i_city", "addr.city"),
+const INDEXES: [&str; 12] = [
+    "i_a", "i_b", "i_s", "i_city", "u_u", "u_u_a", "c_ab", "c_sa", "c_addr", "c_abs", "m_tags",
+    "m_items",
 ];
+
+fn spec(name: &str) -> IndexSpec {
+    match name {
+        "i_a" => IndexSpec::field("a"),
+        "i_b" => IndexSpec::field("b"),
+        "i_s" => IndexSpec::field("s"),
+        "i_city" => IndexSpec::field("addr.city"),
+        "u_u" => IndexSpec::field("u").unique(),
+        "u_u_a" => IndexSpec::fields(["u", "a"]).unique(),
+        "c_ab" => IndexSpec::fields(["a", "b"]),
+        "c_sa" => IndexSpec::fields(["s", "a"]),
+        "c_addr" => IndexSpec::fields(["addr.city", "addr.n"]),
+        "c_abs" => IndexSpec::fields(["a", "b", "s"]),
+        "m_tags" => IndexSpec::field("tags").multikey(),
+        "m_items" => IndexSpec::field("items").multikey(),
+        other => unreachable!("{other}"),
+    }
+}
+
+/// Conditions joined by `and`, mostly on these fields in turn: what a compound
+/// index, a range of one field or an ordered read can start from.
+fn anded(rng: &mut Rng, fields: &[&str]) -> Expr {
+    let mut all: Option<Expr> = None;
+    for i in 0..1 + rng.below(3) {
+        let path = fields[i % fields.len()].to_string();
+        let op = [
+            "=", "=", "<", "<=", ">", ">=", "exists", "!=", "prefix", "contains",
+        ][rng.below(10)];
+        let next = match op {
+            "exists" => Expr::Cond(path, op, None),
+            "prefix" => {
+                let s = ["", "x", "xa", "d1"][rng.below(4)];
+                Expr::Cond(path, op, Some((format!("\"{s}\""), text(s))))
+            }
+            _ => {
+                let mut lit = literal(rng);
+                while matches!(op, "<" | "<=" | ">" | ">=") && lit.1 == Bson::Null {
+                    lit = literal(rng);
+                }
+                Expr::Cond(path, op, Some(lit))
+            }
+        };
+        all = Some(match all {
+            Some(before) => Expr::And(Box::new(before), Box::new(next)),
+            None => next,
+        });
+    }
+    all.unwrap()
+}
 
 impl World {
     fn db(&self) -> &Database {
@@ -492,33 +542,108 @@ impl World {
                 self.db = Some(Database::open(&self.path).unwrap());
             }
             _ => {
-                let (name, field) = INDEXES[self.rng.below(INDEXES.len())];
-                if let Some(at) = self.indexes.iter().position(|i| i.0 == name) {
+                let name = INDEXES[self.rng.below(INDEXES.len())];
+                if let Some(at) = self.indexes.iter().position(|i| *i == name) {
                     self.run(&format!("index drop {name}"));
                     self.indexes.remove(at);
                 } else {
-                    self.run(&format!("index create {name} on {field}"));
-                    self.indexes.push((name, field));
+                    self.db().create_index(name, spec(name)).unwrap();
+                    self.indexes.push(name);
                 }
             }
         }
     }
 
-    fn select(&mut self) {
-        let e = if self.rng.chance(4) {
-            None
+    /// `delete where` and `update merge`, which change what `select * where`
+    /// shows: the first matches in the order of the ids.
+    fn change_matching(&mut self) {
+        let e = if self.rng.chance(2) {
+            expr(&mut self.rng, 2)
         } else {
-            Some(expr(&mut self.rng, 3))
+            anded(&mut self.rng, &["a", "b", "s"])
+        };
+        let limit = self.rng.chance(2).then(|| 1 + self.rng.below(5));
+        let mut ids: Vec<String> = self
+            .model
+            .iter()
+            .filter(|(_, d)| e.eval(d))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.truncate(limit.unwrap_or(ids.len()));
+        let clauses = format!(
+            "where {}{}",
+            e.line(),
+            limit.map_or_else(String::new, |n| format!(" limit {n}"))
+        );
+        let delete = self.rng.chance(3);
+        let (line, said) = if delete {
+            (format!("delete {clauses}"), "Deleted")
+        } else {
+            let key = ["a", "b", "s"][self.rng.below(3)];
+            let (json, new) = literal(&mut self.rng);
+            for id in &ids {
+                self.model.get_mut(id).unwrap().insert(key, new.clone());
+            }
+            (
+                format!("update merge {{\"{key}\": {json}}} {clauses}"),
+                "Updated",
+            )
+        };
+        if delete {
+            for id in &ids {
+                self.model.remove(id);
+            }
+        }
+        let want = match ids.len() {
+            0 => "No matching documents.".to_string(),
+            1 => format!("{said} 1 document"),
+            n => format!("{said} {n} documents"),
+        };
+        let out = self.run(&line);
+        if out != want {
+            self.fail(&format!(
+                "`{line}` said {out}, expected {want}; indexes {:?}",
+                self.indexes
+            ));
+        }
+    }
+
+    fn select(&mut self) {
+        let mut e = match self.rng.below(8) {
+            0 | 1 => None,
+            2 => Some(anded(&mut self.rng, &["a", "b", "s"])),
+            3 => Some(anded(&mut self.rng, &["s", "a"])),
+            4 => Some(anded(&mut self.rng, &["addr.city", "addr.n"])),
+            5 => Some(anded(&mut self.rng, &["u", "a"])),
+            _ => Some(expr(&mut self.rng, 3)),
         };
         let prefix = ["", "", "d", "e", "d1", "zz"][self.rng.below(6)];
         let sort = if self.rng.chance(2) {
+            let paths = [
+                "a",
+                "b",
+                "s",
+                "u",
+                "_id",
+                "tags",
+                "addr.city",
+                "addr.n",
+                "tags.0",
+                "none",
+            ];
             Some(Sort {
-                path: ["a", "b", "s", "addr.city", "addr.n", "tags.0", "none"][self.rng.below(7)],
+                path: paths[self.rng.below(paths.len())],
                 desc: self.rng.chance(2),
             })
         } else {
             None
         };
+        // Only the order of an index on the field, or the range of it.
+        if let Some(s) = &sort
+            && self.rng.chance(3)
+        {
+            e = self.rng.chance(2).then(|| anded(&mut self.rng, &[s.path]));
+        }
         let limit = if self.rng.chance(3) {
             Some(1 + self.rng.below(8))
         } else {
@@ -650,7 +775,12 @@ impl World {
         }
         // `count_by` and `find_by` on the indexes that exist, against the
         // documents that hold the value (a missing field is not indexed).
-        for (name, field) in self.indexes.clone() {
+        for name in self.indexes.clone() {
+            let spec = spec(name);
+            if spec.paths().len() > 1 || spec.is_multikey() {
+                continue;
+            }
+            let field = spec.path();
             for _ in 0..3 {
                 let v = scalar(&mut self.rng);
                 let want: Vec<&str> = self
@@ -698,6 +828,9 @@ fn run_seed(seed: u64, steps: usize) -> (usize, usize) {
                 w.select();
             }
             w.fields();
+        }
+        if step % 9 == 8 {
+            w.change_matching();
         }
         if step % 20 == 19 {
             w.library();
