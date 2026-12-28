@@ -493,6 +493,15 @@ fn check_is_file_name(path: &Path, what: &str) -> std::io::Result<()> {
             format!("{what} has no file name"),
         ));
     }
+    // `file_name` looks past a trailing separator, so the files beside the
+    // database would be made and replaced before the file itself failed.
+    let last = path.as_os_str().as_encoded_bytes().last();
+    if last.is_some_and(|&byte| std::path::is_separator(byte.into())) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{what} ends with a path separator"),
+        ));
+    }
     Ok(())
 }
 
@@ -1210,9 +1219,10 @@ impl Database {
     ///   if the database is already open, in this process or another, and
     ///   with [`ErrorKind::IsADirectory`](std::io::ErrorKind::IsADirectory) if
     ///   `path` is a directory, and with
-    ///   [`ErrorKind::InvalidInput`](std::io::ErrorKind::InvalidInput) for a new
-    ///   database whose name is that of a file another one keeps beside it,
-    ///   `shop.sdb.lock` say (nothing is created in either case); other
+    ///   [`ErrorKind::InvalidInput`](std::io::ErrorKind::InvalidInput) if it
+    ///   ends with a path separator, or for a new database whose name is that
+    ///   of a file another one keeps beside it, `shop.sdb.lock` say (nothing
+    ///   is created in any of these cases); other
     ///   [`DbError::Io`] errors if the file or its lock file cannot be created,
     ///   opened or read.
     /// - [`DbError::NotADatabase`] for a file that is not a Segmentum database,
@@ -1648,7 +1658,8 @@ impl Database {
     /// [`DbError::Io`]: with [`ErrorKind::WouldBlock`](std::io::ErrorKind::WouldBlock)
     /// as above, with [`ErrorKind::IsADirectory`](std::io::ErrorKind::IsADirectory)
     /// if `dest` is a directory, with [`ErrorKind::InvalidInput`](std::io::ErrorKind::InvalidInput)
-    /// if `dest` is the name of a file that a database keeps beside it (the
+    /// if `dest` ends with a path separator or is the name of a file that a
+    /// database keeps beside it (the
     /// `shop.sdb.lock` or `shop.sdb.secondary` of a `shop.sdb` that is there)
     /// or this database has the name of one that the copy would have beside it,
     /// or for any failure to write, sync or rename the copy or its

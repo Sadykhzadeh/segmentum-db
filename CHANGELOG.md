@@ -6,6 +6,10 @@
 
 - `csv select` and `csv scan` with a `fields` clause have the columns `_id` and then those fields, in the order written. A field that the first rows did not have came after the others, and one that no listed document had was left out of the header, so the columns changed with the data.
 
+### Library
+
+- A database path or backup destination that ends in a path separator is refused with an error of kind `InvalidInput` before anything is touched. A backup to `copy.sdb/` failed only after it had removed the index definitions of the backup at `copy.sdb`, and `open` of `new.sdb/` left a `new.sdb.lock` behind.
+
 ### Documentation
 
 - The README is a short introduction, with recordings of the command line and links that also work on crates.io. Everything it said in detail is in the new `GUIDE.md`.

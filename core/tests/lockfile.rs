@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use bson::doc;
-use segmentum::{Database, DbError};
+use segmentum::{Database, DbError, IndexSpec};
 use tempfile::tempdir;
 
 /// The tests of this file run one at a time. Two of them start child
@@ -229,6 +229,39 @@ fn a_directory_is_refused_and_no_lock_file_is_left() {
         other => panic!("expected IsADirectory, got {:?}", other.map(drop)),
     }
     assert!(!lock_of(&path).exists());
+}
+
+/// A path that ends in a separator names a directory, so it is no database
+/// file: it is refused before a lock file is made, and a backup to such a path
+/// leaves the backup of that name, its index definitions included, as it was.
+#[test]
+fn a_path_that_ends_in_a_separator_is_refused_and_nothing_is_touched() {
+    let _serial = serial();
+    let dir = tempdir().unwrap();
+    let refused = |result: segmentum::Result<()>| match result {
+        Err(DbError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}"),
+        other => panic!("expected InvalidInput, got {other:?}"),
+    };
+    let with_separator = |path: &Path| {
+        let mut path = path.as_os_str().to_owned();
+        path.push(std::path::MAIN_SEPARATOR_STR);
+        PathBuf::from(path)
+    };
+
+    let new = dir.path().join("new.sdb");
+    refused(Database::open(with_separator(&new)).map(drop));
+    assert!(!lock_of(&new).exists());
+
+    let path = dir.path().join("a.sdb");
+    let copy = dir.path().join("copy.sdb");
+    let db = Database::open(&path).unwrap();
+    db.create_index("by_n", IndexSpec::field("n")).unwrap();
+    db.backup(&copy).unwrap();
+    refused(db.backup(with_separator(&copy)).map(drop));
+    drop(db);
+    refused(Database::open(with_separator(&path)).map(drop));
+    refused(Database::open_read_only(with_separator(&path)).map(drop));
+    assert_eq!(Database::open(&copy).unwrap().indexes().len(), 1);
 }
 
 /// A database reached through a symbolic link is the file the link points to:
