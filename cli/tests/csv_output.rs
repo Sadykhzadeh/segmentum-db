@@ -147,3 +147,29 @@ fn an_ordered_listing_has_its_columns_in_the_order_of_its_rows() {
         );
     }
 }
+
+#[test]
+fn the_fields_clause_gives_the_columns() {
+    let (db, _dir) = open();
+    // The first row has no `note`, and no document has `gone`.
+    let out = "_id,note,age,gone\n\
+         a/1,,30,\n\
+         a/2,\"say \"\"hi\"\"\nthere\",25,";
+    for (order, limit) in [
+        ("", ""),
+        (" order by _id", ""),
+        (" order by _id", " limit 2"),
+    ] {
+        let line = format!("csv scan a/{order} fields note, age, gone{limit}");
+        assert_eq!(run(&db, &line), out, "{line}");
+    }
+    // The header does not depend on what matched.
+    assert_eq!(
+        run(&db, "csv select where age = 99 fields name, age"),
+        "_id,name,age"
+    );
+    assert_eq!(
+        run(&db, "csv select where name = \"Cy\" fields _id, age, age"),
+        "_id,age\nb/1,25"
+    );
+}

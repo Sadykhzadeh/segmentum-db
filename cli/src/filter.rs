@@ -605,6 +605,12 @@ impl Query {
         self.order.is_some() || self.fields.is_some()
     }
 
+    /// The names under which `render` shows the `fields`; none without them.
+    pub(crate) fn field_names(&self) -> Vec<String> {
+        let fields = self.fields.iter().flatten();
+        fields.map(|path| path.join(".")).collect()
+    }
+
     /// The key of the document in the `order by`, `Missing` if there is none.
     pub fn sort_key(&self, doc: &RawDocument) -> SortKey {
         let Some(order) = &self.order else {

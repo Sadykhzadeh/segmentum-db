@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Command line
+
+- `csv select` and `csv scan` with a `fields` clause have the columns `_id` and then those fields, in the order written. A field that the first rows did not have came after the others, and one that no listed document had was left out of the header, so the columns changed with the data.
+
 ### Documentation
 
 - The README is a short introduction, with recordings of the command line and links that also work on crates.io. Everything it said in detail is in the new `GUIDE.md`.

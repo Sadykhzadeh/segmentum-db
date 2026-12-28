@@ -1000,9 +1000,10 @@ fn csv_value(value: &bson::Bson) -> String {
     }
 }
 
-/// The CSV of a listing. The columns are `_id` and then the fields in the order
-/// they are first seen, so a row is written with the columns there are when it
-/// comes, and those found after it are empty cells at its end.
+/// The CSV of a listing. The columns are `_id` and then the `fields` of the
+/// line, or else the fields in the order they are first seen: a row is written
+/// with the columns there are when it comes, and those found after it are empty
+/// cells at its end.
 struct CsvTable {
     columns: Vec<String>,
     known: std::collections::HashSet<String>,
@@ -1012,21 +1013,31 @@ struct CsvTable {
 }
 
 impl CsvTable {
-    fn new() -> CsvTable {
-        CsvTable {
-            columns: vec!["_id".to_string()],
-            known: ["_id".to_string()].into(),
+    fn new(fields: Vec<String>) -> CsvTable {
+        let mut table = CsvTable {
+            columns: Vec::new(),
+            known: Default::default(),
             rows: String::new(),
             ends: Vec::new(),
+        };
+        table.name("_id");
+        for field in &fields {
+            table.name(field);
+        }
+        table
+    }
+
+    /// Adds a column of this name, if there is none yet.
+    fn name(&mut self, key: &str) {
+        if !self.known.contains(key) {
+            self.known.insert(key.to_string());
+            self.columns.push(key.to_string());
         }
     }
 
     fn add(&mut self, doc: &bson::Document) {
         for key in doc.keys() {
-            if !self.known.contains(key) {
-                self.known.insert(key.clone());
-                self.columns.push(key.clone());
-            }
+            self.name(key);
         }
         for (i, column) in self.columns.iter().enumerate() {
             if i > 0 {
@@ -1093,7 +1104,7 @@ fn handle_csv(db: &Database, args: &str) -> Result<String, CommandError> {
                 Some(scan_prefix_argument(head)?.0.into_owned())
             };
             let query = Query::parse(clauses)?;
-            let mut table = CsvTable::new();
+            let mut table = CsvTable::new(query.field_names());
             if !query.is_ordered() {
                 let mut left = query.limit.unwrap_or(usize::MAX);
                 for item in candidates(db, prefix.as_deref(), &query)? {
