@@ -5,6 +5,7 @@
 ### Command line
 
 - `csv select` and `csv scan` with a `fields` clause have the columns `_id` and then those fields, in the order written. A field that the first rows did not have came after the others, and one that no listed document had was left out of the header, so the columns changed with the data.
+- A unique index that cannot be created names the two documents that clash in it. When their values were equal to the index but not written alike, `[1]` and `[1.0]` or two NaNs, it named one and no other; and on a path with a position, `tags.0`, it could name a document with an array there, which is not in the index.
 
 ### Library
 

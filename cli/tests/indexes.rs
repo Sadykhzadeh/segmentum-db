@@ -116,3 +116,33 @@ fn indexes_made_by_the_library_are_shown_as_what_they_are() {
     assert_eq!(row("by_place"), "|by_place|city, age|no|1|");
     assert_eq!(row("by_tag"), "|by_tag|tags (each element)|no|2|");
 }
+
+#[test]
+fn a_unique_index_that_cannot_be_created_names_the_two_that_clash_in_it() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("i.sdb")).unwrap();
+    // Numbers inside an array or a document are one value to an index
+    // whatever their type, and so is a NaN.
+    db.put(doc! { "_id": "a", "list": [1], "map": { "k": 1 }, "n": f64::NAN })
+        .unwrap();
+    db.put(doc! { "_id": "b", "list": [1.0], "map": { "k": 1_i64 }, "n": f64::NAN })
+        .unwrap();
+    for field in ["list", "map", "n"] {
+        assert_eq!(
+            error(&db, &format!("index create u on {field} unique")),
+            format!(
+                "the unique index 'u' cannot be created: documents 'a' and 'b' have the same value in '{field}'"
+            )
+        );
+    }
+
+    // An item of an array is not in an index on `tags.0`, so the document
+    // that has it clashes with nothing.
+    db.put(doc! { "_id": "c", "tags": ["x"] }).unwrap();
+    db.put(doc! { "_id": "d", "tags": { "0": "x" } }).unwrap();
+    db.put(doc! { "_id": "e", "tags": { "0": "x" } }).unwrap();
+    assert_eq!(
+        error(&db, "index create u on tags.0 unique"),
+        "the unique index 'u' cannot be created: documents 'd' and 'e' have the same value in 'tags.0'"
+    );
+}

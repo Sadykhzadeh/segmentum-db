@@ -5,9 +5,9 @@ use std::path::Path;
 use tabled::{Table, Tabled, settings::Style};
 
 use crate::filter::{
-    Groups, IdRange, IndexChoice, Query, SortKey, ValueRange, parse_by, same_value, split_clauses,
+    Groups, IdRange, IndexChoice, Query, SortKey, ValueRange, parse_by, split_clauses,
 };
-use crate::transfer::{handle_export, handle_import};
+use crate::transfer::{handle_export, handle_import, index_key, indexed_values};
 
 /// Why a command line was not carried out. New kinds of failure may be added
 /// in a minor release.
@@ -358,12 +358,18 @@ fn index_words(args: &str) -> Result<Vec<Word<'_>>, CommandError> {
 /// have the same value: the library names one of them, and the other is found
 /// by reading the documents.
 fn unique_clash(db: &Database, index: &str, field: &str, first: &str) -> String {
-    let path: Vec<String> = field.split('.').map(str::to_string).collect();
-    let second = db.find_raw(first).ok().flatten().and_then(|doc| {
+    // The values as the index tells them apart: `[1]` and `[1.0]` are one,
+    // and an item of an array is not in an index on `tags.0`.
+    let spec = IndexSpec::field(field);
+    let key = |doc: &bson::Document| {
+        let values = indexed_values(doc, &spec).pop()?;
+        index_key(&values).ok()
+    };
+    let second = db.find(first).ok().flatten().and_then(|doc| {
+        let clashing = key(&doc)?;
         db.scan_prefix("")
-            .raw()
             .filter_map(Result::ok)
-            .find(|(id, other)| id != first && same_value(&path, &doc, other))
+            .find(|(id, other)| id != first && key(other).as_ref() == Some(&clashing))
             .map(|(id, _)| id)
     });
     match second {

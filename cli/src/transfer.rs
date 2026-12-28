@@ -751,7 +751,7 @@ impl<'a> UniqueValues<'a> {
 /// The entries of `doc` in an index, each with a value for every field: one,
 /// or none if a field is missing, or one for each item of the array in a
 /// multikey index.
-fn indexed_values(doc: &Document, spec: &IndexSpec) -> Vec<Vec<Bson>> {
+pub(crate) fn indexed_values(doc: &Document, spec: &IndexSpec) -> Vec<Vec<Bson>> {
     let field = |path: &String| {
         let (parents, name) = path.rsplit_once('.').unwrap_or(("", path));
         let parents = parents.split('.').filter(|name| !name.is_empty());
@@ -775,7 +775,7 @@ fn indexed_values(doc: &Document, spec: &IndexSpec) -> Vec<Vec<Bson>> {
 /// Bytes that are the same for two entries when they are the same entry to an
 /// index: numbers by their exact value whatever their type, a symbol as the
 /// string of its text, everything else by its content.
-fn index_key(values: &[Bson]) -> Result<Vec<u8>, CommandError> {
+pub(crate) fn index_key(values: &[Bson]) -> Result<Vec<u8>, CommandError> {
     fn plain(value: &Bson) -> Bson {
         match value {
             Bson::Int32(n) => Bson::Int64(i64::from(*n)),

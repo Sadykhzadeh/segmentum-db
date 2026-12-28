@@ -763,14 +763,6 @@ impl Groups {
     }
 }
 
-/// Whether two documents have the same value at `path` (both have the field).
-pub fn same_value(path: &[String], a: &RawDocument, b: &RawDocument) -> bool {
-    match (lookup(a, path).and_then(to_bson), lookup(b, path)) {
-        (Some(value), Some(other)) => equal(other, &value),
-        _ => false,
-    }
-}
-
 /// A range of the values of an index.
 pub type ValueRange = (Bound<Bson>, Bound<Bson>);
 
