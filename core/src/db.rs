@@ -2408,9 +2408,10 @@ impl Database {
     ///
     /// `f` runs while the writer mutex is held, so other writers wait for it:
     /// keep it short, and do not call anything from inside it that takes that
-    /// mutex (a write, `compact`, `delete_prefix`, `delete_range` or
-    /// `subscribe`), which would wait for itself. Reads from inside it are
-    /// fine. The document's `_id` is kept, first, whatever `f` does with it.
+    /// mutex (a write, `compact`, `delete_prefix`, `delete_range`,
+    /// `create_index`, `drop_index` or `subscribe`), which would wait for
+    /// itself. Reads from inside it are fine. The document's `_id` is kept,
+    /// first, whatever `f` does with it.
     /// If `f` panics, nothing is written. If `f` leaves the document as it was,
     /// the document is written again all the same: the log grows by a record,
     /// and a subscriber gets a [`Changed::Put`]. There is no way to give up
