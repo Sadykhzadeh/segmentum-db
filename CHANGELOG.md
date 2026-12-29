@@ -10,6 +10,7 @@
 ### Library
 
 - A database path or backup destination that ends in a path separator is refused with an error of kind `InvalidInput` before anything is touched. A backup to `copy.sdb/` failed only after it had removed the index definitions of the backup at `copy.sdb`, and `open` of `new.sdb/` left a `new.sdb.lock` behind.
+- `verify_file` refuses a directory, an empty path and a path that ends in a separator with the errors `open` gives (`IsADirectory`, `InvalidInput`), where it passed on whatever the operating system said about reading them.
 
 ### Documentation
 

@@ -2895,8 +2895,19 @@ impl Database {
     /// locked for reading, so this fails if another handle has it open for
     /// writing. If there are index definitions, the indexes are built as `open`
     /// builds them, to see that the documents allow them, and dropped again.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Io`]: with [`ErrorKind::IsADirectory`](std::io::ErrorKind::IsADirectory)
+    /// if `path` is a directory, with [`ErrorKind::InvalidInput`](std::io::ErrorKind::InvalidInput)
+    /// if it has no file name or ends with a path separator, with
+    /// [`ErrorKind::NotFound`](std::io::ErrorKind::NotFound) if there is no
+    /// file there, with [`ErrorKind::WouldBlock`](std::io::ErrorKind::WouldBlock)
+    /// if a writer has it open, or for any other failure to read. What is wrong
+    /// with the bytes of a file is in the report, not an error.
     pub fn verify_file<P: AsRef<Path>>(path: P) -> Result<VerifyReport> {
         let path = &resolve_link(path.as_ref());
+        check_is_file_name(path, "the database path")?;
         // A shared lock on the lock file keeps a writer from opening the file
         // while it is read. It comes first: a compaction puts another file in
         // the place of one that was opened before it, and the snapshot and the

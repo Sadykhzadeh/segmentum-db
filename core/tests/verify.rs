@@ -236,6 +236,40 @@ fn verify_file_refuses_a_file_that_is_open_for_writing() {
     }
 }
 
+/// A path that cannot name a database file is refused as `open` refuses it,
+/// with the same kind of error, where opening a directory or a path that ends
+/// in a separator gave whatever the operating system said.
+#[test]
+fn verify_file_refuses_what_is_no_file_name_as_open_does() {
+    use std::io::ErrorKind;
+    let dir = tempdir().unwrap();
+    let (path, _) = build(dir.path());
+    let mut with_separator = path.clone().into_os_string();
+    with_separator.push(std::path::MAIN_SEPARATOR_STR);
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+
+    for (bad, kind) in [
+        (folder, ErrorKind::IsADirectory),
+        (PathBuf::from(with_separator), ErrorKind::InvalidInput),
+        (PathBuf::new(), ErrorKind::InvalidInput),
+        (
+            dir.path().join("missing").join("a.sdb"),
+            ErrorKind::NotFound,
+        ),
+    ] {
+        for result in [
+            Database::open_read_only(&bad).map(drop),
+            Database::verify_file(&bad).map(drop),
+        ] {
+            match result {
+                Err(DbError::Io(e)) => assert_eq!(e.kind(), kind, "{}: {e}", bad.display()),
+                other => panic!("{}: expected {kind:?}, got {other:?}", bad.display()),
+            }
+        }
+    }
+}
+
 #[test]
 fn verify_file_on_a_missing_path_is_an_io_error() {
     let dir = tempdir().unwrap();
