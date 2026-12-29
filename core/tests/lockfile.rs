@@ -258,6 +258,8 @@ fn a_path_that_ends_in_a_separator_is_refused_and_nothing_is_touched() {
     db.create_index("by_n", IndexSpec::field("n")).unwrap();
     db.backup(&copy).unwrap();
     refused(db.backup(with_separator(&copy)).map(drop));
+    // `copy.sdb/.` is looked past in the same way.
+    refused(db.backup(with_separator(&copy).join(".")).map(drop));
     drop(db);
     refused(Database::open(with_separator(&path)).map(drop));
     refused(Database::open_read_only(with_separator(&path)).map(drop));

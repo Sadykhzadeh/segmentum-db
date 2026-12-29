@@ -487,19 +487,20 @@ fn check_is_file_name(path: &Path, what: &str) -> std::io::Result<()> {
             format!("{what} is a directory"),
         ));
     }
-    if path.file_name().is_none() {
+    let Some(name) = path.file_name() else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("{what} has no file name"),
         ));
-    }
-    // `file_name` looks past a trailing separator, so the files beside the
-    // database would be made and replaced before the file itself failed.
-    let last = path.as_os_str().as_encoded_bytes().last();
-    if last.is_some_and(|&byte| std::path::is_separator(byte.into())) {
+    };
+    // `file_name` looks past a trailing separator, and a `.` after one, so the
+    // files beside the database would be made and replaced before the file
+    // itself failed.
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if !bytes.ends_with(name.as_encoded_bytes()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("{what} ends with a path separator"),
+            format!("{what} ends with a path separator or `/.`"),
         ));
     }
     Ok(())
@@ -1658,7 +1659,7 @@ impl Database {
     /// [`DbError::Io`]: with [`ErrorKind::WouldBlock`](std::io::ErrorKind::WouldBlock)
     /// as above, with [`ErrorKind::IsADirectory`](std::io::ErrorKind::IsADirectory)
     /// if `dest` is a directory, with [`ErrorKind::InvalidInput`](std::io::ErrorKind::InvalidInput)
-    /// if `dest` ends with a path separator or is the name of a file that a
+    /// if `dest` ends with a path separator or `/.`, or is the name of a file that a
     /// database keeps beside it (the
     /// `shop.sdb.lock` or `shop.sdb.secondary` of a `shop.sdb` that is there)
     /// or this database has the name of one that the copy would have beside it,
