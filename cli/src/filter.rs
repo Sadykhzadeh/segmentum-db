@@ -335,6 +335,11 @@ impl<'a> Parser<'a> {
     /// The operator at the cursor, and the byte after it.
     fn operator(&mut self) -> Parsed<(Op, usize)> {
         let rest = self.rest();
+        // The whole run of signs: the `==` of another language is one
+        // unknown operator, not `=` and a value that starts with `=`.
+        let signs = rest
+            .find(|c: char| !matches!(c, '=' | '!' | '<' | '>' | '~'))
+            .unwrap_or(rest.len());
         for (symbol, op) in [
             ("!=", Op::Ne),
             ("<=", Op::Le),
@@ -343,9 +348,12 @@ impl<'a> Parser<'a> {
             ("<", Op::Lt),
             (">", Op::Gt),
         ] {
-            if rest.starts_with(symbol) {
+            if &rest[..signs] == symbol {
                 return Ok((op, self.at + symbol.len()));
             }
+        }
+        if signs > 0 {
+            return self.unknown_operator(self.at, &rest[..signs]);
         }
         match self.word() {
             Some((at, word)) => {
@@ -358,13 +366,7 @@ impl<'a> Parser<'a> {
                 .find(|(name, _)| word.eq_ignore_ascii_case(name));
                 match op {
                     Some((_, op)) => Ok((op, at + word.len())),
-                    None => self.fail(
-                        at,
-                        format!(
-                            "unknown operator '{}'; use = != < <= > >= exists prefix contains, or any (...) for an array of documents",
-                            one_line(word)
-                        ),
-                    ),
+                    None => self.unknown_operator(at, word),
                 }
             }
             None => self.fail(
@@ -372,6 +374,16 @@ impl<'a> Parser<'a> {
                 "expected an operator (= != < <= > >= exists prefix contains) after the field",
             ),
         }
+    }
+
+    fn unknown_operator<T>(&self, at: usize, found: &str) -> Parsed<T> {
+        self.fail(
+            at,
+            format!(
+                "unknown operator '{}'; use = != < <= > >= exists prefix contains, or any (...) for an array of documents",
+                one_line(found)
+            ),
+        )
     }
 
     /// The JSON value at the cursor, read as the CLI reads one in a document.

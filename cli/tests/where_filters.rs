@@ -550,3 +550,22 @@ fn any_matches_an_item_of_an_array_of_documents() {
     let e = error(&db, "select where items any ()");
     assert!(e.contains("Invalid condition"), "{e}");
 }
+
+/// `==`, `<>` and `=>` are read by their first character, which left the rest
+/// to be reported as a value that is not JSON.
+#[test]
+fn an_operator_of_another_language_is_named_as_the_unknown_one() {
+    let (db, _dir) = people();
+    for operator in ["==", "<>", "=<", "=>", "=~", "!=="] {
+        for line in [
+            format!("count where age {operator} 30"),
+            format!("count where age{operator}30"),
+        ] {
+            let message = error(&db, &line);
+            assert!(
+                message.contains(&format!("unknown operator '{operator}'")),
+                "{line}: {message}"
+            );
+        }
+    }
+}
