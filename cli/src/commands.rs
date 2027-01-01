@@ -440,11 +440,28 @@ fn no_arguments(rest: &str, usage: &'static str) -> Result<(), CommandError> {
     }
 }
 
+/// What to say of JSON that is sound and is not an object: the parser calls
+/// what it wanted "a Bson".
+fn not_an_object(text: &str) -> Option<serde_json::Error> {
+    let kind = match serde_json::from_str::<serde_json::Value>(text).ok()? {
+        serde_json::Value::Object(_) => return None,
+        serde_json::Value::Array(_) => "an array",
+        serde_json::Value::String(_) => "a string",
+        serde_json::Value::Number(_) => "a number",
+        serde_json::Value::Bool(_) => "a boolean",
+        serde_json::Value::Null => "null",
+    };
+    Some(serde::de::Error::custom(format!(
+        "a JSON object was expected, found {kind}"
+    )))
+}
+
 /// The document that `text` is, or why it is not one. A whole number that
 /// does not fit in an `i64` is refused: it would be read as a double and
 /// rounded.
 fn parse_document(text: &str) -> Result<bson::Document, CommandError> {
-    let doc: bson::Document = serde_json::from_str(text).map_err(CommandError::Json)?;
+    let doc: bson::Document = serde_json::from_str(text)
+        .map_err(|e| CommandError::Json(not_an_object(text).unwrap_or(e)))?;
     if let Some(n) = out_of_range_integer(text) {
         return Err(CommandError::Integer(n.to_string()));
     }

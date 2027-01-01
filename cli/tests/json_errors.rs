@@ -80,3 +80,32 @@ fn a_mistyped_command_names_the_one_it_is_near() {
         assert!(!e.contains("did you mean"), "{typed}: {e}");
     }
 }
+
+/// The parser's own words for these are "expected a Bson at line 1 column 0".
+#[test]
+fn a_value_that_is_not_an_object_is_named() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(dir.path().join("json.sdb")).unwrap();
+    execute_command(&db, r#"insert {"_id": "a"}"#).unwrap();
+    for (value, kind) in [
+        ("[1, 2]", "an array"),
+        (r#""text""#, "a string"),
+        ("5", "a number"),
+        ("true", "a boolean"),
+        ("null", "null"),
+    ] {
+        for line in [
+            format!("insert {value}"),
+            format!("put {value}"),
+            format!("update \"a\" {value}"),
+        ] {
+            let message = execute_command(&db, &line).unwrap_err().to_string();
+            assert_eq!(
+                message,
+                format!("Invalid document: a JSON object was expected, found {kind}"),
+                "{line}"
+            );
+        }
+    }
+    assert_eq!(db.count(), 1);
+}
