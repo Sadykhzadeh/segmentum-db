@@ -2409,7 +2409,7 @@ impl Database {
     ///
     /// `f` runs while the writer mutex is held, so other writers wait for it:
     /// keep it short, and do not call anything from inside it that takes that
-    /// mutex (a write, `compact`, `delete_prefix`, `delete_range`,
+    /// mutex (a write, `take`, `compact`, `delete_prefix`, `delete_range`,
     /// `create_index`, `drop_index` or `subscribe`), which would wait for
     /// itself. Reads from inside it are fine. The document's `_id` is kept,
     /// first, whatever `f` does with it.
@@ -2640,6 +2640,59 @@ impl Database {
         self.after_commit();
         log::info!("Deleted doc with id {}", id);
         Ok(true)
+    }
+
+    /// Deletes a document by `_id` and returns it, or `None` if there is none,
+    /// in which case nothing is written. The read and the delete are one step,
+    /// with no other write in between: of several threads that take the same
+    /// id, one gets the document and the others get `None`, and what is
+    /// returned is exactly what was removed. [`Database::find`] followed by
+    /// [`Database::delete`] promises neither.
+    ///
+    /// A document that cannot be read or decoded is an error, as for `find`,
+    /// and stays in the database. The document is returned after the delete
+    /// has been committed, so a process that ends before it has dealt with it
+    /// does not find it again; where that matters, mark the document with
+    /// [`Database::update_with`] and delete it when the work is done.
+    ///
+    /// A queue that hands out each job once:
+    ///
+    /// ```
+    /// use bson::doc;
+    /// use segmentum::{Database, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// let db = Database::open(dir.path().join("jobs.sdb"))?;
+    /// db.insert(doc! { "_id": "job/001", "task": "resize" })?;
+    /// db.insert(doc! { "_id": "job/002", "task": "upload" })?;
+    ///
+    /// let mut done = Vec::new();
+    /// for id in db.ids_with_prefix("job/") {
+    ///     // `None`: another worker was quicker.
+    ///     if let Some(job) = db.take(&id)? {
+    ///         done.push(job.get_str("task")?.to_string());
+    ///     }
+    /// }
+    /// assert_eq!(done, ["resize", "upload"]);
+    /// assert_eq!(db.count_prefix("job/"), 0);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn take(&self, id: &str) -> Result<Option<Document>> {
+        let doc = {
+            let mut writer = self.lock_writer();
+            self.check_writable()?;
+            let Some(doc) = self.find(id)? else {
+                return Ok(None);
+            };
+            self.commit_locked(&mut writer, vec![BatchOp::Delete(id.to_string())])
+                .map_err(CommitError::into_single)?;
+            doc
+        };
+        self.after_commit();
+        log::info!("Deleted doc with id {}", id);
+        Ok(Some(doc))
     }
 
     /// Returns the total count of documents in the database.

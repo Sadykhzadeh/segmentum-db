@@ -12,6 +12,7 @@
 
 ### Library
 
+- `Database::take(id)` deletes a document and returns it, as one step: of several threads that take the same id, one gets the document and the others get `None`. A job queue, a one-time token or a pending message needed `find` and `delete`, and two callers could both get the document.
 - `verify_file` refuses a directory, an empty path and a path that ends in a separator with the errors `open` gives (`IsADirectory`, `InvalidInput`), where it passed on whatever the operating system said about reading them.
 - A database path or backup destination that ends in a path separator, or a backup destination that ends in `/.`, is refused with an error of kind `InvalidInput` before anything is touched. A backup to `copy.sdb/` or `copy.sdb/.` failed only after it had removed the index definitions of the backup at `copy.sdb`, and `open` of `new.sdb/` left a `new.sdb.lock` behind.
 

@@ -96,6 +96,7 @@ Or download it ready to run for Linux, macOS or Windows from the
 | Save a document, new or not | `db.put(doc! { "_id": "user/alice", "age": 31 })` |
 | Read it back | `db.find("user/alice")` |
 | Change it safely while other threads do the same | `db.update_with("user/alice", \|user\| ...)` |
+| Delete it and get what was there, once, whoever else asks | `db.take("job/001")` |
 | Make several changes that happen together | `db.commit(batch)` |
 | List everything under a prefix, in order | `db.scan_prefix("user/")` |
 | Find documents by a field | `db.find_by("by_city", &city)` |

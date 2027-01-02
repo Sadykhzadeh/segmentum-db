@@ -171,7 +171,9 @@ The library logs a failed automatic compaction or snapshot, and the moment it st
 
 `insert`, `update` and `put` are batches of one. `Database::delete` is not
 quite: it returns `Ok(false)` for an id that is not there and writes nothing,
-where a batch's `delete` fails. To change several documents together, collect
+where a batch's `delete` fails. `Database::take` deletes the same way and gives
+back the document that was there (`Ok(None)` if none): the two are one step, so
+of several threads that take one id, one gets the document. To change several documents together, collect
 the operations in a `WriteBatch` and commit it:
 
 ```rust
@@ -522,7 +524,7 @@ fn main() -> Result<()> {
 
 What is guaranteed:
 
-- **One writer at a time.** `insert`, `update`, `put`, `delete`, `update_with`,
+- **One writer at a time.** `insert`, `update`, `put`, `delete`, `take`, `update_with`,
   `commit` and `compact` take turns on an internal mutex. A writer can wait for another writer; a
   reader never waits for one.
 - **Readers never wait for an fsync.** A commit writes and syncs holding only
@@ -849,7 +851,7 @@ db.backup("backups/state-2026-11-29.sdb")?;
 
 ## Change feed
 
-`Database::subscribe()` returns a channel that receives, for every commit from then on, the ids it changed: `Changed::Put(id)` for an insert, update, put or `update_with` and `Changed::Deleted(id)` for a delete, in the order of the commit's operations.
+`Database::subscribe()` returns a channel that receives, for every commit from then on, the ids it changed: `Changed::Put(id)` for an insert, update, put or `update_with` and `Changed::Deleted(id)` for a delete or `take`, in the order of the commit's operations.
 
 ```rust
 use bson::doc;
@@ -896,7 +898,7 @@ fn main() -> Result<()> {
 The program `core/examples/read_only_usage.rs` (`cargo run -p segmentum --example read_only_usage`) does this around a writer: readers while the file is closed, the writer refused while they are open, and a new reader after the writer has added a document.
 
 - **Nothing is written.** No header is written, no torn tail is cut and no `.torn` file or `.index` snapshot is made, nothing is compacted, and dropping the handle writes nothing. A torn tail is ignored in memory and reported by `recovery()` (with `sidecar` `None`); the next writer cuts it. The data file and its directory need not be writable. The one thing it may create is the empty lock file, if it is missing; if the directory does not allow even that, the database is read without a lock and a writer is not kept out meanwhile.
-- **What it reads.** Every read, scan, `find_raw`, `info`, `verify` and `backup` works as on a writable database. Every method that would write (`insert`, `update`, `put`, `update_with`, `delete`, `delete_prefix`, `delete_range`, `commit`, `compact`, `checkpoint`, `sync`) returns `DbError::ReadOnly`.
+- **What it reads.** Every read, scan, `find_raw`, `info`, `verify` and `backup` works as on a writable database. Every method that would write (`insert`, `update`, `put`, `update_with`, `delete`, `take`, `delete_prefix`, `delete_range`, `commit`, `compact`, `checkpoint`, `sync`) returns `DbError::ReadOnly`.
 - **A fixed view.** The reader sees the database as it was at open, and it cannot change while the handle lives, because no writer can open the database meanwhile. There is no refresh: drop the handle and open it again to see what a writer has committed since. A reader that stays open keeps writers out, so close it where they should not wait.
 - **A file that is not finished.** A file that does not exist, or is shorter than a header, is an error (`NotFound`, `NotADatabase`): a reader does not create or complete a database.
 
