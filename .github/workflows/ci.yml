@@ -104,7 +104,7 @@ jobs:
       # taiki-e/install-action v2
       - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91
         with:
-          tool: cargo-deny@0.19.8
+          tool: cargo-deny@0.22.3
       # Licences, known advisories and yanked versions, and where crates come
       # from, as deny.toml sets them. Advisories are published at any time,
       # so this can fail on a commit that changed nothing.
