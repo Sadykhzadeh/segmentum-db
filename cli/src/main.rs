@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use repl::{read_script, run_repl, run_text};
+use repl::{read_script, run_commands, run_repl, run_text};
 
 const USAGE: &str = "\
 Command-line REPL and script runner for the Segmentum document database
@@ -21,6 +21,9 @@ Usage: segmentum [OPTIONS]
 Options:
   -f, --file <FILE>      Path to the database file [default: default.sdb]
   -s, --script <SCRIPT>  Path to a script file to execute, or - to read it from standard input
+  -c, --command <COMMAND>
+                         Run a command, print its answer and exit; give it again to run
+                         several in order, up to the first that fails
       --read-only        Open the database for reading only: nothing is written to it or beside it,
                          other read-only sessions can read it at the same time, and a command
                          that writes fails
@@ -34,6 +37,7 @@ Set SEGMENTUM_LOG to error, warn, info or debug to see the library's log on stde
 struct Cli {
     file: PathBuf,
     script: Option<PathBuf>,
+    commands: Vec<String>,
     verify: bool,
     read_only: bool,
 }
@@ -47,6 +51,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Parsed, String> {
     let mut cli = Cli {
         file: PathBuf::from("default.sdb"),
         script: None,
+        commands: Vec::new(),
         verify: false,
         read_only: false,
     };
@@ -68,7 +73,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Parsed, String> {
             && n.starts_with("--")
         {
             (n, Some(v))
-        } else if let Some(v) = ["-f", "-s"]
+        } else if let Some(v) = ["-f", "-s", "-c"]
             .iter()
             .find_map(|f| text.strip_prefix(f).filter(|v| !v.is_empty()))
         {
@@ -100,6 +105,12 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Parsed, String> {
                 }
                 cli.script = Some(value("--script <SCRIPT>")?);
             }
+            "-c" | "--command" => {
+                let command = value("--command <COMMAND>")?.into_os_string();
+                cli.commands.push(command.into_string().map_err(|_| {
+                    format!("the value of '--command <COMMAND>' is not UTF-8\n\n{USAGE}")
+                })?);
+            }
             "--verify" => {
                 switch("--verify")?;
                 cli.verify = true;
@@ -125,6 +136,16 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Parsed, String> {
     if cli.verify && cli.script.is_some() {
         return Err(format!(
             "the argument '--verify' cannot be used with '--script <SCRIPT>'\n\n{USAGE}"
+        ));
+    }
+    if !cli.commands.is_empty() && (cli.verify || cli.script.is_some()) {
+        let other = if cli.verify {
+            "--verify"
+        } else {
+            "--script <SCRIPT>"
+        };
+        return Err(format!(
+            "the argument '--command <COMMAND>' cannot be used with '{other}'\n\n{USAGE}"
         ));
     }
     Ok(Parsed::Run(cli))
@@ -206,6 +227,9 @@ fn main() -> ExitCode {
                 match opened {
                     Ok(db) => match script {
                         Some(text) => run_text(&db, &text),
+                        None if !cli.commands.is_empty() => {
+                            run_commands(&db, &cli.commands.join("\n"))
+                        }
                         None => run_repl(&db),
                     },
                     Err(e) => {

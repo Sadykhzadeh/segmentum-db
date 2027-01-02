@@ -4,6 +4,7 @@
 
 ### Command line
 
+- `-c <command>` (`--command`) runs a command and exits: `segmentum --file shop.sdb -c "count"`. Only the answer is printed, so it can be piped or kept in a file (`-c "csv select" > all.csv`). Given again, it runs the commands in order and stops at the first that fails, with exit code 1.
 - `csv select` and `csv scan` with a `fields` clause have the columns `_id` and then those fields, in the order written. A field that the first rows did not have came after the others, and one that no listed document had was left out of the header, so the columns changed with the data.
 - `==`, `<>`, `=<`, `=>` and `=~` in a condition are reported as unknown operators, with the ones there are. The error said that `=` or `>` was not a JSON value.
 - `insert`, `put` and `update` given JSON that is not an object, `[1, 2]` or `5`, say that an object was expected and what was found, where the error said that "a Bson" was expected.

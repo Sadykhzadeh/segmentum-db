@@ -83,6 +83,7 @@ The command line shown at the top is a separate tool that opens the same files:
 ```bash
 cargo install segmentum-cli --locked
 segmentum --file shop.sdb
+segmentum --file shop.sdb -c "select where city = \"Baku\""   # one command, then exit
 ```
 
 Or download it ready to run for Linux, macOS or Windows from the

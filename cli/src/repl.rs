@@ -28,6 +28,16 @@ pub fn read_script(path: &PathBuf) -> Result<String, Box<dyn Error>> {
 
 /// Runs the lines of a script that has been read.
 pub fn run_text(db: &Database, script_content: &str) -> Result<(), Box<dyn Error>> {
+    run(db, script_content, true)
+}
+
+/// Runs the lines of `--command` values: as a script, but only the answers are
+/// printed, so that the output can be piped or kept in a file.
+pub fn run_commands(db: &Database, commands: &str) -> Result<(), Box<dyn Error>> {
+    run(db, commands, false)
+}
+
+fn run(db: &Database, script_content: &str, script: bool) -> Result<(), Box<dyn Error>> {
     // Written with `writeln!`, not `println!`, which panics when the reader
     // of a pipe has gone (`segmentum -s dump.sdbl | head`): the script then
     // stops with an error like any other.
@@ -43,8 +53,9 @@ pub fn run_text(db: &Database, script_content: &str) -> Result<(), Box<dyn Error
             break;
         }
 
-        let stopped = |e: &dyn std::fmt::Display| {
-            format!("{e}\nScript execution stopped at line {}", number + 1)
+        let stopped = |e: &dyn std::fmt::Display| match script {
+            true => format!("{e}\nScript execution stopped at line {}", number + 1),
+            false => e.to_string(),
         };
         // Which stream failed, and whether the line was carried out before it
         // did: a bare "No space left on device" read as if the database had
@@ -57,7 +68,9 @@ pub fn run_text(db: &Database, script_content: &str) -> Result<(), Box<dyn Error
             };
             format!("{}{what}", stopped(&output(error)))
         };
-        writeln!(out, "> {}", one_line(trimmed)).map_err(|e| unwritten(e, false))?;
+        if script {
+            writeln!(out, "> {}", one_line(trimmed)).map_err(|e| unwritten(e, false))?;
+        }
         let response = execute_command(db, trimmed).map_err(|e| stopped(&e))?;
         writeln!(out, "{response}").map_err(|e| unwritten(e, true))?;
     }
